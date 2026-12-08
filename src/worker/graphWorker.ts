@@ -291,14 +291,26 @@ async function initProfiles(profileDataUrl: string): Promise<void> {
     emitStatus();
     return;
   }
-  try {
-    const resp = await fetch(profileDataUrl);
-    if (resp.ok) {
-      const rows = (await resp.json()) as string[][];
-      profiles.loadRows(rows, "starter");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const resp = await fetch(profileDataUrl);
+      if (resp.ok) {
+        const rows = (await resp.json()) as string[][];
+        profiles.loadRows(rows, "starter");
+        break;
+      }
+      if (resp.status < 500 && resp.status !== 429) {
+        console.warn(`Could not load starter profile data: HTTP ${resp.status}`);
+        break;
+      }
+    } catch (err) {
+      if (attempt === 2) {
+        console.warn("Could not load starter profile data:", err);
+      }
     }
-  } catch (err) {
-    console.warn("Could not load starter profile data:", err);
+    if (attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+    }
   }
   profiles.hydrateLiveCache(liveCached);
   versionCounter++;
