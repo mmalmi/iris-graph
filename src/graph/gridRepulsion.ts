@@ -35,6 +35,25 @@ export interface GridRepulsionParams {
   repZ: Float32Array;
 }
 
+export interface GridRepulsionSubsetParams {
+  members: Uint32Array;
+  start: number;
+  end: number;
+  usableGrid: number;
+  is3D: boolean;
+  repulsionStrength: number;
+  phase: number;
+  maxBoxHalf?: number;
+  posX: Float32Array;
+  posY: Float32Array;
+  posZ: Float32Array;
+  nodeWeight: Float32Array;
+  pinnedMask: Uint8Array | null;
+  repX: Float32Array;
+  repY: Float32Array;
+  repZ: Float32Array;
+}
+
 export class GridRepulsionSolver {
   private readonly gMass = new Float64Array(MAX_GRID_CELLS);
   private readonly gPosX = new Float32Array(MAX_GRID_CELLS);
@@ -343,6 +362,412 @@ export class GridRepulsionSolver {
         const tx = nodeTx[i];
         const ty = nodeTy[i];
         const tz = nodeTz[i];
+        const wx0 = 1 - tx;
+        const wy0 = 1 - ty;
+        const wz0 = 1 - tz;
+        const w000 = wx0 * wy0 * wz0;
+        const w100 = tx * wy0 * wz0;
+        const w010 = wx0 * ty * wz0;
+        const w110 = tx * ty * wz0;
+        const w001 = wx0 * wy0 * tz;
+        const w101 = tx * wy0 * tz;
+        const w011 = wx0 * ty * tz;
+        const w111 = tx * ty * tz;
+
+        const c100 = base + 1;
+        const c010 = base + dim;
+        const c110 = c010 + 1;
+        const c001 = base + dimSq;
+        const c101 = c001 + 1;
+        const c011 = c001 + dim;
+        const c111 = c011 + 1;
+
+        repX[i] =
+          w000 * gFx[base] +
+          w100 * gFx[c100] +
+          w010 * gFx[c010] +
+          w110 * gFx[c110] +
+          w001 * gFx[c001] +
+          w101 * gFx[c101] +
+          w011 * gFx[c011] +
+          w111 * gFx[c111];
+        repY[i] =
+          w000 * gFy[base] +
+          w100 * gFy[c100] +
+          w010 * gFy[c010] +
+          w110 * gFy[c110] +
+          w001 * gFy[c001] +
+          w101 * gFy[c101] +
+          w011 * gFy[c011] +
+          w111 * gFy[c111];
+        repZ[i] =
+          w000 * gFz[base] +
+          w100 * gFz[c100] +
+          w010 * gFz[c010] +
+          w110 * gFz[c110] +
+          w001 * gFz[c001] +
+          w101 * gFz[c101] +
+          w011 * gFz[c011] +
+          w111 * gFz[c111];
+      }
+    }
+  }
+
+  /**
+   * Computes zero-GC Cloud-in-Cell repulsion strictly among a subset of node indices
+   * (`members[start..end)`), using a local bounding box & adaptive lattice resolution.
+   * Gives every community/galaxy scale-invariant internal structure without cross-galaxy shockwaves.
+   */
+  computeSubset(params: GridRepulsionSubsetParams): void {
+    const {
+      members,
+      start,
+      end,
+      usableGrid,
+      is3D,
+      repulsionStrength,
+      phase,
+      maxBoxHalf = 0,
+      posX,
+      posY,
+      posZ,
+      nodeWeight,
+      pinnedMask,
+      repX,
+      repY,
+      repZ,
+    } = params;
+
+    const count = end - start;
+    if (count <= 1) {
+      if (count === 1) {
+        const idx = members[start];
+        repX[idx] = 0;
+        repY[idx] = 0;
+        repZ[idx] = 0;
+      }
+      return;
+    }
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    let sumX = 0;
+    let sumY = 0;
+    let sumZ = 0;
+    let sumX2 = 0;
+    let sumY2 = 0;
+    let sumZ2 = 0;
+
+    for (let k = start; k < end; k++) {
+      const i = members[k];
+      const x = posX[i];
+      const y = posY[i];
+      const z = is3D ? posZ[i] : 0;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+      sumX += x;
+      sumY += y;
+      sumX2 += x * x;
+      sumY2 += y * y;
+      if (is3D) {
+        sumZ += z;
+        sumZ2 += z * z;
+      }
+    }
+
+    if (maxBoxHalf > 0) {
+      const invN = 1 / count;
+      const meanX = sumX * invN;
+      const meanY = sumY * invN;
+      const meanZ = is3D ? sumZ * invN : 0;
+      const stdX = Math.sqrt(Math.max(0, sumX2 * invN - meanX * meanX));
+      const stdY = Math.sqrt(Math.max(0, sumY2 * invN - meanY * meanY));
+      const stdZ = is3D ? Math.sqrt(Math.max(0, sumZ2 * invN - meanZ * meanZ)) : 0;
+      const capX = Math.max(stdX * 3.4, maxBoxHalf * 0.72);
+      const capY = Math.max(stdY * 3.4, maxBoxHalf * 0.72);
+      const capZ = is3D ? Math.max(stdZ * 3.4, maxBoxHalf * 0.5) : 0;
+      if (minX < meanX - capX) minX = meanX - capX;
+      if (maxX > meanX + capX) maxX = meanX + capX;
+      if (minY < meanY - capY) minY = meanY - capY;
+      if (maxY > meanY + capY) maxY = meanY + capY;
+      if (is3D) {
+        if (minZ < meanZ - capZ) minZ = meanZ - capZ;
+        if (maxZ > meanZ + capZ) maxZ = meanZ + capZ;
+      }
+    }
+
+    const usable = is3D
+      ? Math.max(4, Math.min(USABLE_3D, usableGrid | 0))
+      : Math.max(4, Math.min(USABLE_2D, usableGrid | 0));
+    const dim = usable + 2;
+    const dimSq = dim * dim;
+    const totalCells = is3D ? dim * dim * dim : dim * dim;
+
+    const spanX = Math.max(maxX - minX, 16);
+    const spanY = Math.max(maxY - minY, 16);
+    const spanZ = is3D ? Math.max(maxZ - minZ, 16) : 1;
+
+    const cellW = spanX / usable;
+    const cellH = spanY / usable;
+    const cellD = is3D ? spanZ / usable : 1;
+    const invCellW = 1 / cellW;
+    const invCellH = 1 / cellH;
+    const invCellD = is3D ? 1 / cellD : 0;
+
+    const shiftX = (phase * PHASE_X) % 1;
+    const shiftY = (phase * PHASE_Y) % 1;
+    const shiftZ = is3D ? (phase * PHASE_Z) % 1 : 0;
+    const originX = minX - shiftX * cellW;
+    const originY = minY - shiftY * cellH;
+    const originZ = is3D ? minZ - shiftZ * cellD : 0;
+
+    if (this.nodeBase.length < count) {
+      this.nodeBase = new Uint16Array(count);
+      this.nodeTx = new Float32Array(count);
+      this.nodeTy = new Float32Array(count);
+      this.nodeTz = new Float32Array(count);
+    }
+
+    const gMass = this.gMass;
+    const gPosX = this.gPosX;
+    const gPosY = this.gPosY;
+    const gPosZ = this.gPosZ;
+    const gFx = this.gFx;
+    const gFy = this.gFy;
+    const gFz = this.gFz;
+    const gActive = this.gActive;
+    const nodeBase = this.nodeBase;
+    const nodeTx = this.nodeTx;
+    const nodeTy = this.nodeTy;
+    const nodeTz = this.nodeTz;
+
+    for (let c = 0; c < totalCells; c++) {
+      gMass[c] = 0;
+      gFx[c] = 0;
+      gFy[c] = 0;
+      gFz[c] = 0;
+    }
+
+    const maxCoord = dim - 1.0001;
+
+    // 1. CIC mass deposition
+    if (!is3D) {
+      for (let k = start; k < end; k++) {
+        const i = members[k];
+        const li = k - start;
+        let u = (posX[i] - originX) * invCellW;
+        let v = (posY[i] - originY) * invCellH;
+        if (u < 0) u = 0;
+        else if (u > maxCoord) u = maxCoord;
+        if (v < 0) v = 0;
+        else if (v > maxCoord) v = maxCoord;
+        const ix = u | 0;
+        const iy = v | 0;
+        const tx = u - ix;
+        const ty = v - iy;
+        const wx0 = 1 - tx;
+        const wy0 = 1 - ty;
+        const base = iy * dim + ix;
+        nodeBase[li] = base;
+        nodeTx[li] = tx;
+        nodeTy[li] = ty;
+
+        const bw = nodeWeight[i];
+        gMass[base] += bw * wx0 * wy0;
+        gMass[base + 1] += bw * tx * wy0;
+        gMass[base + dim] += bw * wx0 * ty;
+        gMass[base + dim + 1] += bw * tx * ty;
+      }
+    } else {
+      for (let k = start; k < end; k++) {
+        const i = members[k];
+        const li = k - start;
+        let u = (posX[i] - originX) * invCellW;
+        let v = (posY[i] - originY) * invCellH;
+        let w = (posZ[i] - originZ) * invCellD;
+        if (u < 0) u = 0;
+        else if (u > maxCoord) u = maxCoord;
+        if (v < 0) v = 0;
+        else if (v > maxCoord) v = maxCoord;
+        if (w < 0) w = 0;
+        else if (w > maxCoord) w = maxCoord;
+        const ix = u | 0;
+        const iy = v | 0;
+        const iz = w | 0;
+        const tx = u - ix;
+        const ty = v - iy;
+        const tz = w - iz;
+        const wx0 = 1 - tx;
+        const wy0 = 1 - ty;
+        const wz0 = 1 - tz;
+        const base = iz * dimSq + iy * dim + ix;
+        nodeBase[li] = base;
+        nodeTx[li] = tx;
+        nodeTy[li] = ty;
+        nodeTz[li] = tz;
+
+        const bw = nodeWeight[i];
+        const b0 = bw * wz0;
+        const b1 = bw * tz;
+        gMass[base] += b0 * wx0 * wy0;
+        gMass[base + 1] += b0 * tx * wy0;
+        gMass[base + dim] += b0 * wx0 * ty;
+        gMass[base + dim + 1] += b0 * tx * ty;
+        const baseZ = base + dimSq;
+        gMass[baseZ] += b1 * wx0 * wy0;
+        gMass[baseZ + 1] += b1 * tx * wy0;
+        gMass[baseZ + dim] += b1 * wx0 * ty;
+        gMass[baseZ + dim + 1] += b1 * tx * ty;
+      }
+    }
+
+    // 2. Active lattice vertices
+    let activeCount = 0;
+    if (!is3D) {
+      for (let iy = 0; iy < dim; iy++) {
+        const py = originY + iy * cellH;
+        const row = iy * dim;
+        for (let ix = 0; ix < dim; ix++) {
+          const c = row + ix;
+          if (gMass[c] > 0) {
+            gPosX[c] = originX + ix * cellW;
+            gPosY[c] = py;
+            gPosZ[c] = 0;
+            gActive[activeCount++] = c;
+          }
+        }
+      }
+    } else {
+      for (let iz = 0; iz < dim; iz++) {
+        const pz = originZ + iz * cellD;
+        const slice = iz * dimSq;
+        for (let iy = 0; iy < dim; iy++) {
+          const py = originY + iy * cellH;
+          const row = slice + iy * dim;
+          for (let ix = 0; ix < dim; ix++) {
+            const c = row + ix;
+            if (gMass[c] > 0) {
+              gPosX[c] = originX + ix * cellW;
+              gPosY[c] = py;
+              gPosZ[c] = pz;
+              gActive[activeCount++] = c;
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Pairwise lattice repulsion with isotropic softening
+    const cellSize = Math.max(cellW, cellH, is3D ? cellD : 0);
+    const softening = Math.max(24.0, cellSize * cellSize * 0.72);
+    if (!is3D) {
+      for (let ai = 0; ai < activeCount; ai++) {
+        const a = gActive[ai];
+        const ax = gPosX[a];
+        const ay = gPosY[a];
+        const ma = gMass[a];
+        let afx = gFx[a];
+        let afy = gFy[a];
+        for (let bi = ai + 1; bi < activeCount; bi++) {
+          const b = gActive[bi];
+          const dx = ax - gPosX[b];
+          const dy = ay - gPosY[b];
+          const distSq = dx * dx + dy * dy + softening;
+          const invDist = 1 / Math.sqrt(distSq);
+          const factor = (repulsionStrength * invDist) / distSq;
+          const fa = factor * gMass[b];
+          const fb = factor * ma;
+          afx += dx * fa;
+          afy += dy * fa;
+          gFx[b] -= dx * fb;
+          gFy[b] -= dy * fb;
+        }
+        gFx[a] = afx;
+        gFy[a] = afy;
+      }
+    } else {
+      for (let ai = 0; ai < activeCount; ai++) {
+        const a = gActive[ai];
+        const ax = gPosX[a];
+        const ay = gPosY[a];
+        const az = gPosZ[a];
+        const ma = gMass[a];
+        let afx = gFx[a];
+        let afy = gFy[a];
+        let afz = gFz[a];
+        for (let bi = ai + 1; bi < activeCount; bi++) {
+          const b = gActive[bi];
+          const dx = ax - gPosX[b];
+          const dy = ay - gPosY[b];
+          const dz = az - gPosZ[b];
+          const distSq = dx * dx + dy * dy + dz * dz + softening;
+          const invDist = 1 / Math.sqrt(distSq);
+          const factor = (repulsionStrength * invDist) / distSq;
+          const fa = factor * gMass[b];
+          const fb = factor * ma;
+          afx += dx * fa;
+          afy += dy * fa;
+          afz += dz * fa;
+          gFx[b] -= dx * fb;
+          gFy[b] -= dy * fb;
+          gFz[b] -= dz * fb;
+        }
+        gFx[a] = afx;
+        gFy[a] = afy;
+        gFz[a] = afz;
+      }
+    }
+
+    // 4. CIC force interpolation
+    if (!is3D) {
+      for (let k = start; k < end; k++) {
+        const i = members[k];
+        if (pinnedMask !== null && pinnedMask[i] === 1) {
+          repX[i] = 0;
+          repY[i] = 0;
+          repZ[i] = 0;
+          continue;
+        }
+        const li = k - start;
+        const base = nodeBase[li];
+        const tx = nodeTx[li];
+        const ty = nodeTy[li];
+        const wx0 = 1 - tx;
+        const wy0 = 1 - ty;
+        const w00 = wx0 * wy0;
+        const w10 = tx * wy0;
+        const w01 = wx0 * ty;
+        const w11 = tx * ty;
+        const c10 = base + 1;
+        const c01 = base + dim;
+        const c11 = c01 + 1;
+
+        repX[i] = w00 * gFx[base] + w10 * gFx[c10] + w01 * gFx[c01] + w11 * gFx[c11];
+        repY[i] = w00 * gFy[base] + w10 * gFy[c10] + w01 * gFy[c01] + w11 * gFy[c11];
+        repZ[i] = 0;
+      }
+    } else {
+      for (let k = start; k < end; k++) {
+        const i = members[k];
+        if (pinnedMask !== null && pinnedMask[i] === 1) {
+          repX[i] = 0;
+          repY[i] = 0;
+          repZ[i] = 0;
+          continue;
+        }
+        const li = k - start;
+        const base = nodeBase[li];
+        const tx = nodeTx[li];
+        const ty = nodeTy[li];
+        const tz = nodeTz[li];
         const wx0 = 1 - tx;
         const wy0 = 1 - ty;
         const wz0 = 1 - tz;

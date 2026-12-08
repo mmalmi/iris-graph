@@ -8,6 +8,9 @@ export interface CommunityResult {
   clusterIds: Uint16Array;
   clusterCount: number;
   clusterSizes: Uint32Array;
+  /** Fine-grained Louvain sub-communities nested inside `clusterIds` for galaxy substructure. */
+  subClusterIds: Uint32Array;
+  subClusterCount: number;
   rootClusterIds: Uint16Array;
   rootClusterShares: Float32Array;
 }
@@ -92,6 +95,8 @@ export function detectCommunities(
       clusterIds,
       clusterCount: nodeCount > 0 ? 1 : 0,
       clusterSizes: nodeCount > 0 ? new Uint32Array([nodeCount]) : new Uint32Array(0),
+      subClusterIds: new Uint32Array(nodeCount),
+      subClusterCount: nodeCount > 0 ? 1 : 0,
       rootClusterIds: nodeCount > 0 ? new Uint16Array([0]) : new Uint16Array(0),
       rootClusterShares: nodeCount > 0 ? new Float32Array([1]) : new Float32Array(0),
     };
@@ -149,6 +154,8 @@ export function detectCommunities(
       clusterIds,
       clusterCount: 1,
       clusterSizes: new Uint32Array([nodeCount]),
+      subClusterIds: new Uint32Array(nodeCount),
+      subClusterCount: 1,
       rootClusterIds: new Uint16Array([0]),
       rootClusterShares: new Float32Array([1]),
     };
@@ -161,6 +168,8 @@ export function detectCommunities(
   let curK = kNode;
   const nodeToCur = new Int32Array(nodeCount);
   for (let i = 0; i < nodeCount; i++) nodeToCur[i] = i;
+  let fineSubSnapshot: Int32Array | null = null;
+  let fineSubCount = 0;
 
   const invTwoM = 1 / twoM;
   onProgress?.(0.08);
@@ -229,6 +238,12 @@ export function detectCommunities(
     }
     for (let i = 0; i < nodeCount; i++) {
       nodeToCur[i] = cOf[nodeToCur[i]];
+    }
+    // Capture an intermediate fine hierarchy snapshot (ideally 80–2500 sub-communities)
+    // so even uncapped graphs preserve internal star-forming knots inside each galaxy.
+    if (nextC > 1 && (fineSubSnapshot === null || (nextC >= 60 && nextC <= 2500))) {
+      fineSubSnapshot = nodeToCur.slice();
+      fineSubCount = nextC;
     }
     if (nextC >= curN) break;
 
@@ -466,11 +481,51 @@ export function detectCommunities(
     }
   }
 
+  // Build dense nested sub-cluster IDs:
+  // - When maxClusters consolidated many Louvain communities, use the pre-consolidation `nodeToCur`
+  //   (every sub-cluster is strictly nested inside its merged parent macro-cluster!).
+  // - Otherwise use the finer intermediate Louvain level snapshot so uncapped clusters keep substructure.
+  const usePreConsolidationSub = maxClusters > 0 && curN > maxClusters;
+  const rawSubSource = usePreConsolidationSub
+    ? nodeToCur
+    : (fineSubSnapshot ?? nodeToCur);
+  const rawSubCap = Math.max(1, usePreConsolidationSub ? curN : (fineSubSnapshot ? fineSubCount : curN));
+  const subRemap = new Int32Array(rawSubCap).fill(-1);
+  const subClusterIds = new Uint32Array(nodeCount);
+  let subClusterCount = 0;
+  for (let i = 0; i < nodeCount; i++) {
+    const rawS = rawSubSource[i];
+    if (rawS >= 0 && rawS < rawSubCap) {
+      let mapped = subRemap[rawS];
+      if (mapped === -1) {
+        mapped = subClusterCount++;
+        subRemap[rawS] = mapped;
+      }
+      subClusterIds[i] = mapped;
+    }
+  }
+  if (rootIndex >= 0 && rootIndex < nodeCount) {
+    // Keep root in its primary cluster's densest neighbor sub-cluster if available
+    const rootC = clusterIds[rootIndex];
+    for (let e = 0; e < E; e++) {
+      const u = edges[e * 2];
+      const v = edges[e * 2 + 1];
+      const other = u === rootIndex ? v : v === rootIndex ? u : -1;
+      if (other >= 0 && other < nodeCount && clusterIds[other] === rootC) {
+        subClusterIds[rootIndex] = subClusterIds[other];
+        break;
+      }
+    }
+  }
+  subClusterCount = Math.max(1, subClusterCount);
+
   onProgress?.(1);
   return {
     clusterIds,
     clusterCount,
     clusterSizes,
+    subClusterIds,
+    subClusterCount,
     rootClusterIds: rootBreakdown.rootClusterIds,
     rootClusterShares: rootBreakdown.rootClusterShares,
   };

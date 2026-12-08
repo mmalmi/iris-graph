@@ -207,4 +207,89 @@ describe("GridRepulsionSolver (CIC Particle-Mesh)", () => {
     }
     expect(unpinnedNonZero).toBeGreaterThan(100);
   });
+
+  it("computes isolated per-cluster repulsion via computeSubset with momentum conservation in 2D and 3D", () => {
+    const solver = new GridRepulsionSolver();
+    const clusterA = 320;
+    const clusterB = 240;
+    const N = clusterA + clusterB;
+    const posX = new Float32Array(N);
+    const posY = new Float32Array(N);
+    const posZ = new Float32Array(N);
+    const nodeWeight = new Float32Array(N).fill(1.0);
+    const repX = new Float32Array(N).fill(99);
+    const repY = new Float32Array(N).fill(99);
+    const repZ = new Float32Array(N).fill(99);
+    const members = new Uint32Array(N);
+
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+    for (let i = 0; i < clusterA; i++) {
+      const r = 110 * Math.sqrt((i + 0.5) / clusterA);
+      const a = goldenAngle * i;
+      posX[i] = -400 + Math.cos(a) * r;
+      posY[i] = Math.sin(a) * r;
+      posZ[i] = ((i % 7) - 3) * 8;
+      members[i] = i;
+    }
+    for (let j = 0; j < clusterB; j++) {
+      const i = clusterA + j;
+      const r = 80 * Math.sqrt((j + 0.5) / clusterB);
+      const a = goldenAngle * j;
+      posX[i] = 400 + Math.cos(a) * r;
+      posY[i] = Math.sin(a) * r;
+      posZ[i] = ((j % 5) - 2) * 10;
+      members[i] = i;
+    }
+
+    for (const is3D of [false, true]) {
+      repX.fill(99);
+      repY.fill(99);
+      repZ.fill(99);
+      solver.computeSubset({
+        members,
+        start: 0,
+        end: clusterA,
+        usableGrid: is3D ? 8 : 14,
+        is3D,
+        repulsionStrength: 25,
+        phase: 2,
+        maxBoxHalf: 240,
+        posX,
+        posY,
+        posZ,
+        nodeWeight,
+        pinnedMask: null,
+        repX,
+        repY,
+        repZ,
+      });
+
+      let netX = 0;
+      let netY = 0;
+      let netZ = 0;
+      let sumAbs = 0;
+      for (let i = 0; i < clusterA; i++) {
+        expect(Number.isFinite(repX[i])).toBe(true);
+        expect(Number.isFinite(repY[i])).toBe(true);
+        expect(Number.isFinite(repZ[i])).toBe(true);
+        netX += repX[i];
+        netY += repY[i];
+        netZ += repZ[i];
+        sumAbs += Math.abs(repX[i]) + Math.abs(repY[i]) + (is3D ? Math.abs(repZ[i]) : 0);
+      }
+      expect(sumAbs).toBeGreaterThan(0);
+      expect(Math.abs(netX) / sumAbs).toBeLessThan(1e-5);
+      expect(Math.abs(netY) / sumAbs).toBeLessThan(1e-5);
+      if (is3D) {
+        expect(Math.abs(netZ) / sumAbs).toBeLessThan(1e-5);
+      }
+
+      // Nodes outside the subset must remain completely untouched (zero cross-galaxy shockwave).
+      for (let i = clusterA; i < N; i++) {
+        expect(repX[i]).toBe(99);
+        expect(repY[i]).toBe(99);
+        expect(repZ[i]).toBe(99);
+      }
+    }
+  });
 });

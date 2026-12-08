@@ -855,6 +855,7 @@ void main() {
 
 const NODE_FRAG = `
 precision mediump float;
+uniform float uAdditiveGain;
 varying vec3 vColor;
 varying float vBrilliance;
 varying float vHighlight;
@@ -866,12 +867,14 @@ void main() {
   float r2 = dot(p, p);
   if (r2 > 1.0) discard;
 
-  // Fast polynomial glow path for tiny distant background stars (skips sqrt/exp on 90%+ of 100k stars)
+  // Fast polynomial glow path for tiny distant background stars (skips sqrt/exp on 90%+ of 100k stars).
+  // Under additive blending, sparse halo stars remain crisp pinpoints while dense cores bloom luminous.
   if (vPointSize <= 4.2 && vHighlight < 0.5) {
     float bright = vBrilliance;
     float falloff = 1.0 - r2;
-    vec3 starCol = mix(vColor, vec3(1.0, 0.99, 1.0), falloff * falloff * mix(0.10, 0.72, bright));
-    float alpha = falloff * 0.92 * bright * vDepthFade;
+    float spark = falloff * falloff;
+    vec3 starCol = mix(vColor, vec3(1.0, 0.99, 1.0), spark * falloff * mix(0.05, 0.36, bright));
+    float alpha = (spark * 0.72 + falloff * 0.22) * bright * vDepthFade * uAdditiveGain;
     if (vHighlight < -0.5) {
       starCol *= ${SPOTLIGHT_DIM.nodeColorScale.toFixed(3)};
       alpha *= ${SPOTLIGHT_DIM.nodeAlphaScale.toFixed(3)};
@@ -895,14 +898,15 @@ void main() {
     r = sqrt(r2);
   }
 
-  // Luminous star-like dot: distance-weighted brilliance (1° pops bright on top; 2°/3°/4° step down cleanly)
-  float core = smoothstep(0.56, 0.08, r);
-  float disc = smoothstep(0.84, 0.34, r);
-  float corona = exp(-r2 * 3.5);
+  // Luminous star-like dot: calibrated under additive blending so dense zoomed-in knots stay rich & colored
+  float core = smoothstep(0.50, 0.06, r);
+  float disc = smoothstep(0.80, 0.30, r);
+  float corona = exp(-r2 * 4.4);
   float bright = vHighlight > 0.5 ? 1.0 : vBrilliance;
-  float coreMix = core * mix(0.10, 0.94, bright);
+  float zoomGain = vHighlight > 0.5 ? 1.0 : mix(uAdditiveGain, 0.60, smoothstep(4.2, 13.5, vPointSize));
+  float coreMix = core * mix(0.08, 0.68, bright);
   vec3 starCol = mix(vColor, vec3(1.0, 0.99, 1.0), coreMix);
-  float alpha = max(disc * 0.96, corona * 0.58) * bright * vDepthFade;
+  float alpha = max(disc * 0.84, corona * 0.44) * bright * vDepthFade * zoomGain;
   if (vHighlight < -0.5) {
     starCol *= ${SPOTLIGHT_DIM.nodeColorScale.toFixed(3)};
     alpha *= ${SPOTLIGHT_DIM.nodeAlphaScale.toFixed(3)};
@@ -1412,6 +1416,7 @@ export class NetworkGraphRenderer {
     uPointScale: WebGLUniformLocation | null;
     uIs3D: WebGLUniformLocation | null;
     uMinPointSize: WebGLUniformLocation | null;
+    uAdditiveGain: WebGLUniformLocation | null;
     aPos: number;
     aColor: number;
     aSize: number;
@@ -1802,6 +1807,7 @@ export class NetworkGraphRenderer {
         uPointScale: gl.getUniformLocation(this.nodeProg, "uPointScale"),
         uIs3D: gl.getUniformLocation(this.nodeProg, "uIs3D"),
         uMinPointSize: gl.getUniformLocation(this.nodeProg, "uMinPointSize"),
+        uAdditiveGain: gl.getUniformLocation(this.nodeProg, "uAdditiveGain"),
         aPos: gl.getAttribLocation(this.nodeProg, "aPos"),
         aColor: gl.getAttribLocation(this.nodeProg, "aColor"),
         aSize: gl.getAttribLocation(this.nodeProg, "aSize"),
@@ -2627,8 +2633,8 @@ export class NetworkGraphRenderer {
           a = Math.min(0.42, baseEdgeAlpha * (isMutual ? 2.2 : 1.55));
         } else {
           rgb = BRIDGE_EDGE_RGB;
-          // Gossamer cross-cluster bridges keep space between clusters open and clean
-          a = baseEdgeAlpha * 0.42;
+          // Gossamer cross-cluster bridges keep dark cosmic space between galaxies velvety and clean
+          a = baseEdgeAlpha * 0.24;
         }
       } else {
         rgb = colorForDistance(data.edgeDistances[e]);
@@ -4752,10 +4758,10 @@ export class NetworkGraphRenderer {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
 
-    // 3. Draw all luminous star-dot nodes in 1 draw call
+    // 3. Draw all luminous star-dot nodes in 1 draw call (additive starlight glow)
     if (N > 0 && this.nodeProg && this.nodeLocs) {
       const loc = this.nodeLocs;
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
       gl.useProgram(this.nodeProg);
       gl.uniformMatrix4fv(loc.uMVP, false, this.mvpMat);
       gl.uniform1f(loc.uPixelRatio, glDpr);
@@ -4764,6 +4770,10 @@ export class NetworkGraphRenderer {
       gl.uniform1f(
         loc.uMinPointSize,
         N > 200_000 ? 1.2 : N > 25_000 ? 1.4 : N > 10_000 ? 1.6 : 1.8
+      );
+      gl.uniform1f(
+        loc.uAdditiveGain,
+        N > 150_000 ? 0.30 : N > 60_000 ? 0.36 : N > 20_000 ? 0.44 : N > 5_000 ? 0.60 : 0.82
       );
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.nodePosBuf);
@@ -4792,6 +4802,7 @@ export class NetworkGraphRenderer {
       gl.disableVertexAttribArray(loc.aColor);
       gl.disableVertexAttribArray(loc.aSize);
       gl.disableVertexAttribArray(loc.aHighlight);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
 
     // 4. Draw live Nostr mention curved arc trails + radiant comet heads

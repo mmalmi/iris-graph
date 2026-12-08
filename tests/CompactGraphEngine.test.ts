@@ -161,6 +161,18 @@ describe("CompactSocialGraph CSR engine", () => {
     expect(capped10.clusterCount).toBeGreaterThanOrEqual(6);
     expect(capped10.clusterIds[sub5k.rootIndex]).toBe(capped10.rootClusterIds[0]);
     expect(capped10.rootClusterShares.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 4);
+
+    // Pre-consolidation fine Louvain sub-clusters are preserved and strictly nested inside macro-clusters
+    expect(capped10.subClusterIds.length).toBe(sub5k.nodeCount);
+    expect(capped10.subClusterCount).toBeGreaterThan(capped10.clusterCount);
+    const subParent = new Int32Array(capped10.subClusterCount).fill(-1);
+    for (let i = 0; i < sub5k.nodeCount; i++) {
+      const sc = capped10.subClusterIds[i];
+      const mc = capped10.clusterIds[i];
+      expect(sc).toBeLessThan(capped10.subClusterCount);
+      if (subParent[sc] === -1) subParent[sc] = mc;
+      else expect(subParent[sc]).toBe(mc);
+    }
   });
 
   it("extracts unlimited visual subgraphs without 120k clamping and clamps huge community counts safely", () => {
