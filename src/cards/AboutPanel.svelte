@@ -3,17 +3,17 @@
   const LINKS = [
     {
       id: "git-iris",
-      title: "nostr-social-graph source code",
+      title: "iris-graph source code",
       subtitle: "Decentralized git · git.iris.to",
-      href: "https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/nostr-social-graph",
+      href: "https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-graph",
       badgeClassName: "",
       kind: "git-iris" as const,
     },
     {
       id: "github",
       title: "GitHub",
-      subtitle: "mmalmi/nostr-social-graph",
-      href: "https://github.com/mmalmi/nostr-social-graph",
+      subtitle: "mmalmi/iris-graph",
+      href: "https://github.com/mmalmi/iris-graph",
       badgeClassName: "bg-violet-500/15 border border-violet-400/25 text-violet-200",
       kind: "github" as const,
     },

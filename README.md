@@ -1,28 +1,27 @@
-# Social graph demo
+# iris-graph
 
-Explore follow distances, mute relationships, and an interactive 3D/2D WebGL network graph at [graph.iris.to](https://graph.iris.to).
+Interactive 2D/3D WebGL explorer for Nostr's decentralized web of trust, live at [graph.iris.to](https://graph.iris.to).
 
 ## Architecture
 
-- **Web Worker CSR graph engine** (`src/worker/compactGraph.ts`): decodes v2–v5 binary snapshots directly into compact TypedArray CSR structures with flat `Int32Array` distance tables, keeping UI interaction non-blocking even on the full 363k-user / 17.4M-edge Nostr graph.
-- **3D/2D WebGL visualizer** (`src/cards/NetworkGraph.tsx`, `src/graph/webglRenderer.ts`, `src/graph/layoutWorker.ts`): adapted and optimized from the original `irislib/iris-messenger` `NetworkGraph.tsx`, running Barnes-Hut force-directed layout in a dedicated Web Worker and rendering nodes, edges, and directional flow particles in three WebGL draw calls.
-- **Graph datasets**: ships an expanded binary v5 snapshot (`public/social-graph-expanded.bin`, 120k users / ~1M edges) generated via `pnpm --filter nostr-social-graph exec tsx scripts/refreshExamplesExpandedGraph.ts`, plus one-click loading of the full live signed Hashtree snapshot (`social-graph-v4.bin` and `profile-data.json`).
+- **Web Worker CSR graph engine** (`src/worker/compactGraph.ts`): decodes v2–v5 `nostr-social-graph` binary snapshots into compact TypedArray CSR structures with flat `Int32Array` distance tables, keeping UI interaction non-blocking even on the full 450k+ user Nostr graph.
+- **3D/2D WebGL visualizer & layout worker** (`src/cards/NetworkGraph.svelte`, `src/graph/webglRenderer.ts`, `src/graph/layoutWorker.ts`, `src/graph/gridRepulsion.ts`): runs Louvain community detection and Cloud-in-Cell Particle-Mesh / Barnes-Hut force-directed layout in a dedicated Web Worker.
+- **Graph datasets**: ships an expanded binary v5 snapshot (`public/social-graph-expanded.bin`, 120k users / ~1M follows) refreshed via `pnpm run snapshot:refresh`, plus one-click loading of the full live signed Hashtree snapshot (`social-graph-v4.bin` and `profile-data.json`) via `nostr-social-graph/hashtreeSnapshot`.
 
-## Data
+## Development
 
-Applications can read the signed graph, mobile projections and public profile
-files directly from the [named Hashtree snapshot](../PUBLIC_GRAPH_SYNC.md#snapshot-and-local-data-rules).
-The [checksum-pinned bootstrap](../README.md#published-bootstrap-snapshot) is also
-available with the library. See the [server guide](../server/README.md) to run
-your own crawler.
+```sh
+pnpm install
+pnpm run dev        # local Vite dev server
+pnpm test           # Vitest unit tests
+pnpm run check      # svelte-check typechecking
+pnpm run build      # production build to dist/
+pnpm run e2e        # Playwright browser E2E suite
+```
 
 ## Profile search index
 
-The demo can search indexes with legacy 32-byte keys and versioned 33-byte keys.
-New index writes use versioned CHK keys. Upgrade readers before publishing an updated index.
-
-To point the examples search at a hashtree index, set `VITE_PROFILE_SEARCH_INDEX=nhash1qqsgm4ex4d4dxgz39hj6q7t7ax7u4k57gp2zkjuxtfga7wpw6dy6xpg9yqu6y09zecw9hzettkaulu928dt58ndt0h2exw6qg5kxyrprucz0cukym2c` (and optionally `VITE_BLOSSOM_SERVERS=url1,url2`).
-To publish the profile search index to Blossom, run `BLOSSOM_NSEC=... pnpm publish-profile-index`.
+To point search at a Hashtree profile index, set `VITE_PROFILE_SEARCH_INDEX=nhash1...` (and optionally `VITE_BLOSSOM_SERVERS=url1,url2`).
 
 ## Hashtree release
 
@@ -36,4 +35,6 @@ IRIS_NATIVE_RELEASE_GATE=/path/to/iris-apps/scripts/native-release-gate.mjs \
 
 Use `--dry-run` to preview the release plan without executing it.
 
-[Back to the overview](../../README.md)
+## Related
+
+- Core TS/Rust library, crawler, and server: [nostr-social-graph](https://github.com/mmalmi/nostr-social-graph)

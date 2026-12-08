@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
-import mobileGraphUrl from "../../../data/socialGraph.bin?url";
-import profileDataUrl from "../../../data/profileData.json?url";
+import mobileGraphUrl from "nostr-social-graph/data/socialGraph.bin?url";
+import profileDataUrl from "nostr-social-graph/data/profileData.json?url";
 import expandedMeta from "../utils/expandedGraphMeta.json";
 import { settingsStore } from "../utils/settings";
 import { deriveExploreBucketsFromSizeByDistance } from "../utils/profileStability";

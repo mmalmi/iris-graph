@@ -1,5 +1,20 @@
-import { ProfileSearchIndex } from "../../../scripts/profileSearchIndex";
-import { BlossomStore, nhashDecode, type BlossomServer } from "../../../scripts/hashtreeAdapter";
+import { BlossomStore, nhashDecode, type BlossomServer, type CID, type Store } from "@hashtree/core";
+import { SearchIndex, type SearchOptions as IndexSearchOptions } from "@hashtree/index";
+
+class ProfileSearchIndex {
+  private readonly searchIndex: SearchIndex;
+
+  constructor(
+    store: Store,
+    private readonly prefix = "p:"
+  ) {
+    this.searchIndex = new SearchIndex(store);
+  }
+
+  search(root: CID | null, query: string, options?: IndexSearchOptions) {
+    return this.searchIndex.search(root, this.prefix, query, options);
+  }
+}
 
 export type SearchProfile = {
   pubKey: string;

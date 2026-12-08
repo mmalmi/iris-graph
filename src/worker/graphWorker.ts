@@ -545,7 +545,7 @@ async function handleLoadFullSnapshot(includeProfiles: boolean): Promise<void> {
       progressTotal: status.fullSnapshotBytes,
       error: null,
     });
-    const { openGraphSnapshot } = await import("../../../src/hashtreeSnapshot");
+    const { openGraphSnapshot } = await import("nostr-social-graph/hashtreeSnapshot");
     const snap = await openGraphSnapshot({ signal: controller.signal });
     const fullSize = snap.manifest.files["social-graph-v4.bin"].size;
     const profSize = snap.manifest.files["profile-data.json"].size;
@@ -582,7 +582,8 @@ async function handleLoadFullSnapshot(includeProfiles: boolean): Promise<void> {
     });
 
     if (includeProfiles && profiles.label !== "full" && profiles.label !== "full-cached") {
-      const profCount = snap.manifest.stats?.profiles ?? expandedMeta.fullProfiles;
+      const manifestStats = (snap.manifest as { stats?: { profiles?: number } }).stats;
+      const profCount = manifestStats?.profiles ?? expandedMeta.fullProfiles;
       const profLabel = profCount
         ? `Downloading ~${Math.round(profCount / 1000)}k live profiles…`
         : "Downloading live profiles…";
@@ -642,7 +643,7 @@ async function handleLoadFullProfiles(): Promise<void> {
       progressTotal: status.fullProfileDataBytes,
       error: null,
     });
-    const { openGraphSnapshot } = await import("../../../src/hashtreeSnapshot");
+    const { openGraphSnapshot } = await import("nostr-social-graph/hashtreeSnapshot");
     const snap = await openGraphSnapshot({ signal: controller.signal });
     const profSize = snap.manifest.files["profile-data.json"].size;
     const profBytes = await snap.readFile("profile-data.json", {
