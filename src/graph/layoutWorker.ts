@@ -129,6 +129,11 @@ let diskNX = new Float32Array(0);
 let diskNY = new Float32Array(0);
 let diskNZ = new Float32Array(0);
 let slotMass = new Float64Array(0);
+let slotSize = new Uint32Array(0);
+let slotArmOffset = new Float32Array(0);
+let slotWinding = new Float32Array(0);
+let slotArmCount = new Uint8Array(0);
+let slotSwirlSign = new Int8Array(0);
 let slotOffsets = new Uint32Array(0);
 let slotMembers = new Uint32Array(0);
 
@@ -153,6 +158,11 @@ function ensureClusterBuffers(capacity: number): void {
   diskNY = new Float32Array(capacity);
   diskNZ = new Float32Array(capacity);
   slotMass = new Float64Array(capacity);
+  slotSize = new Uint32Array(capacity);
+  slotArmOffset = new Float32Array(capacity);
+  slotWinding = new Float32Array(capacity);
+  slotArmCount = new Uint8Array(capacity);
+  slotSwirlSign = new Int8Array(capacity);
 }
 
 function rebuildSlotMembership(): void {
@@ -240,10 +250,16 @@ function buildClusterSlots(
     clusterToSlot[slotOrder[s]] = s;
   }
 
-  const maxSpread = 124 * Math.pow(layoutScale, 0.54);
+  const maxSpread = 148 * Math.pow(layoutScale, 0.54);
   for (let s = 0; s < majorClusterCount; s++) {
-    const cSize = Math.max(1, sizes[slotOrder[s]] ?? 1);
+    const c = slotOrder[s];
+    const cSize = Math.max(1, sizes[c] ?? 1);
+    slotSize[s] = cSize;
     slotRadius[s] = Math.min(maxSpread, 24 + Math.sqrt(cSize) * 3.7);
+    slotArmOffset[s] = hashUnit(c * 59 + 13) * Math.PI * 2;
+    slotArmCount[s] = cSize >= 3500 && hashUnit(c * 107 + 29) > 0.78 ? 3 : 2;
+    slotWinding[s] = 2.9 + hashUnit(c * 89 + 7) * 1.15;
+    slotSwirlSign[s] = (c & 1) === 0 ? 1 : -1;
     // Deterministic tilted galactic disk orthonormal basis (u, v, n) per macro-galaxy in 3D
     if (is3D) {
       const inc = s === 0 ? 0.42 : 0.25 + hashUnit(s * 73 + 19) * 1.15;
@@ -906,8 +922,9 @@ function initializeClusterPositions(
     }
   }
 
-  // 2-level galactic substructure: place fine Louvain sub-communities as galactic nuclei,
-  // spiral arms, and tidal streams aligned with real inter-galaxy bridge edges!
+  // 2-level galactic structure: each macro-cluster is ONE coherent grand-design galaxy with
+  // a single luminous nucleus/bulge and sweeping logarithmic spiral arms; fine Louvain
+  // sub-communities sit along those arms as glowing star-forming nebulae (not nested mini-galaxies).
   const sCount = Math.max(1, subClusterCount);
   const hasSubHierarchy = subClusterIds.length === N && sCount > 1;
   const subSize = new Uint32Array(sCount);
@@ -955,10 +972,33 @@ function initializeClusterPositions(
     }
   }
 
-  const subAnchorX = new Float32Array(sCount);
-  const subAnchorY = new Float32Array(sCount);
-  const subAnchorZ = new Float32Array(sCount);
-  const subSpreadArr = new Float32Array(sCount);
+  // Per-macro-galaxy spiral parameters (synchronized with slot arrays so seeding and physics share exact arms)
+  const galArmOffset = new Float32Array(cCount);
+  const galWinding = new Float32Array(cCount);
+  const galArmCount = new Uint8Array(cCount);
+  const galSwirlSign = new Int8Array(cCount);
+  for (let c = 0; c < cCount; c++) {
+    const slot = c < slotLen ? clusterToSlot[c] : -1;
+    if (slot >= 0 && slot < sectorCount) {
+      galArmOffset[c] = slotArmOffset[slot];
+      galArmCount[c] = slotArmCount[slot];
+      galWinding[c] = slotWinding[slot];
+      galSwirlSign[c] = slotSwirlSign[slot];
+    } else {
+      galArmOffset[c] = hashUnit(c * 59 + 13) * Math.PI * 2;
+      galArmCount[c] = 2;
+      galWinding[c] = 2.9 + hashUnit(c * 89 + 7) * 1.15;
+      galSwirlSign[c] = (c & 1) === 0 ? 1 : -1;
+    }
+  }
+
+  // Each fine Louvain sub-cluster is assigned a position (rNorm, armIndex, radialSpan) along
+  // its parent macro-galaxy's SINGLE global logarithmic spiral.
+  const subRNorm = new Float32Array(sCount);
+  const subArmIdx = new Uint8Array(sCount);
+  const subRadSpan = new Float32Array(sCount);
+  const subAngBias = new Float32Array(sCount);
+  const subIsCore = new Uint8Array(sCount);
   const subPlaced = new Uint8Array(sCount);
 
   if (hasSubHierarchy) {
@@ -975,25 +1015,16 @@ function initializeClusterPositions(
       list.sort((a, b) => subSize[b] - subSize[a] || a - b);
       const slot = c < slotLen ? clusterToSlot[c] : -1;
       const hasSlot = slot >= 0 && slot < sectorCount;
-      const baseX = hasSlot ? sectorX[slot] : tailAnchorX[c];
-      const baseY = hasSlot ? sectorY[slot] : tailAnchorY[c];
-      const baseZ = hasSlot ? sectorZ[slot] : tailAnchorZ[c];
-      const cSize = Math.max(1, clusterSizes[c] ?? 1);
-      const galaxyR = hasSlot ? slotRadius[slot] : Math.min(22 + Math.sqrt(cSize) * 3.0, 56);
       const ux = hasSlot ? diskUX[slot] : 1;
       const uy = hasSlot ? diskUY[slot] : 0;
       const uz = hasSlot ? diskUZ[slot] : 0;
       const vx = hasSlot ? diskVX[slot] : 0;
       const vy = hasSlot ? diskVY[slot] : 1;
       const vz = hasSlot ? diskVZ[slot] : 0;
-      const nx = hasSlot ? diskNX[slot] : 0;
-      const ny = hasSlot ? diskNY[slot] : 0;
-      const nz = hasSlot ? diskNZ[slot] : 1;
-      const swirlSign = (c & 1) === 0 ? 1 : -1;
       const K = list.length;
+      const arms = galArmCount[c] || 2;
 
-      // Aggregate this galaxy's total tidal direction so one spiral arm faces its strongest
-      // neighbor naturally, without collapsing all sub-clusters onto a single radial skewer!
+      // Orient the galaxy's primary spiral arm toward its strongest inter-galaxy tidal neighbor
       let galTideU = 0;
       let galTideV = 0;
       for (let rank = 0; rank < K; rank++) {
@@ -1006,46 +1037,42 @@ function initializeClusterPositions(
           galTideV += tx * vx + ty * vy + tz * vz;
         }
       }
-      const armOffset =
-        galTideU * galTideU + galTideV * galTideV > 1e-4
-          ? Math.atan2(galTideV, galTideU)
-          : hashUnit(c * 59 + 13) * Math.PI * 2;
+      if (galTideU * galTideU + galTideV * galTideV > 1e-4) {
+        const tidePhase = Math.atan2(galTideV, galTideU);
+        galArmOffset[c] = tidePhase;
+        if (hasSlot) slotArmOffset[slot] = tidePhase;
+      }
 
+      const cSize = Math.max(1, clusterSizes[c] ?? 1);
       for (let rank = 0; rank < K; rank++) {
         const sc = list[rank];
         const sz = Math.max(1, subSize[sc]);
         const frac = K > 1 ? rank / (K - 1) : 0;
-        let lx = 0;
-        let ly = 0;
-        let lz = 0;
-        if (rank > 0) {
-          // 2-arm logarithmic spiral placement for ALL fine sub-clusters:
-          // dense bright galactic nucleus tapering into two sweeping spiral arms of star-forming knots.
-          const maxRNorm = Math.min(0.86, 0.34 + 0.10 * (K - 1));
-          const rNorm = 0.16 + maxRNorm * Math.pow(frac, 1.15);
-          const rSub = galaxyR * rNorm;
-          const arm = (rank & 1) * Math.PI;
-          const jitter = (hashUnit(sc * 43 + 11) - 0.5) * 0.48;
-          const theta = armOffset + arm + swirlSign * (0.45 + rNorm * 3.1) + jitter;
-          lx = Math.cos(theta) * rSub;
-          ly = Math.sin(theta) * rSub;
-          if (is3D) {
-            const bulge = 0.11 + 0.18 * Math.exp(-rNorm * 2.2);
-            lz = (hashUnit(sc * 101 + 3) * 2 - 1) * galaxyR * bulge;
-          }
+        const sizeShare = Math.sqrt(sz / cSize);
+        if (rank === 0) {
+          subIsCore[sc] = 1;
+          subRNorm[sc] = 0;
+          subArmIdx[sc] = 0;
+          // Core sub-cluster spans from bright nucleus out into the roots of the arms
+          subRadSpan[sc] = Math.max(0.28, Math.min(0.62, 0.24 + sizeShare * 0.55));
+          subAngBias[sc] = 0;
+        } else {
+          subIsCore[sc] = 0;
+          // Core-concentrated radial progression along the galaxy's grand spiral arms
+          const maxRNorm = Math.min(0.92, 0.36 + 0.10 * (K - 1));
+          subRNorm[sc] = 0.12 + maxRNorm * Math.pow(frac, 1.24);
+          subArmIdx[sc] = rank % arms;
+          // Sub-cluster radial thickness scales gently with its share of the galaxy so knots weave seamlessly
+          subRadSpan[sc] = Math.max(0.11, Math.min(0.32, 0.09 + sizeShare * 0.34));
+          // Slight deterministic angular offset along the arm width so knots look organic, not robotic beads
+          subAngBias[sc] = (hashUnit(sc * 43 + 11) - 0.5) * 0.30;
         }
-        subAnchorX[sc] = baseX + ux * lx + vx * ly + nx * lz;
-        subAnchorY[sc] = baseY + uy * lx + vy * ly + ny * lz;
-        subAnchorZ[sc] = is3D ? baseZ + uz * lx + vz * ly + nz * lz : 0;
-        // Generous sub-cluster overlap weaves knots into continuous luminous arms instead of isolated dots
-        subSpreadArr[sc] = Math.max(20, Math.min(galaxyR * 0.68, 17 + Math.sqrt(sz) * 2.4));
         subPlaced[sc] = 1;
       }
     }
   }
 
   const seenInCluster = new Uint32Array(cCount);
-  const seenInSub = new Uint32Array(sCount);
 
   for (let i = 0; i < N; i++) {
     const d = Math.min(distances[i], 15);
@@ -1065,55 +1092,82 @@ function initializeClusterPositions(
     const sc = hasSubHierarchy ? subClusterIds[i] : 0;
     const useSub = hasSubHierarchy && sc < sCount && subPlaced[sc] === 1;
 
-    let baseX: number;
-    let baseY: number;
-    let baseZ: number;
-    let spread: number;
-    let localIdx: number;
-    let localTotal: number;
-    if (useSub) {
-      baseX = subAnchorX[sc];
-      baseY = subAnchorY[sc];
-      baseZ = subAnchorZ[sc];
-      spread = subSpreadArr[sc];
-      localIdx = seenInSub[sc]++;
-      localTotal = Math.max(1, subSize[sc]);
-    } else if (hasSlot) {
-      baseX = sectorX[slot];
-      baseY = sectorY[slot];
-      baseZ = sectorZ[slot];
-      spread = slotRadius[slot];
-      localIdx = seenInCluster[c]++;
-      localTotal = Math.max(1, clusterSizes[c] ?? 1);
+    const cSize = Math.max(1, clusterSizes[c] ?? 1);
+    const baseX = hasSlot ? sectorX[slot] : tailAnchorX[c];
+    const baseY = hasSlot ? sectorY[slot] : tailAnchorY[c];
+    const baseZ = hasSlot ? sectorZ[slot] : tailAnchorZ[c];
+    const galaxyR = hasSlot ? slotRadius[slot] : Math.min(22 + Math.sqrt(cSize) * 3.0, 56);
+    const localIdx = seenInCluster[c]++;
+
+    // Deterministic per-star random variates (approximate Gaussian via Irwin-Hall sum of 2 uniforms)
+    const uR = hashUnit((i + 1) * 2654435761 ^ (c * 97 + 13));
+    const g1 =
+      hashUnit((i + 1) * 1597334677 ^ 0x517cc1b7) +
+      hashUnit((i + 1) * 3812015801 ^ 0x9e3779b9) -
+      1.0; // [-1, 1] triangular-Gaussian
+    const g2 =
+      hashUnit((i + 1) * 2246822519 ^ 0x85ebca6b) +
+      hashUnit((i + 1) * 3266489917 ^ 0xc2b2ae35) -
+      1.0; // [-1, 1]
+    const haloRoll = hashUnit((i + 1) * 668265263 ^ (sc * 31 + 7));
+
+    // High-degree hubs pull inward toward the single luminous galactic nucleus / inner bar
+    const degLog = Math.log1p(nodeDegree[i]);
+    const hubPull = 1 / (1 + degLog * 0.34);
+
+    const arms = galArmCount[c] || 2;
+    const armStep = (Math.PI * 2) / arms;
+    const armOffset = galArmOffset[c];
+    const winding = galWinding[c] || 3.1;
+    const swirlSign = galSwirlSign[c] || 1;
+
+    let rNorm: number;
+    let armIndex: number;
+    let angBias = 0;
+
+    if (useSub && subIsCore[sc] === 0) {
+      // Spiral-arm star-forming nebula: radial band centered at subRNorm[sc], stretched along the galaxy's arm!
+      const rawRNorm = subRNorm[sc] + g1 * subRadSpan[sc] * 1.45;
+      // Exponential feathery halo tail for the outermost ~18% low-degree leaves
+      const tailBoost = haloRoll > 0.82 ? (-Math.log(1 - (haloRoll - 0.82) * 4.8)) * 0.16 : 0;
+      rNorm = Math.max(0.03, (rawRNorm + tailBoost) * (0.55 + 0.45 * hubPull));
+      armIndex = subArmIdx[sc];
+      angBias = subAngBias[sc];
     } else {
-      baseX = tailAnchorX[c];
-      baseY = tailAnchorY[c];
-      baseZ = tailAnchorZ[c];
-      const cSize = Math.max(1, clusterSizes[c] ?? 1);
-      spread = Math.min(20 + Math.sqrt(cSize) * 3.0, 56);
-      localIdx = seenInCluster[c]++;
-      localTotal = cSize;
+      // Dominant core / single-subcluster galaxy: exponential surface brightness from bright nucleus into arms
+      const radialScale = useSub ? Math.max(0.42, subRadSpan[sc] * 1.15) : 0.44;
+      rNorm = (-Math.log(1 - uR * 0.96)) * radialScale * hubPull;
+      armIndex = localIdx % arms;
     }
 
-    // Feathery exponential radial galaxy profile (dense luminous nucleus fading smoothly into deep space)
-    // with high-degree hubs pulled closer to their sub-cluster core + subtle 2-arm spiral density wave.
-    const u = hashUnit((i + 1) * 2654435761 ^ (sc * 97 + 13));
-    const hubPull = 1 / (1 + Math.log1p(nodeDegree[i]) * 0.42);
-    const expR = spread * (-Math.log(1 - u * 0.95)) * 0.40 * hubPull;
-    const swirlSign = (c & 1) === 0 ? 1 : -1;
-    const armPick = (localIdx & 1) * Math.PI;
-    const armScatter =
-      (hashUnit((i + 1) * 1597334677 ^ 0x517cc1b7) +
-        hashUnit((i + 1) * 3812015801 ^ 0x9e3779b9) -
-        1.0) *
-      1.15;
-    const spiralPhase = hashUnit(c * 59 + 13) * Math.PI * 2;
-    const theta =
-      localTotal > 120
-        ? spiralPhase + armPick + swirlSign * (expR / Math.max(18, spread)) * 2.2 + armScatter
-        : goldenAngle * localIdx + (useSub ? sc : c) * 1.7;
-    const lx = Math.cos(theta) * expR;
-    const ly = Math.sin(theta) * expR;
+    const rWorld = galaxyR * rNorm;
+    // True logarithmic spiral: theta(r) = armOffset + arm * 2pi/arms + swirlSign * winding * ln(1 + r / rCore)
+    const logSpiralAngle = swirlSign * winding * (Math.log1p(rNorm * 4.4) / Math.log1p(4.4));
+
+    // Smoothly blend from an axisymmetric/barred glowing galactic bulge at rNorm -> 0
+    // into crisp sweeping spiral arms across the disk, plus ~10% diffuse inter-arm disk stardust.
+    const bulgeMix = Math.exp(-rNorm * 5.2);
+    const isDiffuseDisk = haloRoll < 0.10;
+    const dwarfSoftness = cSize < 450 ? 1.55 : 1.0;
+    const armWidth = (0.14 + 0.19 * Math.min(1.4, rNorm)) * dwarfSoftness;
+
+    let theta: number;
+    if (isDiffuseDisk) {
+      // Soft inter-arm disk & outer halo stardust so arms glow inside a continuous galactic disk
+      theta = armOffset + hashUnit((i + 1) * 1103515245 ^ 0x27d4eb2f) * Math.PI * 2;
+    } else if (bulgeMix > 0.56) {
+      // Luminous central bulge with subtle galactic bar alignment along armOffset
+      const bulgeAngle = goldenAngle * localIdx + c * 1.7;
+      const barPull = (1 - bulgeMix) * 0.65;
+      const targetBar = armOffset + (armIndex % 2) * Math.PI;
+      const diff = Math.atan2(Math.sin(targetBar - bulgeAngle), Math.cos(targetBar - bulgeAngle));
+      theta = bulgeAngle + diff * barPull;
+    } else {
+      theta = armOffset + armIndex * armStep + logSpiralAngle + angBias * 0.55 + g2 * armWidth * Math.PI * 0.52;
+    }
+
+    const lx = Math.cos(theta) * rWorld;
+    const ly = Math.sin(theta) * rWorld;
 
     if (is3D) {
       const ux = hasSlot ? diskUX[slot] : 1;
@@ -1125,9 +1179,9 @@ function initializeClusterPositions(
       const nx = hasSlot ? diskNX[slot] : 0;
       const ny = hasSlot ? diskNY[slot] : 0;
       const nz = hasSlot ? diskNZ[slot] : 1;
-      // Central galactic bulge is thicker; outer disk/halo flattens smoothly along tilted plane
-      const zScale = 0.14 + 0.24 * Math.exp(-expR / Math.max(12, spread * 0.55));
-      const lz = (hashUnit(i * 193 + localTotal * 7 + 5) * 2 - 1) * expR * zScale;
+      // Thick glowing 3D central galactic bulge tapering smoothly into a crisp inclined spiral disk
+      const zScale = 0.08 + 0.30 * Math.exp(-rNorm * 2.6);
+      const lz = (hashUnit(i * 193 + cSize * 7 + 5) * 2 - 1) * Math.max(rWorld, galaxyR * 0.14) * zScale;
       posX[i] = baseX + ux * lx + vx * ly + nx * lz;
       posY[i] = baseY + uy * lx + vy * ly + ny * lz;
       posZ[i] = baseZ + uz * lx + vz * ly + nz * lz;
@@ -1156,7 +1210,7 @@ function computeGridRepulsion(repulsionStrength: number): void {
     repX.fill(0);
     repY.fill(0);
     if (is3D) repZ.fill(0);
-    const targetRepF = is3D ? 6.8 : 5.8;
+    const targetRepF = is3D ? 5.6 : 4.2;
     for (let s = 0; s < M; s++) {
       const start = slotOffsets[s];
       const end = slotOffsets[s + 1];
@@ -1275,11 +1329,11 @@ function stepPhysics(): void {
         mult = isMutual ? 0.14 : 0.08;
       }
     } else if (sameSub) {
-      // Keep star-forming knots distinct yet embedded inside continuous luminous arms
-      mult = isMutual ? 1.44 : 1.04;
+      // Sub-communities stay softly cohesive as star-forming nebulae along the galaxy's arms
+      mult = isMutual ? 1.24 : 0.90;
     } else if (sameCluster) {
-      // Intra-galaxy arms weave sub-clusters into continuous galactic clouds
-      mult = isMutual ? 1.18 : 0.82;
+      // Intra-galaxy edges weave the entire macro-cluster into one continuous galaxy
+      mult = isMutual ? 1.16 : 0.84;
     } else {
       mult = isMutual ? 0.14 : 0.07;
     }
@@ -1363,11 +1417,12 @@ function stepPhysics(): void {
   }
 
   // Ultra-light global centering + per-galaxy equilibrium (tapering 1/r halo gravity +
-  // calibrated Keplerian differential swirl in each galaxy's tilted disk plane).
+  // Lin-Shu spiral density wave potential + subtle Keplerian differential swirl in each galaxy's disk plane).
   const centerK = 0.0011 * alpha;
   const gravK = (is3D ? 0.017 : 0.015) * alpha;
-  const swirlK = 1.85 * alpha * alpha;
-  const diskFlatBase = 0.062 * alpha;
+  const waveBaseAccel = (is3D ? 4.5 : 7.0) * alpha;
+  const swirlK = 0.90 * alpha * alpha;
+  const diskFlatBase = 0.072 * alpha;
   const damping = 0.76;
   const maxSpeed = 28;
   const slotLen = clusterToSlot.length;
@@ -1424,17 +1479,46 @@ function stepPhysics(): void {
       const lv = rx * vxDir + ry * vyDir + rz * vzDir;
       const rPlane = Math.sqrt(lu * lu + lv * lv + 64);
 
-      // 1. Tapering 1/r outer halo gravity (smooth everywhere, never creates a sharp oval rim)
-      const gPull = (gravK * coreScale) / (rC + coreScale * 0.65);
+      // 1. Lin-Shu spiral density wave potential in this galaxy's equatorial disk plane:
+      //    preserves crisp dark inter-arm dust lanes & sweeping tapered spiral arm tips against isotropic repulsion,
+      //    while letting the central bulge stay glowing & round and dwarf clusters stay soft & irregular.
+      const galR = Math.max(28, slotRadius[s]);
+      const rNorm = rPlane / galR;
+      const rNormSq = rNorm * rNorm;
+      const armEnv = (rNormSq / (rNormSq + 0.07)) * Math.exp(-rNorm * 0.42);
+      const arms = slotArmCount[s] || 2;
+      const swirlSign = slotSwirlSign[s] || 1;
+      const winding = slotWinding[s] || 3.2;
+      const theta = Math.atan2(lv, lu);
+      const armTheta =
+        slotArmOffset[s] + swirlSign * winding * (Math.log1p(rNorm * 4.4) / Math.log1p(4.4));
+      const wavePhase = arms * (theta - armTheta);
+      const sizeScale = Math.pow(galR / 140, 0.55);
+      const megaBoost = 1 + 0.42 * Math.min(1, (slotSize[s] || 0) / 25_000);
+      const spiralStrength =
+        (0.42 + 0.58 * Math.min(1, (slotSize[s] || 100) / 850)) * sizeScale * megaBoost;
+      // Leave ~14% of stars with lighter wave lock so galaxies keep a soft misty halo & inter-arm stardust
+      const haloSoft = (i & 7) === 0 ? 0.28 : 1.0;
+
+      // Tapering 1/r outer halo gravity modulated gently by the spiral density wave:
+      // spiral arm crests extend farther into feathery trailing tails while inter-arm lanes pull in slightly.
+      const hubCoreBoost = 1 + 1.05 * (1 - nodeInvDegPow[i]);
+      const waveRadMod = 1 - Math.min(0.55, 0.44 * armEnv * spiralStrength) * haloSoft * Math.cos(wavePhase);
+      const gPull = (gravK * hubCoreBoost * waveRadMod * coreScale) / (rC + coreScale * 0.65);
 
       ax += -rx * gPull + cPushX[s];
       ay += -ry * gPull + cPushY[s];
       if (is3D) az += -rz * gPull + cPushZ[s];
 
-      // 2. Subtle Keplerian differential swirl in the galaxy's disk plane (winds sub-clusters into spiral arms!)
-      if (swirlK > 0.002 && rPlane > 10) {
-        const swirlSign = (c & 1) === 0 ? 1 : -1;
-        const tMag = (swirlSign * swirlK * coreScale) / (rPlane * (rPlane + coreScale * 0.55));
+      // 2. Tangential Lin-Shu spiral restoring force + gentle Keplerian differential swirl
+      if (rPlane > 8) {
+        const waveTang =
+          (-waveBaseAccel * armEnv * spiralStrength * haloSoft * Math.sin(wavePhase)) / rPlane;
+        const swirlTang =
+          swirlK > 0.002
+            ? (swirlSign * swirlK * coreScale) / (rPlane * (rPlane + coreScale * 0.55))
+            : 0;
+        const tMag = waveTang + swirlTang;
         const tu = -lv * tMag;
         const tv = lu * tMag;
         ax += ux * tu + vxDir * tv;
