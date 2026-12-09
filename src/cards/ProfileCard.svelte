@@ -49,8 +49,11 @@
     signedInPubKey?: string | null;
     canWrite?: boolean;
     isSignedInFollowing?: boolean;
+    viewerFollowedSet?: ReadonlySet<string>;
+    viewerMutedSet?: ReadonlySet<string>;
     followError?: string | null;
     onToggleFollow?: (targetPubKey: string, shouldFollow: boolean) => void;
+    onToggleMute?: (targetPubKey: string, shouldMute: boolean) => void;
     onLikePost?: (
       target: NostrEvent,
       content?: string,
@@ -79,8 +82,11 @@
     signedInPubKey = null,
     canWrite = false,
     isSignedInFollowing = false,
+    viewerFollowedSet = undefined,
+    viewerMutedSet = undefined,
     followError = null,
     onToggleFollow = undefined,
+    onToggleMute = undefined,
     onLikePost = undefined,
     onRepostPost = undefined,
     onReplyPost = undefined,
@@ -1303,6 +1309,10 @@
       viewerPubKey={signedInPubKey ?? currentUser}
       {signedInPubKey}
       {canWrite}
+      {viewerFollowedSet}
+      {viewerMutedSet}
+      {onToggleFollow}
+      {onToggleMute}
       {onLikePost}
       {onRepostPost}
       {onReplyPost}

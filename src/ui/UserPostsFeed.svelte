@@ -175,6 +175,10 @@
     viewerPubKey?: string | null;
     signedInPubKey?: string | null;
     canWrite?: boolean;
+    viewerFollowedSet?: ReadonlySet<string>;
+    viewerMutedSet?: ReadonlySet<string>;
+    onToggleFollow?: (targetPubKey: string, shouldFollow: boolean) => void;
+    onToggleMute?: (targetPubKey: string, shouldMute: boolean) => void;
     onLikePost?: (
       target: NostrEvent,
       content?: string,
@@ -197,6 +201,10 @@
     viewerPubKey = null,
     signedInPubKey = null,
     canWrite = false,
+    viewerFollowedSet = undefined,
+    viewerMutedSet = undefined,
+    onToggleFollow = undefined,
+    onToggleMute = undefined,
     onLikePost = undefined,
     onRepostPost = undefined,
     onReplyPost = undefined,
@@ -1271,7 +1279,12 @@
               engagement={getItemEngagement(noteId)}
               {repliesOpen}
               {canWrite}
+              {active}
               viewerPubKey={normalizedViewer}
+              following={viewerFollowedSet?.has(pk) ?? false}
+              muted={viewerMutedSet?.has(pk) ?? false}
+              {onToggleFollow}
+              {onToggleMute}
               resolveReplyAuthor={repliesOpen ? resolveReplyAuthor : undefined}
               onToggleReplies={handleToggleReplies}
               onLike={handleLikeAction}

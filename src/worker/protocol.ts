@@ -149,6 +149,7 @@ export type WorkerRequest =
   | { id: number; type: "markProfilesChecked"; pubKeys: string[] }
   | { id: number; type: "getTopProfiles"; ranking: TopProfileRanking; limit: number }
   | { id: number; type: "getFollowingPubKeys"; pubKey: string }
+  | { id: number; type: "getMutedPubKeys"; pubKey: string }
   | { id: number; type: "getSpotlightConnections"; pubKey: string; maxTotal?: number }
   | { id: number; type: "filterSocialGraphPubKeys"; pubKeys: string[]; maxDistance?: number }
   | { id: number; type: "recalculateDistances" }

@@ -110,6 +110,8 @@
     currentUser: string;
     signedInPubKey?: string | null;
     canWrite?: boolean;
+    viewerFollowedSet?: ReadonlySet<string>;
+    viewerMutedSet?: ReadonlySet<string>;
     graphVersion: number;
     ready: boolean;
     onScrollEl?: (el: HTMLDivElement | null) => void;
@@ -117,6 +119,8 @@
     onClose?: () => void;
     onOpenThread: (event: NostrEvent) => void;
     onAuthorResolved?: (pubKey: string) => void;
+    onToggleFollow?: (targetPubKey: string, shouldFollow: boolean) => void;
+    onToggleMute?: (targetPubKey: string, shouldMute: boolean) => void;
     onLikePost?: (
       target: NostrEvent,
       content?: string,
@@ -135,6 +139,8 @@
     currentUser,
     signedInPubKey = null,
     canWrite = false,
+    viewerFollowedSet = undefined,
+    viewerMutedSet = undefined,
     graphVersion,
     ready,
     onScrollEl = undefined,
@@ -142,6 +148,8 @@
     onClose = undefined,
     onOpenThread,
     onAuthorResolved = undefined,
+    onToggleFollow = undefined,
+    onToggleMute = undefined,
     onLikePost = undefined,
     onRepostPost = undefined,
     onReplyPost = undefined,
@@ -1010,6 +1018,14 @@
                 engagement={engagements[id]}
                 showConnectorBelow={true}
                 showEmbeds={shouldRenderThreadContextEmbeds(ancestorIdx, ancestors.length)}
+                {active}
+                {signedInPubKey}
+                {canWrite}
+                following={viewerFollowedSet?.has(pk) ?? false}
+                muted={viewerMutedSet?.has(pk) ?? false}
+                {onToggleFollow}
+                {onToggleMute}
+                {onRequireSignIn}
                 {onOpenThread}
                 onReplyClick={handleReplyButtonClick}
                 onLike={handleLike}
@@ -1022,12 +1038,21 @@
         {/if}
 
         <!-- Main focused post -->
+        {@const mainAuthorPk = mainEvent.pubkey.toLowerCase()}
         <div bind:this={mainNoteWrapEl}>
           <ThreadNoteCard
             event={mainEvent}
-            author={resolvedAuthors[mainEvent.pubkey.toLowerCase()]}
+            author={resolvedAuthors[mainAuthorPk]}
             variant="main"
             engagement={mainEngagement}
+            {active}
+            {signedInPubKey}
+            {canWrite}
+            following={viewerFollowedSet?.has(mainAuthorPk) ?? false}
+            muted={viewerMutedSet?.has(mainAuthorPk) ?? false}
+            {onToggleFollow}
+            {onToggleMute}
+            {onRequireSignIn}
             onReplyClick={handleReplyButtonClick}
             onLike={handleLike}
             onRepost={handleRepost}
@@ -1096,6 +1121,14 @@
                 author={resolvedAuthors[pk]}
                 variant="reply"
                 engagement={engagements[id]}
+                {active}
+                {signedInPubKey}
+                {canWrite}
+                following={viewerFollowedSet?.has(pk) ?? false}
+                muted={viewerMutedSet?.has(pk) ?? false}
+                {onToggleFollow}
+                {onToggleMute}
+                {onRequireSignIn}
                 {onOpenThread}
                 onReplyClick={handleReplyButtonClick}
                 onLike={handleLike}

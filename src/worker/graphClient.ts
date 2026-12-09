@@ -792,6 +792,10 @@ class GraphWorkerClient {
     return this.call({ type: "getFollowingPubKeys", pubKey: pubKey.toLowerCase() });
   }
 
+  getMutedPubKeys(pubKey: string): Promise<string[]> {
+    return this.call({ type: "getMutedPubKeys", pubKey: pubKey.toLowerCase() });
+  }
+
   getSpotlightConnections(pubKey: string, maxTotal?: number): Promise<SpotlightConnectionsResult> {
     return this.call({
       type: "getSpotlightConnections",

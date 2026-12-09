@@ -12,6 +12,7 @@
   import type { NostrEvent } from "nostr-pubsub";
   import Avatar from "../ui/Avatar.svelte";
   import DistancePill from "../ui/DistancePill.svelte";
+  import NoteActionsMenu from "../ui/NoteActionsMenu.svelte";
   import NoteEngagementBar from "../ui/NoteEngagementBar.svelte";
   import NoteMediaGrid from "../ui/NoteMediaGrid.svelte";
   import NoteRichSegments from "../ui/NoteRichSegments.svelte";
@@ -23,6 +24,7 @@
     primeKnownEvent,
     shouldIgnorePostCardClick,
   } from "../utils/cardRouteStack";
+  import { resolveDisplayName } from "../utils/coolName";
   import { clearHoveredGraphUser, setHoveredGraphUser } from "../utils/hoverHighlight";
   import type { MediaModalItem } from "../utils/mediaModal";
   import {
@@ -57,6 +59,14 @@
     engagement?: NoteEngagementSummary;
     showConnectorBelow?: boolean;
     showEmbeds?: boolean;
+    active?: boolean;
+    signedInPubKey?: string | null;
+    canWrite?: boolean;
+    following?: boolean;
+    muted?: boolean;
+    onToggleFollow?: (targetPubKey: string, shouldFollow: boolean) => void;
+    onToggleMute?: (targetPubKey: string, shouldMute: boolean) => void;
+    onRequireSignIn?: () => void;
     onOpenThread?: (event: NostrEvent) => void;
     onReplyClick: (event: NostrEvent) => void;
     onLike: (event: NostrEvent, content?: string, emojiTag?: string[]) => void;
@@ -72,6 +82,14 @@
     engagement = EMPTY_NOTE_ENGAGEMENT,
     showConnectorBelow = false,
     showEmbeds = true,
+    active = true,
+    signedInPubKey = null,
+    canWrite = false,
+    following = false,
+    muted = false,
+    onToggleFollow = undefined,
+    onToggleMute = undefined,
+    onRequireSignIn = undefined,
     onOpenThread = undefined,
     onReplyClick,
     onLike,
@@ -85,6 +103,9 @@
   const irisUrl = $derived(buildIrisNoteUrl(event));
   const threadPath = $derived(encodeThreadRoutePath(event));
   const authorPubKey = $derived(event.pubkey.toLowerCase());
+  const authorLabel = $derived(
+    resolveDisplayName(author?.name, authorPubKey, author?.nip05).text
+  );
   const authorPath = $derived(encodeProfileRoutePath(authorPubKey));
   const timeLabel = $derived(formatRelativeNoteTime(event.created_at));
   const fullTimeLabel = $derived(formatFullNoteTimestamp(event.created_at));
@@ -193,22 +214,19 @@
             {timeLabel}
           </a>
         {/if}
-        <a
-          href={irisUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          class="inline-flex items-center text-slate-500 hover:text-violet-300 transition-colors shrink-0"
-          title="Open post on social.iris.to"
-          aria-label="Open post on social.iris.to"
-        >
-          <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
-            <path
-              fill-rule="evenodd"
-              d="M5.22 14.78a.75.75 0 0 0 1.06 0l7.22-7.22v5.69a.75.75 0 0 0 1.5 0v-7.5a.75.75 0 0 0-.75-.75h-7.5a.75.75 0 0 0 0 1.5h5.69l-7.22 7.22a.75.75 0 0 0 0 1.06Z"
-              clip-rule="evenodd"
-            />
-          </svg>
-        </a>
+        <NoteActionsMenu
+          {event}
+          {irisUrl}
+          {authorLabel}
+          {signedInPubKey}
+          {canWrite}
+          {following}
+          {muted}
+          {active}
+          {onToggleFollow}
+          {onToggleMute}
+          {onRequireSignIn}
+        />
       </div>
     </div>
 

@@ -1966,6 +1966,18 @@ export class CompactSocialGraph {
     return out;
   }
 
+  /** Return all muted hex pubkeys for `pubKey`. */
+  getMutedPubKeys(pubKey: string): string[] {
+    const id = this.idOf(pubKey);
+    if (id === -1) return [];
+    const out: string[] = [];
+    this.forEachMutedId(id, (tid) => {
+      const pk = this.strOf(tid);
+      if (PUBKEY_HEX_RE.test(pk)) out.push(pk);
+    });
+    return out;
+  }
+
   /** Top ranked nodes across the loaded graph by follower count or muter count. */
   getTopRankedIds(ranking: "followed" | "muted", limit: number): Array<{ id: number; count: number }> {
     if (limit <= 0) return [];

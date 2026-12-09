@@ -321,22 +321,23 @@ function saveAccounts(accounts: GraphAccount[], activePubkey: string | null): vo
 }
 
 /**
- * Pure, fail-safe contact list (kind 3) draft builder for one or more Follow / Unfollow
- * deltas. Preserves all non-"p" tags, existing "p" tag relay hints & petnames, existing
- * content, and monotonic created_at so we never strip metadata from a user's list.
+ * Pure, fail-safe pubkey list (kind 3 contacts / kind 10000 mute list) draft builder.
+ * Preserves all non-"p" tags, existing "p" tag metadata, existing content, and monotonic
+ * created_at so we never strip entries or encrypted private items from a user's list.
  */
-export function applyFollowDeltasToContactsDraft(
+function applyPubkeyDeltasToListDraft(
+  kind: 3 | 10000,
   baseEvent: { tags: readonly string[][]; content?: string; created_at?: number } | null,
   deltas: ReadonlyMap<string, boolean> | ReadonlyArray<readonly [string, boolean]>,
   nowSec = Math.floor(Date.now() / 1000)
 ): EventTemplate {
   const opMap = new Map<string, boolean>();
-  for (const [rawPk, shouldFollow] of deltas) {
+  for (const [rawPk, shouldInclude] of deltas) {
     const pk = rawPk.trim().toLowerCase();
     if (!HEX_64.test(pk)) {
       throw new Error("Invalid target pubkey.");
     }
-    opMap.set(pk, shouldFollow);
+    opMap.set(pk, shouldInclude);
   }
 
   const nextTags: string[][] = [];
@@ -362,8 +363,8 @@ export function applyFollowDeltasToContactsDraft(
     }
   }
 
-  for (const [pk, shouldFollow] of opMap) {
-    if (shouldFollow && !seenP.has(pk)) {
+  for (const [pk, shouldInclude] of opMap) {
+    if (shouldInclude && !seenP.has(pk)) {
       seenP.add(pk);
       nextTags.push(["p", pk]);
     }
@@ -371,11 +372,24 @@ export function applyFollowDeltasToContactsDraft(
 
   const createdAt = Math.max(nowSec, (baseEvent?.created_at ?? -1) + 1);
   return {
-    kind: 3,
+    kind,
     created_at: createdAt,
     tags: nextTags,
     content: typeof baseEvent?.content === "string" ? baseEvent.content : "",
   };
+}
+
+/**
+ * Pure, fail-safe contact list (kind 3) draft builder for one or more Follow / Unfollow
+ * deltas. Preserves all non-"p" tags, existing "p" tag relay hints & petnames, existing
+ * content, and monotonic created_at so we never strip metadata from a user's list.
+ */
+export function applyFollowDeltasToContactsDraft(
+  baseEvent: { tags: readonly string[][]; content?: string; created_at?: number } | null,
+  deltas: ReadonlyMap<string, boolean> | ReadonlyArray<readonly [string, boolean]>,
+  nowSec = Math.floor(Date.now() / 1000)
+): EventTemplate {
+  return applyPubkeyDeltasToListDraft(3, baseEvent, deltas, nowSec);
 }
 
 export function buildUpdatedContactsDraft(
@@ -385,6 +399,27 @@ export function buildUpdatedContactsDraft(
   nowSec = Math.floor(Date.now() / 1000)
 ): EventTemplate {
   return applyFollowDeltasToContactsDraft(baseEvent, [[targetPubkey, shouldFollow]], nowSec);
+}
+
+/**
+ * Pure, fail-safe mute list (kind 10000) draft builder for one or more Mute / Unmute
+ * deltas. Preserves non-"p" tags (e.g. muted words/tags/events) and encrypted private content.
+ */
+export function applyMuteDeltasToMuteListDraft(
+  baseEvent: { tags: readonly string[][]; content?: string; created_at?: number } | null,
+  deltas: ReadonlyMap<string, boolean> | ReadonlyArray<readonly [string, boolean]>,
+  nowSec = Math.floor(Date.now() / 1000)
+): EventTemplate {
+  return applyPubkeyDeltasToListDraft(10000, baseEvent, deltas, nowSec);
+}
+
+export function buildUpdatedMuteListDraft(
+  baseEvent: { tags: readonly string[][]; content?: string; created_at?: number } | null,
+  targetPubkey: string,
+  shouldMute: boolean,
+  nowSec = Math.floor(Date.now() / 1000)
+): EventTemplate {
+  return applyMuteDeltasToMuteListDraft(baseEvent, [[targetPubkey, shouldMute]], nowSec);
 }
 
 /**

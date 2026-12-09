@@ -15,6 +15,7 @@
   import type { NostrEvent } from "nostr-pubsub";
   import Avatar from "./Avatar.svelte";
   import DistancePill from "./DistancePill.svelte";
+  import NoteActionsMenu from "./NoteActionsMenu.svelte";
   import NoteEngagementBar from "./NoteEngagementBar.svelte";
   import NoteMediaGrid from "./NoteMediaGrid.svelte";
   import NoteRichSegments from "./NoteRichSegments.svelte";
@@ -27,6 +28,7 @@
     primeKnownEvent,
     shouldIgnorePostCardClick,
   } from "../utils/cardRouteStack";
+  import { resolveDisplayName } from "../utils/coolName";
   import { clearHoveredGraphUser, setHoveredGraphUser } from "../utils/hoverHighlight";
   import type { MediaModalItem } from "../utils/mediaModal";
   import type { PostAuthorMeta } from "../utils/noteEngagementCache";
@@ -53,7 +55,12 @@
     engagement?: NoteEngagementSummary;
     repliesOpen?: boolean;
     canWrite?: boolean;
+    active?: boolean;
     viewerPubKey?: string | null;
+    following?: boolean;
+    muted?: boolean;
+    onToggleFollow?: (targetPubKey: string, shouldFollow: boolean) => void;
+    onToggleMute?: (targetPubKey: string, shouldMute: boolean) => void;
     resolveReplyAuthor?: (pubKey: string) => PostAuthorMeta | undefined;
     onToggleReplies: (event: NostrEvent) => void;
     onLike: (event: NostrEvent, content?: string, emojiTag?: string[]) => void;
@@ -73,7 +80,12 @@
     engagement = EMPTY_NOTE_ENGAGEMENT,
     repliesOpen = false,
     canWrite = false,
+    active = true,
     viewerPubKey = null,
+    following = false,
+    muted = false,
+    onToggleFollow = undefined,
+    onToggleMute = undefined,
     resolveReplyAuthor = undefined,
     onToggleReplies,
     onLike,
@@ -119,6 +131,9 @@
   const threadPath = $derived(encodeThreadRoutePath(event));
   const timeLabel = $derived(formatRelativeNoteTime(event.created_at));
   const authorPubKey = $derived(event.pubkey.toLowerCase());
+  const authorLabel = $derived(
+    resolveDisplayName(author?.name, authorPubKey, author?.nip05).text
+  );
   const authorPath = $derived.by(() => {
     try {
       return `/${nip19.npubEncode(authorPubKey)}`;
@@ -298,22 +313,19 @@
       >
         {timeLabel}
       </a>
-      <a
-        href={irisUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-        class="inline-flex items-center text-slate-500 hover:text-violet-300 transition-colors shrink-0"
-        title="Open post on social.iris.to"
-        aria-label="Open post on social.iris.to"
-      >
-        <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
-          <path
-            fill-rule="evenodd"
-            d="M5.22 14.78a.75.75 0 0 0 1.06 0l7.22-7.22v5.69a.75.75 0 0 0 1.5 0v-7.5a.75.75 0 0 0-.75-.75h-7.5a.75.75 0 0 0 0 1.5h5.69l-7.22 7.22a.75.75 0 0 0 0 1.06Z"
-            clip-rule="evenodd"
-          />
-        </svg>
-      </a>
+      <NoteActionsMenu
+        {event}
+        {irisUrl}
+        {authorLabel}
+        signedInPubKey={viewerPubKey}
+        {canWrite}
+        {following}
+        {muted}
+        {active}
+        {onToggleFollow}
+        {onToggleMute}
+        {onRequireSignIn}
+      />
     </div>
   </div>
 

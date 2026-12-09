@@ -737,13 +737,9 @@ export function fetchUserLiveFromRelays(
   };
 }
 
-/**
- * Fetch the newest cryptographically verified kind 3 contact list event for `pubKey`
- * (including full tags & content) so Follow / Unfollow preserves relay hints, petnames,
- * and non-`p` tags without risking data loss.
- */
-export function fetchLatestContactsEvent(
+function fetchLatestListEvent(
   pubKey: string,
+  kind: 3 | 10000,
   options?: { relays?: readonly string[]; timeoutMs?: number; websocketImplementation?: typeof WebSocket }
 ): Promise<NostrEvent | null> {
   const pk = pubKey.trim().toLowerCase();
@@ -787,10 +783,10 @@ export function fetchLatestContactsEvent(
         timer = setTimeout(finish, timeoutMs + 250);
 
         const nextSub = runtime.subscribe(
-          [{ kinds: [3], authors: [pk], limit: 4 }],
+          [{ kinds: [kind], authors: [pk], limit: 4 }],
           {
             onEvent: (ev: NostrEvent) => {
-              if (settled || ev.kind !== 3 || ev.pubkey.toLowerCase() !== pk) return;
+              if (settled || ev.kind !== kind || ev.pubkey.toLowerCase() !== pk) return;
               if (!best || ev.created_at > best.created_at) {
                 best = {
                   ...ev,
@@ -813,6 +809,29 @@ export function fetchLatestContactsEvent(
       }
     })();
   });
+}
+
+/**
+ * Fetch the newest cryptographically verified kind 3 contact list event for `pubKey`
+ * (including full tags & content) so Follow / Unfollow preserves relay hints, petnames,
+ * and non-`p` tags without risking data loss.
+ */
+export function fetchLatestContactsEvent(
+  pubKey: string,
+  options?: { relays?: readonly string[]; timeoutMs?: number; websocketImplementation?: typeof WebSocket }
+): Promise<NostrEvent | null> {
+  return fetchLatestListEvent(pubKey, 3, options);
+}
+
+/**
+ * Fetch the newest cryptographically verified kind 10000 mute list event for `pubKey`
+ * (including full tags & encrypted private content) so Mute / Unmute preserves existing items.
+ */
+export function fetchLatestMuteListEvent(
+  pubKey: string,
+  options?: { relays?: readonly string[]; timeoutMs?: number; websocketImplementation?: typeof WebSocket }
+): Promise<NostrEvent | null> {
+  return fetchLatestListEvent(pubKey, 10000, options);
 }
 
 export interface PublishSignedEventResult {

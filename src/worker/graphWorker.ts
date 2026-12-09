@@ -1038,6 +1038,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         self.postMessage({ id: req.id, ok: true, result: graph.getFollowingPubKeys(req.pubKey) });
         break;
       }
+      case "getMutedPubKeys": {
+        self.postMessage({ id: req.id, ok: true, result: graph.getMutedPubKeys(req.pubKey) });
+        break;
+      }
       case "getSpotlightConnections": {
         self.postMessage({
           id: req.id,

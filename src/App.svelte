@@ -12,6 +12,7 @@
   import UserName from "./ui/UserName.svelte";
   import {
     applyFollowDeltasToContactsDraft,
+    applyMuteDeltasToMuteListDraft,
     authStore,
     canWriteAccount,
     resolvePostSignInViewAs,
@@ -33,6 +34,7 @@
     emitLocalListAction,
     emitLocalPostedNote,
     fetchLatestContactsEvent,
+    fetchLatestMuteListEvent,
     fetchUserLiveFromRelays,
     publishSignedEvent,
   } from "./utils/liveNostr";
@@ -106,6 +108,7 @@
   let signInModalOpen = $state(false);
   let signInModalMode = $state<SignInModalMode | undefined>(undefined);
   let viewerFollowedSet = $state<Set<string>>(new Set());
+  let viewerMutedSet = $state<Set<string>>(new Set());
   let followError = $state<string | null>(null);
 
   let viewerContactsEvent: NostrEvent | null = null;
@@ -115,6 +118,14 @@
   let contactsFetchPromise: Promise<NostrEvent | null> | null = null;
   let lastLocalContactTs = 0;
   let followPublishInFlight = false;
+
+  let viewerMuteListEvent: NostrEvent | null = null;
+  let viewerMutedSetVal = new Set<string>();
+  const pendingMuteOps = new Map<string, boolean>();
+  let localMuteBase: string[] = [];
+  let muteListFetchPromise: Promise<NostrEvent | null> | null = null;
+  let lastLocalMuteTs = 0;
+  let mutePublishInFlight = false;
   const manualViewAs = $derived($manualViewAsStore === true);
 
   const normalizedViewAs = $derived(
@@ -493,9 +504,17 @@
     contactsFetchPromise = null;
     lastLocalContactTs = 0;
 
+    viewerMuteListEvent = null;
+    pendingMuteOps.clear();
+    localMuteBase = [];
+    muteListFetchPromise = null;
+    lastLocalMuteTs = 0;
+
     if (!pk) {
       viewerFollowedSetVal = new Set();
       viewerFollowedSet = new Set();
+      viewerMutedSetVal = new Set();
+      viewerMutedSet = new Set();
       return;
     }
 
@@ -510,15 +529,31 @@
       return merged;
     };
 
+    const applyPendingMutesToSet = (base: Iterable<string>): Set<string> => {
+      const merged = new Set<string>(base);
+      for (const [targetPk, shouldMute] of pendingMuteOps) {
+        if (shouldMute) merged.add(targetPk);
+        else merged.delete(targetPk);
+      }
+      return merged;
+    };
+
     const hydrateLocal = async () => {
       if (!isReady) return;
       try {
-        const localFollows = await graphClient.getFollowingPubKeys(pk);
+        const [localFollows, localMutes] = await Promise.all([
+          graphClient.getFollowingPubKeys(pk),
+          graphClient.getMutedPubKeys(pk),
+        ]);
         if (cancelled) return;
         localFollowBase = localFollows;
+        localMuteBase = localMutes;
         const nextSet = applyPendingToSet(localFollows);
         viewerFollowedSetVal = nextSet;
         viewerFollowedSet = nextSet;
+        const nextMuted = applyPendingMutesToSet(localMutes);
+        viewerMutedSetVal = nextMuted;
+        viewerMutedSet = nextMuted;
         const curViewAs = untrack(() => normalizedViewAs);
         const nextView = resolvePostSignInViewAs({
           signedInPubkey: pk,
@@ -544,6 +579,7 @@
         },
         onListEvent: (event) => {
           if (event.kind === 3 && event.created_at <= lastLocalContactTs) return;
+          if (event.kind === 10000 && event.created_at <= lastLocalMuteTs) return;
           void graphClient.applyEvents([event]);
         },
       },
@@ -552,6 +588,41 @@
 
     const contactsPromise = fetchLatestContactsEvent(pk, { timeoutMs: 5_000 });
     contactsFetchPromise = contactsPromise;
+
+    const mutePromise = fetchLatestMuteListEvent(pk, { timeoutMs: 5_000 });
+    muteListFetchPromise = mutePromise;
+
+    void mutePromise.then(async (ev) => {
+      if (cancelled || !ev) return;
+      if (viewerMuteListEvent && viewerMuteListEvent.created_at >= ev.created_at) {
+        return;
+      }
+      viewerMuteListEvent = ev;
+      const baseMuted = extractFollowedSetFromEvent(ev);
+      const mergedMuted = applyPendingMutesToSet(baseMuted);
+      viewerMutedSetVal = mergedMuted;
+      viewerMutedSet = mergedMuted;
+
+      if (isReady) {
+        const effectiveDraft =
+          pendingMuteOps.size > 0
+            ? applyMuteDeltasToMuteListDraft(
+                ev,
+                pendingMuteOps,
+                Math.max(Math.floor(Date.now() / 1000), lastLocalMuteTs + 1)
+              )
+            : { created_at: ev.created_at, tags: ev.tags };
+        lastLocalMuteTs = Math.max(lastLocalMuteTs, effectiveDraft.created_at);
+        await graphClient.applyEvents([
+          {
+            kind: 10000,
+            pubkey: ev.pubkey.toLowerCase(),
+            created_at: effectiveDraft.created_at,
+            tags: effectiveDraft.tags,
+          },
+        ]);
+      }
+    });
 
     void contactsPromise.then(async (ev) => {
       if (cancelled || !ev) return;
@@ -884,6 +955,133 @@
     });
 
     void flushBackgroundFollowPublish(signedInAccount);
+  }
+
+  async function flushBackgroundMutePublish(account: GraphAccount) {
+    if (mutePublishInFlight) return;
+    mutePublishInFlight = true;
+    try {
+      while (pendingMuteOps.size > 0) {
+        if (authStore.getSnapshot().activeAccount?.pubkey !== account.pubkey) return;
+
+        let baseEvent: { tags: readonly string[][]; content?: string; created_at?: number } | null =
+          viewerMuteListEvent;
+        if (!baseEvent && localMuteBase.length > 0 && muteListFetchPromise) {
+          const fetched = await muteListFetchPromise.catch(() => null);
+          if (authStore.getSnapshot().activeAccount?.pubkey !== account.pubkey) return;
+          if (fetched) {
+            viewerMuteListEvent = fetched;
+            baseEvent = fetched;
+          }
+        }
+        if (!baseEvent && localMuteBase.length > 0) {
+          baseEvent = {
+            tags: localMuteBase.map((pk) => ["p", pk]),
+            content: "",
+            created_at: Math.max(0, lastLocalMuteTs - 1),
+          };
+        }
+
+        const opsSnapshot = new Map(pendingMuteOps);
+        if (opsSnapshot.size === 0) break;
+
+        const draft = applyMuteDeltasToMuteListDraft(
+          baseEvent,
+          opsSnapshot,
+          Math.max(Math.floor(Date.now() / 1000), lastLocalMuteTs)
+        );
+        const signed = await signAccountEvent(account, draft);
+        if (authStore.getSnapshot().activeAccount?.pubkey !== account.pubkey) return;
+
+        viewerMuteListEvent = signed;
+        lastLocalMuteTs = Math.max(lastLocalMuteTs, signed.created_at);
+
+        for (const [pk, val] of opsSnapshot) {
+          if (pendingMuteOps.get(pk) === val) {
+            pendingMuteOps.delete(pk);
+          }
+        }
+
+        void publishSignedEvent(signed).catch(() => {});
+      }
+    } catch {
+      if (authStore.getSnapshot().activeAccount?.pubkey === account.pubkey) {
+        pendingMuteOps.clear();
+        const fallbackSet = viewerMuteListEvent
+          ? extractFollowedSetFromEvent(viewerMuteListEvent)
+          : new Set(localMuteBase);
+        viewerMutedSetVal = fallbackSet;
+        viewerMutedSet = fallbackSet;
+        const revertTs = Math.max(Math.floor(Date.now() / 1000), lastLocalMuteTs + 1);
+        lastLocalMuteTs = revertTs;
+        void graphClient.applyEvents(
+          [
+            {
+              kind: 10000,
+              pubkey: account.pubkey,
+              created_at: revertTs,
+              tags: viewerMuteListEvent
+                ? viewerMuteListEvent.tags
+                : Array.from(fallbackSet, (pk) => ["p", pk]),
+            },
+          ],
+          true
+        );
+      }
+    } finally {
+      mutePublishInFlight = false;
+      if (
+        pendingMuteOps.size > 0 &&
+        authStore.getSnapshot().activeAccount?.pubkey === account.pubkey
+      ) {
+        void flushBackgroundMutePublish(account);
+      }
+    }
+  }
+
+  function handleToggleMute(targetPubKey: string, shouldMute: boolean) {
+    if (!signedInAccount || !canWrite) return;
+    const target = targetPubKey.toLowerCase();
+    if (target === signedInAccount.pubkey) return;
+
+    const nextSet = new Set(viewerMutedSetVal);
+    if (shouldMute) nextSet.add(target);
+    else nextSet.delete(target);
+    viewerMutedSetVal = nextSet;
+    viewerMutedSet = nextSet;
+    pendingMuteOps.set(target, shouldMute);
+
+    const optimisticTs = Math.max(
+      Math.floor(Date.now() / 1000),
+      (viewerMuteListEvent?.created_at ?? 0) + 1,
+      lastLocalMuteTs + 1
+    );
+    lastLocalMuteTs = optimisticTs;
+
+    const optimisticTags = viewerMuteListEvent
+      ? applyMuteDeltasToMuteListDraft(viewerMuteListEvent, pendingMuteOps, optimisticTs).tags
+      : Array.from(nextSet, (pk) => ["p", pk]);
+
+    void graphClient.applyEvents(
+      [
+        {
+          kind: 10000,
+          pubkey: signedInAccount.pubkey,
+          created_at: optimisticTs,
+          tags: optimisticTags,
+        },
+      ],
+      true
+    );
+
+    emitLocalListAction({
+      kind: 10000,
+      srcPubKey: signedInAccount.pubkey,
+      targetPubKey: target,
+      action: shouldMute ? "muted" : "unmuted",
+    });
+
+    void flushBackgroundMutePublish(signedInAccount);
   }
 
   async function handlePostLiveNote(
@@ -1503,8 +1701,11 @@
                 {signedInPubKey}
                 {canWrite}
                 isSignedInFollowing={viewerFollowedSet.has(entry.pubKey.toLowerCase())}
+                {viewerFollowedSet}
+                {viewerMutedSet}
                 followError={isActive ? followError : null}
                 onToggleFollow={handleToggleFollow}
+                onToggleMute={handleToggleMute}
                 onLikePost={handleLikePost}
                 onRepostPost={handleRepostPost}
                 onReplyPost={handleReplyPost}
@@ -1533,6 +1734,8 @@
                 currentUser={normalizedViewAs}
                 {signedInPubKey}
                 {canWrite}
+                {viewerFollowedSet}
+                {viewerMutedSet}
                 graphVersion={statusVersion}
                 ready={statusReady}
                 onScrollEl={getCardScrollRef(entry.key)}
@@ -1540,6 +1743,8 @@
                 onClose={closePanel}
                 onOpenThread={handleOpenThread}
                 onAuthorResolved={(pk) => handleThreadAuthorResolved(entry.eventId, pk)}
+                onToggleFollow={handleToggleFollow}
+                onToggleMute={handleToggleMute}
                 onLikePost={handleLikePost}
                 onRepostPost={handleRepostPost}
                 onReplyPost={handleReplyPost}
