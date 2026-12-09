@@ -23,17 +23,21 @@ pnpm run e2e        # Playwright browser E2E suite
 
 To point search at a Hashtree profile index, set `VITE_PROFILE_SEARCH_INDEX=nhash1...` (and optionally `VITE_BLOSSOM_SERVERS=url1,url2`).
 
-## Hashtree release
+## Release
 
-To test, build, verify through a fresh native Iris Drive profile, and publish the web app to the `graph` Hashtree tree:
+To test, build, verify through a fresh native Iris Drive profile, and publish to both Hashtree (`graph`) and Cloudflare Pages (`graph.iris.to`):
 
 ```sh
-IRIS_NATIVE_RELEASE_GATE=/path/to/iris-apps/scripts/native-release-gate.mjs \
-  IRIS_DRIVE_BIN=/path/to/idrive \
-  pnpm run release:hashtree
+pnpm run release:site
 ```
 
-Use `--dry-run` to preview the release plan without executing it.
+To publish to the Hashtree `graph` tree only:
+
+```sh
+pnpm run release:hashtree
+```
+
+`IRIS_NATIVE_RELEASE_GATE`, `IRIS_DRIVE_BIN`, and `HTREE_BIN` are auto-discovered from sibling `../iris-apps`, `/Applications/Iris Drive.app`, and `~/.cargo/bin/htree` when unset (explicit env vars override them). Use `--dry-run` to preview the release plan without executing it.
 
 ## Related
 

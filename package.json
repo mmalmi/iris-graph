@@ -21,7 +21,8 @@
     "e2e": "pnpm run build && playwright test",
     "e2e:built": "playwright test",
     "snapshot:refresh": "tsx ./scripts/refreshExpandedGraph.ts",
-    "release:hashtree": "node ./scripts/release-hashtree.mjs"
+    "release:hashtree": "node ./scripts/release-hashtree.mjs",
+    "release:site": "node ./scripts/release-hashtree.mjs --cloudflare"
   },
   "dependencies": {
     "@hashtree/core": "https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.67/hashtree-core-0.4.4.tgz",
