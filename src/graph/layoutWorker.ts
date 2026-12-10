@@ -941,9 +941,22 @@ function initializeClusterPositions(
       tailAnchorY[c] = cy + Math.sin(ang) * xyR;
       tailAnchorZ[c] = cz + zOff;
     } else {
-      tailAnchorX[c] = Math.cos(ang) * outerBaseR;
-      tailAnchorY[c] = Math.sin(ang) * outerBaseR;
-      tailAnchorZ[c] = is3D ? Math.sin((c + 1) * 1.13) * outerBaseR * 0.55 : 0;
+      // Wide, sparse deep-field scatter so disconnected micro-clusters never form a hard outer ring.
+      const uR = hashUnit((c + 1) * 2654435761 ^ 0x9e3779b9);
+      const uA = hashUnit((c + 1) * 1597334677 ^ 0x517cc1b7);
+      const scatterAng = ang + (uA - 0.5) * 0.65;
+      const scatterR = outerBaseR * (0.94 + Math.pow(uR, 0.75) * 0.58);
+      if (is3D) {
+        const zDir = hashUnit((c + 1) * 2246822519 ^ 0x85ebca6b) * 2 - 1;
+        const xyR = Math.sqrt(Math.max(0, 1 - zDir * zDir));
+        tailAnchorX[c] = Math.cos(scatterAng) * xyR * scatterR;
+        tailAnchorY[c] = Math.sin(scatterAng) * xyR * scatterR;
+        tailAnchorZ[c] = zDir * scatterR * 0.72;
+      } else {
+        tailAnchorX[c] = Math.cos(scatterAng) * scatterR;
+        tailAnchorY[c] = Math.sin(scatterAng) * scatterR;
+        tailAnchorZ[c] = 0;
+      }
     }
   }
 

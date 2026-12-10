@@ -2830,7 +2830,9 @@ export class CompactSocialGraph {
           if (vIdx <= 0) return;
           const isMutual = isFollowingFast(vGid, uGid);
           const isSpanning = distances[vIdx] === uDist + 1 && hasIncoming[vIdx] === 0;
-          if (!isSpanning && added >= rootCap) return;
+          if (!isSpanning && (added >= rootCap || edgeCount + (nodeCount - connectedCount) >= maxTotalEdges)) {
+            return;
+          }
           if (emitEdge(0, vIdx, uDist, isMutual)) added++;
         };
         this.forEachFollowedId(uGid, visitRootTarget);
@@ -2987,8 +2989,11 @@ export class CompactSocialGraph {
       }
     }
 
-    // Pass 2: if any distance > 0 node was left without a visible edge,
-    // connect it to its highest-follower visible follower (keeps no floating orphans).
+    // Pass 2: if any distance > 0 node was left without a visible edge (e.g. "Following 0" leaves
+    // whose direct follower missed the nodeLimit cut), connect it to its closest visible follower
+    // or bounded follower-ancestor (max 2 extra hops, <= 64 nodes) so no artificial orphan ring forms.
+    const orphanAncQueue = new Int32Array(64);
+    const orphanAncHop = new Uint8Array(64);
     for (let vIdx = 1; vIdx < nodeCount && edgeCount < maxTotalEdges; vIdx++) {
       if (hasIncoming[vIdx]) continue;
       const vGid = selectedIds[vIdx];
@@ -3018,6 +3023,61 @@ export class CompactSocialGraph {
         this.forEachFollowerId(vGid, considerFollower);
       }
 
+      // If all direct followers were pruned by nodeLimit, walk up to 2 bounded ancestor hops
+      // along incoming followers to attach the node to its real reachable ancestor's community.
+      if (bestParent === -1 && distances[vIdx] > 1 && distances[vIdx] < 255) {
+        let qHead = 0;
+        let qTail = 0;
+        const enqueueFollowers = (gid: number, nextHop: number) => {
+          const maxPerNode = 16;
+          let added = 0;
+          const pushCandidate = (fGid: number) => {
+            if (added >= maxPerNode || qTail >= 64) return;
+            if (fGid === vGid) return;
+            const fIdx = selectedIdx[fGid];
+            if (fIdx !== -1 && fIdx !== vIdx) {
+              considerFollower(fGid);
+              return;
+            }
+            // Only expand closer-distance followers so we climb strictly toward visible ancestors.
+            const fDist = fGid < activeDistArr.length ? activeDistArr[fGid] : -1;
+            const curDist = gid < activeDistArr.length ? activeDistArr[gid] : 255;
+            if (fDist < 0 || fDist >= curDist) return;
+            for (let k = 0; k < qTail; k++) {
+              if (orphanAncQueue[k] === fGid) return;
+            }
+            orphanAncQueue[qTail] = fGid;
+            orphanAncHop[qTail] = nextHop;
+            qTail++;
+            added++;
+          };
+          if (!hasFollowerDeltas && gid < baseN) {
+            const fs = followerOffsets[gid];
+            const fe = followerOffsets[gid + 1];
+            for (let p = fs; p < fe && added < maxPerNode && qTail < 64; p++) {
+              pushCandidate(followerSources[p]);
+            }
+          } else {
+            this.forEachFollowerId(gid, pushCandidate);
+          }
+        };
+
+        enqueueFollowers(vGid, 1);
+        let foundAtHop = 0;
+        while (qHead < qTail) {
+          const curGid = orphanAncQueue[qHead];
+          const curHop = orphanAncHop[qHead];
+          qHead++;
+          if (foundAtHop > 0 && curHop > foundAtHop) break;
+          if (curHop <= 2) {
+            enqueueFollowers(curGid, curHop + 1);
+            if (bestParent !== -1 && foundAtHop === 0) {
+              foundAtHop = curHop;
+            }
+          }
+        }
+      }
+
       if (bestParent !== -1) {
         edgesBuf[edgeCount * 2] = bestParent;
         edgesBuf[edgeCount * 2 + 1] = vIdx;
@@ -3025,6 +3085,7 @@ export class CompactSocialGraph {
         edgeFlagBuf[edgeCount] = isFollowingFast(vGid, selectedIds[bestParent]) ? 1 : 0;
         edgeCount++;
         hasIncoming[vIdx] = 1;
+        connectedCount++;
       }
     }
 

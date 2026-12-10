@@ -390,4 +390,25 @@ describe("CompactSocialGraph CSR engine", () => {
     const subBfs = g.extractVisualSubgraph({ maxDistance: 3, nodeLimit: 5000, builder: "bfs" });
     expect(subBfs.nodeCount).toBe(5000);
   });
+
+  it("attaches Following-0 leaves to visible followers/ancestors without leaving 0-edge orphans", () => {
+    const expandedBytes = new Uint8Array(
+      fs.readFileSync(path.join(tsRoot, "public/social-graph-expanded.bin"))
+    );
+    const g = CompactSocialGraph.fromBinary(DEFAULT_ROOT, expandedBytes);
+    const sub = g.extractVisualSubgraph({ maxDistance: 1000, nodeLimit: 25_000 });
+    const deg = new Uint32Array(sub.nodeCount);
+    for (let e = 0; e < sub.edgeCount; e++) {
+      deg[sub.edges[e * 2]]++;
+      deg[sub.edges[e * 2 + 1]]++;
+    }
+    let zeroFollowCount = 0;
+    let orphanCount = 0;
+    for (let i = 1; i < sub.nodeCount; i++) {
+      if (sub.followingCounts[i] === 0) zeroFollowCount++;
+      if (deg[i] === 0) orphanCount++;
+    }
+    expect(zeroFollowCount).toBeGreaterThan(0);
+    expect(orphanCount).toBe(0);
+  });
 });
