@@ -10,9 +10,11 @@ import {
   resolvePostSignInViewAs,
 } from "../src/utils/auth";
 import {
+  DEFAULT_GRAPH_LAYOUT_ALGORITHM,
   DEFAULT_GRAPH_MAX_CLUSTERS,
   DEFAULT_GRAPH_RELAYS,
   defaultGraphNodeLimit,
+  GRAPH_LAYOUT_ALGORITHM_OPTIONS,
   GRAPH_MAX_CLUSTERS_OPTIONS,
   INFINITE_GRAPH_DISTANCE,
   INFINITE_GRAPH_MAX_CLUSTERS,
@@ -288,6 +290,7 @@ describe("examples settings store", () => {
     expect(settingsStore.getState().graphMaxDistance).toBe(INFINITE_GRAPH_DISTANCE);
     expect(settingsStore.getState().graphNodeLimit).toBeNull();
     expect(settingsStore.getState().graphMaxClusters).toBe(DEFAULT_GRAPH_MAX_CLUSTERS);
+    expect(settingsStore.getState().graphLayoutAlgorithm).toBe("natural");
     expect(settingsStore.getState().graphColorMode).toBe("clusters");
     expect(settingsStore.getState().graphIs3D).toBe(false);
     expect(settingsStore.getState().graph3DFlyMode).toBe(false);
@@ -332,6 +335,9 @@ describe("examples settings store", () => {
         maxClusters
       );
     }
+    for (const algo of GRAPH_LAYOUT_ALGORITHM_OPTIONS) {
+      expect(normalizeAppSettings({ graphLayoutAlgorithm: algo }).graphLayoutAlgorithm).toBe(algo);
+    }
     expect(defaultGraphNodeLimit({ innerWidth: 390, hardwareConcurrency: 4, deviceMemory: 4 })).toBe(10000);
     expect(defaultGraphNodeLimit({ innerWidth: 390, hardwareConcurrency: 6 })).toBe(50000);
     expect(defaultGraphNodeLimit({ innerWidth: 1440, hardwareConcurrency: 4, deviceMemory: 4 })).toBe(50000);
@@ -345,12 +351,14 @@ describe("examples settings store", () => {
       graphMaxDistance: 99,
       graphNodeLimit: 777,
       graphMaxClusters: 42,
+      graphLayoutAlgorithm: "invalid" as unknown as "spiral",
       graphDirection: "mutual",
       graphColorMode: "invalid" as unknown as "clusters",
     } as Record<string, unknown>);
     expect(fallbackNorm.graphMaxDistance).toBe(INFINITE_GRAPH_DISTANCE);
     expect(fallbackNorm.graphNodeLimit).toBeNull();
     expect(fallbackNorm.graphMaxClusters).toBe(DEFAULT_GRAPH_MAX_CLUSTERS);
+    expect(fallbackNorm.graphLayoutAlgorithm).toBe(DEFAULT_GRAPH_LAYOUT_ALGORITHM);
     expect(fallbackNorm.graphColorMode).toBe("clusters");
     expect("graphDirection" in fallbackNorm).toBe(false);
 

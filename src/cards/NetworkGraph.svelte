@@ -44,6 +44,8 @@
     INFINITE_GRAPH_MAX_CLUSTERS,
     INFINITE_GRAPH_NODE_LIMIT,
     settingsStore,
+    VALID_GRAPH_LAYOUT_ALGORITHMS,
+    type GraphLayoutAlgorithm,
   } from "../utils/settings";
   import { appSettings, exchangeRateState } from "../utils/stores";
   import { graphClient } from "../worker/graphClient";
@@ -60,6 +62,27 @@
     { value: "clusters", label: "Clusters" },
     { value: "distance", label: "Distance" },
   ];
+
+  const LAYOUT_ALGORITHM_OPTIONS: readonly { value: GraphLayoutAlgorithm; label: string }[] = [
+    { value: "natural", label: "Natural" },
+    { value: "nebula", label: "Nebulae" },
+    { value: "spiral", label: "Spiral" },
+  ];
+
+  function readLayoutQueryParam(): GraphLayoutAlgorithm | null {
+    if (typeof window === "undefined") return null;
+    const raw = new URLSearchParams(window.location.search).get("layout");
+    if (raw && VALID_GRAPH_LAYOUT_ALGORITHMS.has(raw as GraphLayoutAlgorithm)) {
+      return raw as GraphLayoutAlgorithm;
+    }
+    return null;
+  }
+
+  const initialQueryLayout = readLayoutQueryParam();
+  const isDev = import.meta.env.DEV;
+  if (initialQueryLayout) {
+    settingsStore.update({ graphLayoutAlgorithm: initialQueryLayout });
+  }
 
   function formatCompact(n: number): string {
     if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -159,6 +182,7 @@
   let spotlightRequestGen = 0;
   let lastSpotlightFetchPubKey = "";
   let clusterCount = $state(0);
+  let layoutSettleMs = $state(0);
   let meta = $state<{
     nodeCount: number;
     edgeCount: number;
@@ -174,6 +198,7 @@
   const showDistance = $derived($appSettings.graphMaxDistance);
   const nodeLimit = $derived($appSettings.graphNodeLimit ?? defaultGraphNodeLimit());
   const maxClusters = $derived($appSettings.graphMaxClusters);
+  const layoutAlgorithm = $derived($appSettings.graphLayoutAlgorithm);
   const colorMode = $derived($appSettings.graphColorMode);
   const showAvatars = $derived($appSettings.showAvatars);
   const showClusterLabels = $derived($appSettings.showClusterLabels);
@@ -331,6 +356,9 @@
         );
       } else if (msg.type === "positions") {
         r.updatePositions(msg.positions);
+        if (typeof msg.settleMs === "number") {
+          layoutSettleMs = msg.settleMs;
+        }
         extracting = false;
         extractProgress = 1;
         extractStage = "";
@@ -425,6 +453,11 @@
   $effect(() => {
     const cap = maxClusters;
     layoutWorker?.postMessage({ type: "setMaxClusters", maxClusters: cap });
+  });
+
+  $effect(() => {
+    const algo = layoutAlgorithm;
+    layoutWorker?.postMessage({ type: "setLayoutAlgorithm", layoutAlgorithm: algo });
   });
 
   $effect(() => {
@@ -1007,6 +1040,7 @@
               nodeCount: payload.nodeCount,
               rootIndex: payload.rootIndex,
               is3D: curIs3D,
+              layoutAlgorithm: untrack(() => layoutAlgorithm),
               distances: distancesCopy,
               followerCounts: followersCopy,
               edges: edgesCopy,
@@ -1058,6 +1092,7 @@
               rootIndex: payload.rootIndex,
               is3D: curIs3D,
               maxClusters: untrack(() => maxClusters),
+              layoutAlgorithm: untrack(() => layoutAlgorithm),
               distances: distancesCopy,
               followerCounts: followersCopy,
               edges: edgesCopy,
@@ -1156,6 +1191,9 @@
   }
   function handleMaxClustersChange(nextCap: number) {
     settingsStore.update({ graphMaxClusters: nextCap });
+  }
+  function handleLayoutAlgorithmChange(nextAlgo: GraphLayoutAlgorithm) {
+    settingsStore.update({ graphLayoutAlgorithm: nextAlgo });
   }
   function setColorMode(next: GraphColorMode) {
     settingsStore.update({ graphColorMode: next });
@@ -1413,6 +1451,16 @@
           options={maxClustersOptions}
           onChange={handleMaxClustersChange}
           minMenuWidth={92}
+        />
+
+        <GlassSelect
+          ariaLabel="Layout algorithm"
+          label="Layout"
+          title="Graph layout algorithm"
+          value={layoutAlgorithm}
+          options={LAYOUT_ALGORITHM_OPTIONS}
+          onChange={handleLayoutAlgorithmChange}
+          minMenuWidth={112}
         />
 
         <GlassCheckboxChip
@@ -1731,7 +1779,7 @@
     class={`${hideOnMobileSheet} pointer-events-none absolute bottom-2.5 left-3 md:left-4 right-3 md:right-4 z-10 items-center justify-between gap-2 text-[11px] text-slate-400`}
   >
     <div class="glass-control border border-slate-700/55 px-2.5 py-1 rounded-full truncate tabular-nums [contain:layout_style]">
-      {meta.nodeCount.toLocaleString()} stars · {formatCompact(meta.edgeCount)} links{#if clusterCount > 1}{" · "}{clusterCount} clusters{/if}{#if liveActive && liveStats}{#if liveStats.connectedRelays > 0}{" · "}{liveStats.connectedRelays} relays{/if}{#if liveStats.peerCount > 0}{" · "}{liveStats.peerCount} P2P{/if}{#if liveStats.totalMatched > 0}{" · "}{liveStats.totalMatched} live{/if}{/if}{#if fps > 0}{" · "}{fps} fps{/if}
+      {meta.nodeCount.toLocaleString()} stars · {formatCompact(meta.edgeCount)} links{#if clusterCount > 1}{" · "}{clusterCount} clusters{/if}{#if liveActive && liveStats}{#if liveStats.connectedRelays > 0}{" · "}{liveStats.connectedRelays} relays{/if}{#if liveStats.peerCount > 0}{" · "}{liveStats.peerCount} P2P{/if}{#if liveStats.totalMatched > 0}{" · "}{liveStats.totalMatched} live{/if}{/if}{#if isDev && layoutSettleMs > 0}{" · "}{Math.round(layoutSettleMs)}ms{/if}{#if fps > 0}{" · "}{fps} fps{/if}
     </div>
     {#if is3D && flyMode3D && pointerLocked}
       <div

@@ -7,6 +7,7 @@
 
 import { detectCommunities } from "./community";
 import { GridRepulsionSolver } from "./gridRepulsion";
+import type { GraphLayoutAlgorithm } from "../utils/settings";
 
 export type LayoutWorkerIn =
   | {
@@ -16,6 +17,7 @@ export type LayoutWorkerIn =
       rootIndex: number;
       is3D: boolean;
       maxClusters?: number;
+      layoutAlgorithm?: GraphLayoutAlgorithm;
       distances: Uint8Array;
       followerCounts: Uint32Array;
       edges: Uint32Array;
@@ -28,6 +30,7 @@ export type LayoutWorkerIn =
       rootIndex: number;
       is3D: boolean;
       maxClusters?: number;
+      layoutAlgorithm?: GraphLayoutAlgorithm;
       distances: Uint8Array;
       followerCounts: Uint32Array;
       edges: Uint32Array;
@@ -41,6 +44,7 @@ export type LayoutWorkerIn =
     }
   | { type: "setMode"; is3D: boolean }
   | { type: "setMaxClusters"; maxClusters: number }
+  | { type: "setLayoutAlgorithm"; layoutAlgorithm: GraphLayoutAlgorithm }
   | { type: "setPaused"; paused: boolean }
   | { type: "reheat" }
   | { type: "stop" };
@@ -67,6 +71,7 @@ export type LayoutWorkerOut =
       positions: Float32Array;
       alpha: number;
       settled: boolean;
+      settleMs?: number;
     };
 
 let runId = 0;
@@ -96,7 +101,15 @@ let clusterCount = 0;
 let subClusterIds: Uint32Array = new Uint32Array(0);
 let subClusterCount = 0;
 let maxClustersLimit = 0;
+let layoutAlgorithm: GraphLayoutAlgorithm = "natural";
 let majorClusterCount = 0;
+let slotMorphology = new Uint8Array(0); // For "natural": 0=elliptical, 1=irregular nebula, 2=flocculent shear
+let subCentroidCap = 0;
+let subSumX = new Float64Array(0);
+let subSumY = new Float64Array(0);
+let subSumZ = new Float64Array(0);
+let subCnt = new Uint32Array(0);
+let subActiveMask = new Uint8Array(0);
 let rootClusterId = 0;
 let clusterToSlot = new Int32Array(0);
 let lastClusterSizes: Uint32Array = new Uint32Array(0);
@@ -163,6 +176,17 @@ function ensureClusterBuffers(capacity: number): void {
   slotWinding = new Float32Array(capacity);
   slotArmCount = new Uint8Array(capacity);
   slotSwirlSign = new Int8Array(capacity);
+  slotMorphology = new Uint8Array(capacity);
+}
+
+function ensureSubCentroidBuffers(capacity: number): void {
+  if (capacity <= subCentroidCap) return;
+  subCentroidCap = capacity;
+  subSumX = new Float64Array(capacity);
+  subSumY = new Float64Array(capacity);
+  subSumZ = new Float64Array(capacity);
+  subCnt = new Uint32Array(capacity);
+  subActiveMask = new Uint8Array(capacity);
 }
 
 function rebuildSlotMembership(): void {
@@ -453,6 +477,7 @@ function solveOrganicClusterLayout(
   const ticks = 220;
   const repScale = (is3D ? 0.52 : 0.42) * avgRadius * avgRadius;
   const attractBase = is3D ? 0.068 : 0.062;
+  const minTouchMult = layoutAlgorithm === "spiral" ? 1.48 : 1.44;
   const gravityK = 0.0042;
   const damping = 0.80;
 
@@ -480,7 +505,7 @@ function solveOrganicClusterLayout(
           distSq = dx * dx + dy * dy + dz * dz + 1;
         }
         const dist = Math.sqrt(distSq);
-        const minTouch = (ra + slotRadius[b]) * 1.48;
+        const minTouch = (ra + slotRadius[b]) * minTouchMult;
         // Soft inverse-distance (LinLog) repulsion preserves continent/valley separation
         let f = (repScale * Math.sqrt(ma * mass[b])) / (distSq + minTouch * minTouch * 0.35);
         if (dist < minTouch) {
@@ -922,6 +947,22 @@ function initializeClusterPositions(
     }
   }
 
+  if (layoutAlgorithm !== "spiral") {
+    initializeOrganicPositions(
+      distances,
+      followerCounts,
+      clusterSizes,
+      slotOrder,
+      sectorX,
+      sectorY,
+      sectorZ,
+      tailAnchorX,
+      tailAnchorY,
+      tailAnchorZ
+    );
+    return;
+  }
+
   // 2-level galactic structure: each macro-cluster is ONE coherent grand-design galaxy with
   // a single luminous nucleus/bulge and sweeping logarithmic spiral arms; fine Louvain
   // sub-communities sit along those arms as glowing star-forming nebulae (not nested mini-galaxies).
@@ -1199,6 +1240,849 @@ function initializeClusterPositions(
   velZ.fill(0);
 }
 
+/**
+ * Spontaneous, topology-driven cosmic layouts ("nebula", "natural"):
+ * - Never stamps clusters onto parametric spiral curves.
+ * - Solves real intra-cluster sub-community topology + cross-cluster tidal vectors in O(E + M*K^2).
+ * - Seeds monolithic large clusters around their real top hubs and runs fast O(E) backbone relaxation
+ *   so internal constellations, binary cores, and nebular ridges emerge directly from follow edges.
+ */
+function initializeOrganicPositions(
+  distances: Uint8Array,
+  followerCounts: Uint32Array,
+  clusterSizes: Uint32Array,
+  slotOrder: number[],
+  sectorX: Float32Array,
+  sectorY: Float32Array,
+  sectorZ: Float32Array,
+  tailAnchorX: Float32Array,
+  tailAnchorY: Float32Array,
+  tailAnchorZ: Float32Array
+): void {
+  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+  const edgeCount = edges.length >>> 1;
+  const sectorCount = Math.max(1, slotOrder.length);
+  const cCount = Math.max(1, clusterCount);
+  const slotLen = clusterToSlot.length;
+  const sCount = Math.max(1, subClusterCount);
+  const hasSubHierarchy = subClusterIds.length === N && sCount > 1;
+  const isNebula = layoutAlgorithm === "nebula";
+  const isNatural = layoutAlgorithm === "natural";
+
+  ensureSubCentroidBuffers(sCount);
+  subActiveMask.fill(0, 0, sCount);
+  slotMorphology.fill(0, 0, majorClusterCount);
+
+  const bridgeX = new Float32Array(N);
+  const bridgeY = new Float32Array(N);
+  const bridgeZ = new Float32Array(N);
+  const bridgeW = new Float32Array(N);
+  const leafParent = new Int32Array(N).fill(-1);
+
+  const subSize = new Uint32Array(sCount);
+  const subParent = new Int32Array(sCount).fill(-1);
+  const subTideX = new Float64Array(sCount);
+  const subTideY = new Float64Array(sCount);
+  const subTideZ = new Float64Array(sCount);
+  const subTideW = new Float64Array(sCount);
+  const subPairW = new Map<number, number>();
+  const slotTideX = new Float64Array(sectorCount);
+  const slotTideY = new Float64Array(sectorCount);
+
+  for (let i = 0; i < N; i++) {
+    const d = Math.min(distances[i], 15);
+    const followers = followerCounts[i];
+    nodeWeight[i] = d === 0 ? 5.5 : 1.0 + Math.log10(followers + 1) * 0.58;
+    if (hasSubHierarchy && i !== rootIdx) {
+      const sc = subClusterIds[i];
+      if (sc < sCount) {
+        subSize[sc]++;
+        if (subParent[sc] === -1) subParent[sc] = clusterIds[i];
+      }
+    }
+  }
+
+  // Single O(E) pass: collect per-node cross-cluster bridge affinities, leaf parents,
+  // sub-cluster tidal vectors, and real intra-cluster inter-subcluster edge weights.
+  for (let e = 0; e < edgeCount; e++) {
+    const u = edges[e * 2];
+    const v = edges[e * 2 + 1];
+    if (u >= N || v >= N || u === v) continue;
+    const w = (edgeFlags[e] & 1) ? 2.5 : 1.0;
+    if (nodeDegree[u] === 1 && leafParent[u] === -1) leafParent[u] = v;
+    if (nodeDegree[v] === 1 && leafParent[v] === -1) leafParent[v] = u;
+    if (u === rootIdx || v === rootIdx) continue;
+
+    const cu = clusterIds[u];
+    const cv = clusterIds[v];
+    if (cu !== cv) {
+      const su = cu < slotLen ? clusterToSlot[cu] : -1;
+      const sv = cv < slotLen ? clusterToSlot[cv] : -1;
+      if (sv >= 0 && sv < sectorCount) {
+        bridgeX[u] += sectorX[sv] * w;
+        bridgeY[u] += sectorY[sv] * w;
+        bridgeZ[u] += sectorZ[sv] * w;
+        bridgeW[u] += w;
+      }
+      if (su >= 0 && su < sectorCount) {
+        bridgeX[v] += sectorX[su] * w;
+        bridgeY[v] += sectorY[su] * w;
+        bridgeZ[v] += sectorZ[su] * w;
+        bridgeW[v] += w;
+      }
+      if (su >= 0 && sv >= 0 && su < sectorCount && sv < sectorCount) {
+        slotTideX[su] += (sectorX[sv] - sectorX[su]) * w;
+        slotTideY[su] += (sectorY[sv] - sectorY[su]) * w;
+        slotTideX[sv] += (sectorX[su] - sectorX[sv]) * w;
+        slotTideY[sv] += (sectorY[su] - sectorY[sv]) * w;
+        if (hasSubHierarchy) {
+          const scu = subClusterIds[u];
+          const scv = subClusterIds[v];
+          if (scu < sCount) {
+            subTideX[scu] += (sectorX[sv] - sectorX[su]) * w;
+            subTideY[scu] += (sectorY[sv] - sectorY[su]) * w;
+            subTideZ[scu] += (sectorZ[sv] - sectorZ[su]) * w;
+            subTideW[scu] += w;
+          }
+          if (scv < sCount) {
+            subTideX[scv] += (sectorX[su] - sectorX[sv]) * w;
+            subTideY[scv] += (sectorY[su] - sectorY[sv]) * w;
+            subTideZ[scv] += (sectorZ[su] - sectorZ[sv]) * w;
+            subTideW[scv] += w;
+          }
+        }
+      }
+    } else if (hasSubHierarchy) {
+      const scu = subClusterIds[u];
+      const scv = subClusterIds[v];
+      if (scu !== scv && scu < sCount && scv < sCount) {
+        const a = scu < scv ? scu : scv;
+        const b = scu < scv ? scv : scu;
+        const key = a * sCount + b;
+        subPairW.set(key, (subPairW.get(key) ?? 0) + w);
+      }
+    }
+  }
+
+  // 1. Solve real 2D/3D sub-cluster topology inside each macro-cluster (fast O(K^2), K <= 28)
+  const subOffX = new Float32Array(sCount);
+  const subOffY = new Float32Array(sCount);
+  const subOffZ = new Float32Array(sCount);
+  const subSpread = new Float32Array(sCount);
+  const subPlaced = new Uint8Array(sCount);
+
+  const subsByMacro: number[][] = Array.from({ length: cCount }, () => []);
+  if (hasSubHierarchy) {
+    for (let sc = 0; sc < sCount; sc++) {
+      const p = subParent[sc];
+      if (p >= 0 && p < cCount && subSize[sc] > 0) {
+        subsByMacro[p].push(sc);
+      }
+    }
+  }
+
+  // Track monolithic clusters (dominant single sub-cluster) so we can seed their real top hubs
+  const clusterNeedsHubSeeds = new Uint8Array(cCount);
+  const MAX_SOLVED_SUBS = 28;
+
+  for (let c = 0; c < cCount; c++) {
+    const slot = c < slotLen ? clusterToSlot[c] : -1;
+    const hasSlot = slot >= 0 && slot < sectorCount;
+    const cSize = Math.max(1, clusterSizes[c] ?? 1);
+    const galaxyR = hasSlot ? slotRadius[slot] : Math.min(22 + Math.sqrt(cSize) * 3.0, 56);
+    const list = subsByMacro[c];
+
+    if (list.length === 0) {
+      if (cSize >= 220) clusterNeedsHubSeeds[c] = 1;
+      continue;
+    }
+
+    list.sort((a, b) => subSize[b] - subSize[a] || a - b);
+    const topShare = subSize[list[0]] / cSize;
+    let sigSubs = 0;
+    const sigThresh = Math.max(14, cSize * 0.032);
+    for (let k = 0; k < list.length; k++) {
+      if (subSize[list[k]] >= sigThresh) sigSubs++;
+    }
+    if (cSize >= 220 && (list.length <= 2 || topShare > 0.62)) {
+      clusterNeedsHubSeeds[c] = 1;
+    }
+
+    const K = Math.min(list.length, MAX_SOLVED_SUBS);
+    if (K === 1) {
+      const sc = list[0];
+      subOffX[sc] = 0;
+      subOffY[sc] = 0;
+      subOffZ[sc] = 0;
+      subSpread[sc] = galaxyR * 0.72;
+      subPlaced[sc] = 1;
+      if (hasSlot) {
+        slotMorphology[slot] = cSize >= 650 ? 2 : 0;
+      }
+      continue;
+    }
+
+    const lx = new Float64Array(K);
+    const ly = new Float64Array(K);
+    const lz = new Float64Array(K);
+    const lvx = new Float64Array(K);
+    const lvy = new Float64Array(K);
+    const lvz = new Float64Array(K);
+    const lr = new Float64Array(K);
+    const scToLocal = new Map<number, number>();
+
+    for (let k = 0; k < K; k++) {
+      const sc = list[k];
+      scToLocal.set(sc, k);
+      const share = subSize[sc] / cSize;
+      lr[k] = galaxyR * Math.max(0.13, Math.min(0.54, 0.11 + Math.sqrt(share) * 0.56));
+      if (k === 0) {
+        lx[k] = 0;
+        ly[k] = 0;
+        lz[k] = 0;
+      } else {
+        const frac = k / Math.max(1, K - 1);
+        const seedR = galaxyR * (0.28 + 0.44 * Math.sqrt(frac));
+        if (subTideW[sc] > 0) {
+          const tx = subTideX[sc];
+          const ty = subTideY[sc];
+          const tz = is3D ? subTideZ[sc] : 0;
+          const tLen = Math.hypot(tx, ty, tz) || 1;
+          const jAng = (hashUnit(sc * 47 + 11) - 0.5) * 0.75;
+          const cosJ = Math.cos(jAng);
+          const sinJ = Math.sin(jAng);
+          const ux = tx / tLen;
+          const uy = ty / tLen;
+          lx[k] = (ux * cosJ - uy * sinJ) * seedR;
+          ly[k] = (ux * sinJ + uy * cosJ) * seedR;
+          lz[k] = is3D ? (tz / tLen + (hashUnit(sc * 83 + 5) - 0.5) * 0.35) * seedR : 0;
+        } else if (is3D) {
+          const zDir = 1 - ((k + 0.5) / K) * 2;
+          const xyR = Math.sqrt(Math.max(0, 1 - zDir * zDir));
+          const ang = goldenAngle * k + c * 1.17;
+          lx[k] = Math.cos(ang) * xyR * seedR;
+          ly[k] = Math.sin(ang) * xyR * seedR;
+          lz[k] = zDir * seedR;
+        } else {
+          const ang = goldenAngle * k + c * 1.17;
+          lx[k] = Math.cos(ang) * seedR;
+          ly[k] = Math.sin(ang) * seedR;
+          lz[k] = 0;
+        }
+      }
+    }
+
+    // Collect intra-cluster sub-cluster edges among these K tracked sub-clusters
+    const subEdgeA: number[] = [];
+    const subEdgeB: number[] = [];
+    const subEdgeW: number[] = [];
+    for (let a = 0; a < K; a++) {
+      const sca = list[a];
+      for (let b = a + 1; b < K; b++) {
+        const scb = list[b];
+        const key = sca < scb ? sca * sCount + scb : scb * sCount + sca;
+        const w = subPairW.get(key);
+        if (w && w > 0) {
+          const norm = Math.min(1.5, w / Math.sqrt(Math.max(1, subSize[sca] * subSize[scb])) * 4.5);
+          subEdgeA.push(a);
+          subEdgeB.push(b);
+          subEdgeW.push(norm);
+        }
+      }
+    }
+
+    // Run 65 fast mini-LinLog force ticks on the K sub-clusters
+    const subTicks = 65;
+    const minSepMult = isNebula ? 0.94 : isNatural ? 1.08 : 0.92;
+    const maxLocalR = galaxyR * (isNebula ? 1.12 : isNatural ? 1.12 : 0.86);
+    for (let tick = 0; tick < subTicks; tick++) {
+      const temp = 1 - tick / subTicks;
+      const stepA = 0.12 + 0.88 * temp * temp;
+      for (let a = 0; a < K; a++) {
+        for (let b = a + 1; b < K; b++) {
+          let dx = lx[a] - lx[b];
+          let dy = ly[a] - ly[b];
+          let dz = is3D ? lz[a] - lz[b] : 0;
+          let d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < 1e-4) {
+            dx = (hashUnit(a * 31 + b * 17 + tick) - 0.5) * 2;
+            dy = (hashUnit(a * 53 + b * 23 + tick) - 0.5) * 2;
+            dz = is3D ? (hashUnit(a * 71 + b * 13 + tick) - 0.5) * 2 : 0;
+            d2 = dx * dx + dy * dy + dz * dz + 0.1;
+          }
+          const d = Math.sqrt(d2);
+          const minSep = (lr[a] + lr[b]) * minSepMult;
+          let f = (0.14 * lr[a] * lr[b]) / (d2 + minSep * minSep * 0.25);
+          if (d < minSep) {
+            f += ((minSep - d) / d) * 0.42;
+          }
+          const fx = dx * f * stepA;
+          const fy = dy * f * stepA;
+          const fz = dz * f * stepA;
+          lvx[a] += fx;
+          lvy[a] += fy;
+          lvx[b] -= fx;
+          lvy[b] -= fy;
+          if (is3D) {
+            lvz[a] += fz;
+            lvz[b] -= fz;
+          }
+        }
+      }
+      for (let e = 0; e < subEdgeA.length; e++) {
+        const a = subEdgeA[e];
+        const b = subEdgeB[e];
+        const w = subEdgeW[e];
+        const dx = lx[b] - lx[a];
+        const dy = ly[b] - ly[a];
+        const dz = is3D ? lz[b] - lz[a] : 0;
+        const d = Math.sqrt(dx * dx + dy * dy + dz * dz + 1);
+        const rest = (lr[a] + lr[b]) * 0.78;
+        const pull = ((d - rest) / d) * (0.08 + 0.14 * w) * stepA;
+        lvx[a] += dx * pull;
+        lvy[a] += dy * pull;
+        lvx[b] -= dx * pull;
+        lvy[b] -= dy * pull;
+        if (is3D) {
+          lvz[a] += dz * pull;
+          lvz[b] -= dz * pull;
+        }
+      }
+      for (let k = 0; k < K; k++) {
+        const sc = list[k];
+        // Pull bridge sub-communities gently toward the side facing their strongest neighbor galaxy
+        if (subTideW[sc] > 0) {
+          const tx = subTideX[sc];
+          const ty = subTideY[sc];
+          const tz = is3D ? subTideZ[sc] : 0;
+          const tLen = Math.hypot(tx, ty, tz) || 1;
+          const tideFrac = Math.min(1, subTideW[sc] / Math.max(4, subSize[sc] * 0.45));
+          const targetR = galaxyR * (0.34 + 0.42 * tideFrac);
+          const tidePull = 0.036 * stepA;
+          lvx[k] += ((tx / tLen) * targetR - lx[k]) * tidePull;
+          lvy[k] += ((ty / tLen) * targetR - ly[k]) * tidePull;
+          if (is3D) lvz[k] += ((tz / tLen) * targetR - lz[k]) * tidePull;
+        }
+        // Soft containment + light centering
+        const r = Math.hypot(lx[k], ly[k], is3D ? lz[k] : 0);
+        const cPull = r > maxLocalR ? (0.08 * (r - maxLocalR)) / r : 0.012;
+        lvx[k] = (lvx[k] - lx[k] * cPull * stepA) * 0.78;
+        lvy[k] = (lvy[k] - ly[k] * cPull * stepA) * 0.78;
+        lvz[k] = is3D ? (lvz[k] - lz[k] * cPull * stepA) * 0.78 : 0;
+        lx[k] += lvx[k];
+        ly[k] += lvy[k];
+        if (is3D) lz[k] += lvz[k];
+      }
+    }
+
+    // Mass-center solved sub-clusters & compute real elongation for Hubble classification
+    let mx = 0;
+    let my = 0;
+    let mz = 0;
+    let mTot = 0;
+    for (let k = 0; k < K; k++) {
+      const m = subSize[list[k]];
+      mx += lx[k] * m;
+      my += ly[k] * m;
+      mz += lz[k] * m;
+      mTot += m;
+    }
+    if (mTot > 0) {
+      mx /= mTot;
+      my /= mTot;
+      mz /= mTot;
+    }
+    let maxExt = 1;
+    let covXX = 0;
+    let covYY = 0;
+    let covXY = 0;
+    for (let k = 0; k < K; k++) {
+      lx[k] -= mx;
+      ly[k] -= my;
+      lz[k] -= mz;
+      const ext = Math.hypot(lx[k], ly[k], is3D ? lz[k] : 0) + lr[k] * 0.5;
+      if (ext > maxExt) maxExt = ext;
+      const m = subSize[list[k]];
+      covXX += lx[k] * lx[k] * m;
+      covYY += ly[k] * ly[k] * m;
+      covXY += lx[k] * ly[k] * m;
+    }
+    const maxClampMult = isNebula ? 1.38 : isNatural ? 1.32 : 1.12;
+    const clampScale = maxExt > galaxyR * maxClampMult ? (galaxyR * maxClampMult) / maxExt : 1.0;
+
+    for (let k = 0; k < K; k++) {
+      const sc = list[k];
+      subOffX[sc] = lx[k] * clampScale;
+      subOffY[sc] = ly[k] * clampScale;
+      subOffZ[sc] = is3D ? lz[k] * clampScale : 0;
+      subSpread[sc] = Math.max(12, lr[k] * clampScale * (isNebula ? 1.18 : 1.08));
+      subPlaced[sc] = 1;
+      if (hasSlot && subSize[sc] >= 12) {
+        subActiveMask[sc] = 1;
+      }
+    }
+    // Fold any tiny tail sub-clusters beyond MAX_SOLVED_SUBS smoothly onto the outer organic halo
+    for (let k = K; k < list.length; k++) {
+      const sc = list[k];
+      const ang = goldenAngle * k + c * 2.13;
+      const r = galaxyR * (0.62 + 0.34 * hashUnit(sc * 41 + 9));
+      subOffX[sc] = Math.cos(ang) * r;
+      subOffY[sc] = Math.sin(ang) * r;
+      subOffZ[sc] = is3D ? (hashUnit(sc * 67 + 3) * 2 - 1) * r * 0.65 : 0;
+      subSpread[sc] = Math.max(10, galaxyR * 0.16);
+      subPlaced[sc] = 1;
+    }
+
+    // Data-driven Hubble morphology classification for "natural" mode:
+    // 0 = smooth luminous elliptical/globular, 1 = multi-core irregular nebula/merger,
+    // 2 = large asymmetric core + orbiting sub-cliques -> organic flocculent Keplerian shear.
+    if (hasSlot) {
+      const tr = covXX + covYY;
+      const det = Math.max(0, covXX * covYY - covXY * covXY);
+      const disc = Math.sqrt(Math.max(0, tr * tr * 0.25 - det));
+      const lam1 = tr * 0.5 + disc;
+      const lam2 = Math.max(1e-6, tr * 0.5 - disc);
+      const elongation = Math.sqrt(lam1 / lam2);
+
+      if (cSize < 450 || (sigSubs <= 1 && topShare > 0.72)) {
+        slotMorphology[slot] = 0; // Compact elliptical / globular cluster
+      } else if (sigSubs >= 4 && topShare < 0.42 && elongation > 1.38) {
+        slotMorphology[slot] = 1; // Multi-core irregular nebula / merging galaxy
+      } else if (cSize >= 450 && topShare <= 0.88) {
+        slotMorphology[slot] = 2; // Large cohesive core + sub-cliques -> organic flocculent shear
+      } else {
+        slotMorphology[slot] = 0;
+      }
+    }
+  }
+
+  // 2. For large monolithic clusters, find top-8 real local hubs so backbone relaxation + velvety
+  //    leaf clouds spontaneously unfold real internal stellar associations (zero flat round blobs).
+  const MAX_LOCAL_HUBS = 8;
+  const hubSeedRank = new Int8Array(N).fill(-1);
+  const topHubNodes = new Int32Array(cCount * MAX_LOCAL_HUBS).fill(-1);
+  const topHubDegs = new Uint32Array(cCount * MAX_LOCAL_HUBS);
+  for (let i = 0; i < N; i++) {
+    if (i === rootIdx) continue;
+    const c = clusterIds[i];
+    if (c >= cCount || clusterNeedsHubSeeds[c] === 0) continue;
+    const deg = nodeDegree[i];
+    if (deg < 4) continue;
+    const base = c * MAX_LOCAL_HUBS;
+    if (deg <= topHubDegs[base + MAX_LOCAL_HUBS - 1]) continue;
+    let pos = MAX_LOCAL_HUBS - 1;
+    while (pos > 0 && deg > topHubDegs[base + pos - 1]) {
+      topHubDegs[base + pos] = topHubDegs[base + pos - 1];
+      topHubNodes[base + pos] = topHubNodes[base + pos - 1];
+      pos--;
+    }
+    topHubDegs[base + pos] = deg;
+    topHubNodes[base + pos] = i;
+  }
+  for (let c = 0; c < cCount; c++) {
+    if (clusterNeedsHubSeeds[c] === 0) continue;
+    const base = c * MAX_LOCAL_HUBS;
+    for (let h = 0; h < MAX_LOCAL_HUBS; h++) {
+      const idx = topHubNodes[base + h];
+      if (idx >= 0) hubSeedRank[idx] = h;
+    }
+  }
+
+  // 3. Initial velvety Plummer / King placement around solved sub-clusters (NO spiral stencil!)
+  const anchorX = new Float32Array(N);
+  const anchorY = new Float32Array(N);
+  const anchorZ = new Float32Array(N);
+
+  for (let i = 0; i < N; i++) {
+    const d = Math.min(distances[i], 15);
+    if (i === rootIdx || d === 0) {
+      const rx = sectorX[0] ?? 0;
+      const ry = sectorY[0] ?? 0;
+      const rz = is3D ? (sectorZ[0] ?? 0) : 0;
+      posX[i] = rx;
+      posY[i] = ry;
+      posZ[i] = rz;
+      anchorX[i] = rx;
+      anchorY[i] = ry;
+      anchorZ[i] = rz;
+      continue;
+    }
+
+    const c = clusterIds[i];
+    const slot = c < slotLen ? clusterToSlot[c] : -1;
+    const hasSlot = slot >= 0 && slot < sectorCount;
+    const cSize = Math.max(1, clusterSizes[c] ?? 1);
+    const baseX = hasSlot ? sectorX[slot] : tailAnchorX[c];
+    const baseY = hasSlot ? sectorY[slot] : tailAnchorY[c];
+    const baseZ = hasSlot ? sectorZ[slot] : tailAnchorZ[c];
+    const galaxyR = hasSlot ? slotRadius[slot] : Math.min(22 + Math.sqrt(cSize) * 3.0, 56);
+    const morph = hasSlot && isNatural ? slotMorphology[slot] : -1;
+
+    const sc = hasSubHierarchy ? subClusterIds[i] : 0;
+    const useSub = hasSubHierarchy && sc < sCount && subPlaced[sc] === 1;
+    let cx = baseX + (useSub ? subOffX[sc] : 0);
+    let cy = baseY + (useSub ? subOffY[sc] : 0);
+    let cz = is3D ? baseZ + (useSub ? subOffZ[sc] : 0) : 0;
+    const localR = useSub ? subSpread[sc] : galaxyR * 0.70;
+
+    const uR = hashUnit((i + 1) * 2654435761 ^ (c * 97 + 13));
+    const uAng = hashUnit((i + 1) * 1597334677 ^ 0x517cc1b7) * Math.PI * 2;
+    const uZ = hashUnit((i + 1) * 2246822519 ^ 0x85ebca6b) * 2 - 1;
+    const degLog = Math.log1p(nodeDegree[i]);
+    const hubPull = 1 / (1 + degLog * 0.42);
+
+    let px: number;
+    let py: number;
+    let pz: number;
+
+    const hRank = hubSeedRank[i];
+    if (hRank >= 0) {
+      // Spread top local hubs organically using real tidal/bridge direction or asymmetric spacing
+      const hubR = hRank === 0 ? galaxyR * 0.08 : galaxyR * (0.24 + 0.068 * hRank);
+      if (hRank > 0 && bridgeW[i] > 0) {
+        const tx = bridgeX[i] / bridgeW[i] - baseX;
+        const ty = bridgeY[i] / bridgeW[i] - baseY;
+        const tz = is3D ? bridgeZ[i] / bridgeW[i] - baseZ : 0;
+        const tLen = Math.hypot(tx, ty, tz) || 1;
+        const jAng = (hashUnit(i * 47 + c * 19) - 0.5) * 0.7;
+        const ux = tx / tLen;
+        const uy = ty / tLen;
+        px = baseX + (ux * Math.cos(jAng) - uy * Math.sin(jAng)) * hubR;
+        py = baseY + (ux * Math.sin(jAng) + uy * Math.cos(jAng)) * hubR;
+        pz = is3D ? baseZ + (tz / tLen) * hubR : 0;
+      } else if (is3D) {
+        const zDir = 1 - ((hRank + 0.5) / MAX_LOCAL_HUBS) * 2;
+        const xyR = Math.sqrt(Math.max(0, 1 - zDir * zDir));
+        const ang = goldenAngle * hRank + c * 1.37;
+        px = baseX + Math.cos(ang) * xyR * hubR;
+        py = baseY + Math.sin(ang) * xyR * hubR;
+        pz = baseZ + zDir * hubR;
+      } else {
+        const ang = goldenAngle * hRank + c * 1.37;
+        px = baseX + Math.cos(ang) * hubR;
+        py = baseY + Math.sin(ang) * hubR;
+        pz = 0;
+      }
+      cx = px;
+      cy = py;
+      cz = pz;
+    } else if (morph === 0) {
+      // Natural Elliptical / Globular: silky anisotropic oval aligned along real tidal axis
+      const rLocal = galaxyR * (-Math.log(1 - uR * 0.94)) * 0.36 * hubPull;
+      const tideAng = hasSlot ? Math.atan2(slotTideY[slot], slotTideX[slot]) : c * 1.1;
+      const aspect = 1.20 + hashUnit(c * 73 + 5) * 0.38;
+      const ex = Math.cos(uAng) * rLocal * aspect;
+      const ey = Math.sin(uAng) * rLocal / aspect;
+      const cosT = Math.cos(tideAng);
+      const sinT = Math.sin(tideAng);
+      px = baseX + ex * cosT - ey * sinT;
+      py = baseY + ex * sinT + ey * cosT;
+      pz = is3D ? baseZ + uZ * rLocal * 0.85 : 0;
+    } else {
+      // Exponential King-like star-cluster profile: dense luminous core + velvety misty outer dust
+      const rLocal = localR * (-Math.log(1 - uR * 0.96)) * 0.40 * hubPull;
+      if (is3D) {
+        const xyR = Math.sqrt(Math.max(0, 1 - uZ * uZ));
+        px = cx + Math.cos(uAng) * xyR * rLocal;
+        py = cy + Math.sin(uAng) * xyR * rLocal;
+        pz = cz + uZ * rLocal;
+      } else {
+        px = cx + Math.cos(uAng) * rLocal;
+        py = cy + Math.sin(uAng) * rLocal;
+        pz = 0;
+      }
+    }
+
+    posX[i] = px;
+    posY[i] = py;
+    posZ[i] = pz;
+    anchorX[i] = cx;
+    anchorY[i] = cy;
+    anchorZ[i] = cz;
+  }
+
+  // 4. Fast O(E) backbone-only edge relaxation (3 gentle sweeps, ONLY moving degree >= 2 nodes):
+  //    Pulls multi-connection hubs and bridges into real topological skeletons WITHOUT collapsing
+  //    degree-1 leaves onto zero-width radial hairs/spikes!
+  const accX = new Float32Array(N);
+  const accY = new Float32Array(N);
+  const accZ = new Float32Array(N);
+  const accW = new Float32Array(N);
+  const sweeps = 3;
+  const crossRelaxW = isNebula ? 0.08 : 0.16;
+  const sameSubRelaxW = isNebula ? 1.40 : 1.30;
+  const relaxBlend = 0.38;
+
+  for (let sweep = 0; sweep < sweeps; sweep++) {
+    accX.fill(0);
+    accY.fill(0);
+    if (is3D) accZ.fill(0);
+    accW.fill(0);
+
+    for (let e = 0; e < edgeCount; e++) {
+      const u = edges[e * 2];
+      const v = edges[e * 2 + 1];
+      if (u >= N || v >= N || u === v) continue;
+      const baseW = (edgeFlags[e] & 1) ? 2.2 : 1.0;
+      const sameC = clusterIds[u] === clusterIds[v];
+      let w: number;
+      if (sameC) {
+        w = hasSubHierarchy && subClusterIds[u] === subClusterIds[v] ? baseW * sameSubRelaxW : baseW;
+      } else {
+        w = baseW * crossRelaxW;
+      }
+      if (u === rootIdx || v === rootIdx) w *= 0.45;
+
+      const wu = w * (1 + Math.log1p(nodeDegree[v]) * 0.16);
+      const wv = w * (1 + Math.log1p(nodeDegree[u]) * 0.16);
+      if (nodeDegree[u] >= 2) {
+        accX[u] += posX[v] * wu;
+        accY[u] += posY[v] * wu;
+        if (is3D) accZ[u] += posZ[v] * wu;
+        accW[u] += wu;
+      }
+      if (nodeDegree[v] >= 2) {
+        accX[v] += posX[u] * wv;
+        accY[v] += posY[u] * wv;
+        if (is3D) accZ[v] += posZ[u] * wv;
+        accW[v] += wv;
+      }
+    }
+
+    for (let i = 0; i < N; i++) {
+      if (i === rootIdx || nodeDegree[i] < 2) continue;
+      const w = accW[i];
+      if (w <= 0) continue;
+      const nx = accX[i] / w;
+      const ny = accY[i] / w;
+      const nz = is3D ? accZ[i] / w : 0;
+      const anchorKeep = hubSeedRank[i] >= 0 ? 0.56 : 0.24 + 0.24 * (1 - nodeInvDegPow[i]);
+      const blend = relaxBlend * (1 - anchorKeep);
+      const selfKeep = 1 - blend - anchorKeep;
+      posX[i] = posX[i] * selfKeep + nx * blend + anchorX[i] * anchorKeep;
+      posY[i] = posY[i] * selfKeep + ny * blend + anchorY[i] * anchorKeep;
+      if (is3D) {
+        posZ[i] = posZ[i] * selfKeep + nz * blend + anchorZ[i] * anchorKeep;
+      }
+    }
+  }
+
+  // 4b. Place degree-1 leaves in velvety 2D/3D star-clouds around their actual relaxed hub neighbor
+  //     (instead of collapsing onto the hub and shooting out into radial firework spikes!).
+  for (let i = 0; i < N; i++) {
+    if (i === rootIdx || nodeDegree[i] !== 1) continue;
+    const p = leafParent[i];
+    if (p < 0 || p >= N || p === rootIdx) continue;
+    const c = clusterIds[i];
+    if (clusterIds[p] !== c) continue;
+    const slot = c < slotLen ? clusterToSlot[c] : -1;
+    const hasSlot = slot >= 0 && slot < sectorCount;
+    if (hasSlot && isNatural && slotMorphology[slot] === 0) continue; // keep ellipticals silky & smooth
+    const galaxyR = hasSlot ? slotRadius[slot] : 36;
+    const sc = hasSubHierarchy ? subClusterIds[i] : 0;
+    const cloudR = Math.max(
+      14,
+      Math.min(
+        galaxyR * 0.52,
+        (hasSubHierarchy && sc < sCount && subPlaced[sc] === 1 ? subSpread[sc] : galaxyR * 0.45) * 0.62
+      )
+    );
+    const uR = hashUnit((i + 1) * 2654435761 ^ 0x517cc1b7);
+    const uAng = hashUnit((i + 1) * 3812015801 ^ 0x85ebca6b) * Math.PI * 2;
+    const rCloud = cloudR * (-Math.log(1 - uR * 0.95)) * 0.48;
+    // Blend 50% around actual followed hub + 50% around sub-cluster center so clouds feel velvety
+    // and continuous (eliminating polka-dot hub rings and hard circular boundaries).
+    const bx = posX[p] * 0.50 + anchorX[i] * 0.50;
+    const by = posY[p] * 0.50 + anchorY[i] * 0.50;
+    const bz = is3D ? posZ[p] * 0.50 + anchorZ[i] * 0.50 : 0;
+    if (is3D) {
+      const uz = hashUnit((i + 1) * 2246822519 ^ 0xc2b2ae35) * 2 - 1;
+      const xyR = Math.sqrt(Math.max(0, 1 - uz * uz));
+      posX[i] = bx + Math.cos(uAng) * xyR * rCloud;
+      posY[i] = by + Math.sin(uAng) * xyR * rCloud;
+      posZ[i] = bz + uz * rCloud;
+    } else {
+      posX[i] = bx + Math.cos(uAng) * rCloud;
+      posY[i] = by + Math.sin(uAng) * rCloud;
+      posZ[i] = 0;
+    }
+  }
+
+  // 5. Post-relaxation sculpting:
+  //    - Restore isotropic RMS scale so cores don't shrink.
+  //    - For Nebulae (and Natural irregulars): subtle smooth billowing spatial cloud flow so clouds
+  //      have authentic gaseous pillars & bays instead of uniform circles.
+  //    - For Natural flocculent galaxies (morph === 2): real physical Keplerian differential rotation
+  //      applied to the organic asymmetric sub-cluster cloud -> patchy wispy arms without spiral stencils!
+  const M = majorClusterCount;
+  if (M > 0) {
+    const sumX = new Float64Array(M);
+    const sumY = new Float64Array(M);
+    const sumZ = new Float64Array(M);
+    const cnt = new Uint32Array(M);
+    for (let i = 0; i < N; i++) {
+      if (i === rootIdx) continue;
+      const c = clusterIds[i];
+      const s = c < slotLen ? clusterToSlot[c] : -1;
+      if (s >= 0 && s < M) {
+        sumX[s] += posX[i];
+        sumY[s] += posY[i];
+        if (is3D) sumZ[s] += posZ[i];
+        cnt[s]++;
+      }
+    }
+    for (let s = 0; s < M; s++) {
+      if (cnt[s] > 0) {
+        sumX[s] /= cnt[s];
+        sumY[s] /= cnt[s];
+        if (is3D) sumZ[s] /= cnt[s];
+      }
+    }
+    const sumR2 = new Float64Array(M);
+    for (let i = 0; i < N; i++) {
+      if (i === rootIdx) continue;
+      const c = clusterIds[i];
+      const s = c < slotLen ? clusterToSlot[c] : -1;
+      if (s >= 0 && s < M) {
+        const dx = posX[i] - sumX[s];
+        const dy = posY[i] - sumY[s];
+        const dz = is3D ? posZ[i] - sumZ[s] : 0;
+        sumR2[s] += dx * dx + dy * dy + dz * dz;
+      }
+    }
+    const spreadScale = new Float32Array(M).fill(1);
+    const targetFrac = isNebula ? 0.68 : 0.62;
+    for (let s = 0; s < M; s++) {
+      if (cnt[s] < 8) continue;
+      const rms = Math.sqrt(sumR2[s] / cnt[s]);
+      const targetRms = slotRadius[s] * targetFrac;
+      if (rms > 1e-3 && rms < targetRms * 0.94) {
+        spreadScale[s] = Math.min(2.15, targetRms / rms);
+      }
+    }
+
+    for (let i = 0; i < N; i++) {
+      if (i === rootIdx) continue;
+      const c = clusterIds[i];
+      const s = c < slotLen ? clusterToSlot[c] : -1;
+      if (s >= 0 && s < M) {
+        const sc = spreadScale[s];
+        if (sc !== 1) {
+          posX[i] = sumX[s] + (posX[i] - sumX[s]) * sc;
+          posY[i] = sumY[s] + (posY[i] - sumY[s]) * sc;
+          if (is3D) posZ[i] = sumZ[s] + (posZ[i] - sumZ[s]) * sc;
+        }
+
+        const rx = posX[i] - sumX[s];
+        const ry = posY[i] - sumY[s];
+        const rz = is3D ? posZ[i] - sumZ[s] : 0;
+        const galR = Math.max(28, slotRadius[s]);
+        const morph = isNatural ? slotMorphology[s] : -1;
+
+        if (morph === 1) {
+          // Subtle organic curl only for Natural irregulars; Nebulae stays 100% pure topology (zero wave warp).
+          const nx = rx / galR;
+          const ny = ry / galR;
+          const p1 = s * 1.91 + 0.7;
+          const p2 = s * 2.73 + 1.4;
+          const curlX =
+            Math.sin(ny * 2.35 + p1) * 0.65 + Math.cos(ny * 4.4 - nx * 1.9 + p2) * 0.35;
+          const curlY =
+            Math.cos(nx * 2.35 + p2) * 0.65 - Math.sin(nx * 4.4 + ny * 1.9 + p1) * 0.35;
+          const rFade = Math.min(1, Math.hypot(nx, ny) * 0.9);
+          const amp = galR * 0.14 * rFade;
+          posX[i] += curlX * amp;
+          posY[i] += curlY * amp;
+          if (is3D) {
+            const nz = rz / galR;
+            posZ[i] += Math.sin(nx * 2.2 - ny * 2.1 + nz * 1.7 + p1) * amp * 0.7;
+          }
+        } else if (morph === 2) {
+          // Natural Flocculent Galaxy: physical differential Keplerian rotation of the organic
+          // asymmetric sub-cluster cloud -> patchy irregular multi-strand arms (zero 2-arm stencil!).
+          const ux = diskUX[s];
+          const uy = diskUY[s];
+          const uz = diskUZ[s];
+          const vxDir = diskVX[s];
+          const vyDir = diskVY[s];
+          const vzDir = diskVZ[s];
+          const lu = rx * ux + ry * uy + rz * uz;
+          const lv = rx * vxDir + ry * vyDir + rz * vzDir;
+          const rPlane = Math.hypot(lu, lv);
+          if (rPlane > 2) {
+            const rNorm = rPlane / galR;
+            const swirlSign = slotSwirlSign[s] || 1;
+            const dTheta = swirlSign * 2.45 * (1 / (0.36 + rNorm) - 1 / 1.36);
+            const cosD = Math.cos(dTheta);
+            const sinD = Math.sin(dTheta);
+            const nlu = lu * cosD - lv * sinD;
+            const nlv = lu * sinD + lv * cosD;
+            const dU = nlu - lu;
+            const dV = nlv - lv;
+            posX[i] += ux * dU + vxDir * dV;
+            posY[i] += uy * dU + vyDir * dV;
+            if (is3D) {
+              posZ[i] += uz * dU + vzDir * dV;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Place root organically inside its own primary sub-cluster (never averaging across separated
+  // lobes, which would pull root into the empty void between sub-clusters in 2D/3D).
+  if (rootIdx >= 0 && rootIdx < N) {
+    const rootC = clusterIds[rootIdx];
+    const rootSc = hasSubHierarchy ? subClusterIds[rootIdx] : -1;
+    let rSubX = 0;
+    let rSubY = 0;
+    let rSubZ = 0;
+    let rSubW = 0;
+    let rClusX = 0;
+    let rClusY = 0;
+    let rClusZ = 0;
+    let rClusW = 0;
+    for (let e = 0; e < edgeCount; e++) {
+      const u = edges[e * 2];
+      const v = edges[e * 2 + 1];
+      const other = u === rootIdx ? v : v === rootIdx ? u : -1;
+      if (other >= 0 && other < N && clusterIds[other] === rootC) {
+        const w = (edgeFlags[e] & 1) ? 2.5 : 1.0;
+        rClusX += posX[other] * w;
+        rClusY += posY[other] * w;
+        if (is3D) rClusZ += posZ[other] * w;
+        rClusW += w;
+        if (rootSc >= 0 && subClusterIds[other] === rootSc) {
+          rSubX += posX[other] * w;
+          rSubY += posY[other] * w;
+          if (is3D) rSubZ += posZ[other] * w;
+          rSubW += w;
+        }
+      }
+    }
+    if (rSubW > 0) {
+      posX[rootIdx] = rSubX / rSubW;
+      posY[rootIdx] = rSubY / rSubW;
+      posZ[rootIdx] = is3D ? rSubZ / rSubW : 0;
+    } else if (rootSc >= 0 && rootSc < sCount && subPlaced[rootSc] === 1) {
+      posX[rootIdx] = (sectorX[0] ?? 0) + subOffX[rootSc];
+      posY[rootIdx] = (sectorY[0] ?? 0) + subOffY[rootSc];
+      posZ[rootIdx] = is3D ? (sectorZ[0] ?? 0) + subOffZ[rootSc] : 0;
+    } else if (rClusW > 0) {
+      posX[rootIdx] = rClusX / rClusW;
+      posY[rootIdx] = rClusY / rClusW;
+      posZ[rootIdx] = is3D ? rClusZ / rClusW : 0;
+    }
+  }
+
+  rebuildSlotMembership();
+
+  velX.fill(0);
+  velY.fill(0);
+  velZ.fill(0);
+}
+
 function computeGridRepulsion(repulsionStrength: number): void {
   const phase = gridPhase++;
   const M = majorClusterCount;
@@ -1210,7 +2094,8 @@ function computeGridRepulsion(repulsionStrength: number): void {
     repX.fill(0);
     repY.fill(0);
     if (is3D) repZ.fill(0);
-    const targetRepF = is3D ? 5.6 : 4.2;
+    const targetRepF =
+      layoutAlgorithm === "spiral" ? (is3D ? 5.6 : 4.2) : is3D ? 3.4 : 2.35;
     for (let s = 0; s < M; s++) {
       const start = slotOffsets[s];
       const end = slotOffsets[s + 1];
@@ -1288,6 +2173,10 @@ function stepPhysics(): void {
   }
   tickCount++;
 
+  const isNebula = layoutAlgorithm === "nebula";
+  const isNatural = layoutAlgorithm === "natural";
+  const isOrganic = layoutAlgorithm !== "spiral";
+
   for (let i = 0; i < N; i++) {
     if (pinnedMask !== null && pinnedMask[i] === 1) continue;
     velX[i] += repX[i] * alpha;
@@ -1303,6 +2192,18 @@ function stepPhysics(): void {
   const edgeCount = edges.length >>> 1;
   const linLogK = (N > 3000 ? 1.25 : 1.75) * alpha;
   const hasSubs = subClusterIds.length === N && subClusterCount > 1;
+  const sameSubMut = isNebula ? 1.38 : isNatural ? 1.28 : 1.24;
+  const sameSubDir = isNebula ? 0.96 : isNatural ? 0.88 : 0.90;
+  const sameClusMut = isNebula ? 0.84 : isNatural ? 0.96 : 1.16;
+  const sameClusDir = isNebula ? 0.56 : isNatural ? 0.64 : 0.84;
+  const crossMut = isNatural ? 0.20 : 0.14;
+  const crossDir = isNatural ? 0.10 : 0.07;
+
+  let rootNbX = 0;
+  let rootNbY = 0;
+  let rootNbZ = 0;
+  let rootNbW = 0;
+  const rootSub = hasSubs && rootIdx >= 0 && rootIdx < N ? subClusterIds[rootIdx] : -1;
 
   for (let e = 0; e < edgeCount; e++) {
     const u = edges[e * 2];
@@ -1319,6 +2220,15 @@ function stepPhysics(): void {
     const sameCluster = clusterIds[u] === clusterIds[v];
     const sameSub = hasSubs && sameCluster && subClusterIds[u] === subClusterIds[v];
 
+    if (isOrganic && isRootEdge && sameCluster && (!hasSubs || sameSub)) {
+      const other = u === rootIdx ? v : u;
+      const rw = isMutual ? 2.5 : 1.0;
+      rootNbX += posX[other] * rw;
+      rootNbY += posY[other] * rw;
+      if (is3D) rootNbZ += posZ[other] * rw;
+      rootNbW += rw;
+    }
+
     let mult: number;
     if (isRootEdge) {
       if (sameSub) {
@@ -1326,16 +2236,16 @@ function stepPhysics(): void {
       } else if (sameCluster) {
         mult = isMutual ? 0.72 : 0.48;
       } else {
-        mult = isMutual ? 0.14 : 0.08;
+        mult = isMutual ? crossMut : crossDir;
       }
     } else if (sameSub) {
-      // Sub-communities stay softly cohesive as star-forming nebulae along the galaxy's arms
-      mult = isMutual ? 1.24 : 0.90;
+      // Sub-communities stay softly cohesive as star-forming nebulae / stellar nurseries
+      mult = isMutual ? sameSubMut : sameSubDir;
     } else if (sameCluster) {
-      // Intra-galaxy edges weave the entire macro-cluster into one continuous galaxy
-      mult = isMutual ? 1.16 : 0.84;
+      // Intra-galaxy edges weave the entire macro-cluster into one continuous galaxy/nebula
+      mult = isMutual ? sameClusMut : sameClusDir;
     } else {
-      mult = isMutual ? 0.14 : 0.07;
+      mult = isMutual ? crossMut : crossDir;
     }
 
     const pull = (Math.log1p(dist * 0.085) / dist) * linLogK * mult;
@@ -1344,13 +2254,29 @@ function stepPhysics(): void {
     const baseFz = dz * pull;
 
     if (!uPinned) {
-      const wu = nodeInvDegPow[u];
+      // In non-spiral organic modes, soften single-edge pull on degree-1 leaves so they float as
+      // velvety star clouds around their hubs instead of snapping into radial firework spikes.
+      const leafSoftU = isOrganic
+        ? nodeDegree[u] <= 1
+          ? 0.22
+          : nodeDegree[u] === 2
+            ? 0.58
+            : 1.0
+        : 1.0;
+      const wu = nodeInvDegPow[u] * leafSoftU;
       velX[u] += baseFx * wu;
       velY[u] += baseFy * wu;
       if (is3D) velZ[u] += baseFz * wu;
     }
     if (!vPinned) {
-      const wv = nodeInvDegPow[v];
+      const leafSoftV = isOrganic
+        ? nodeDegree[v] <= 1
+          ? 0.22
+          : nodeDegree[v] === 2
+            ? 0.58
+            : 1.0
+        : 1.0;
+      const wv = nodeInvDegPow[v] * leafSoftV;
       velX[v] -= baseFx * wv;
       velY[v] -= baseFy * wv;
       if (is3D) velZ[v] -= baseFz * wv;
@@ -1359,6 +2285,14 @@ function stepPhysics(): void {
 
   // Compute live centroids of tracked clusters (slot 0 = root's community) and gentle inter-cluster separation
   const M = majorClusterCount;
+  const useLiveSubCentroids =
+    layoutAlgorithm !== "spiral" && hasSubs && subClusterCount <= subCentroidCap;
+  if (useLiveSubCentroids) {
+    subSumX.fill(0, 0, subClusterCount);
+    subSumY.fill(0, 0, subClusterCount);
+    if (is3D) subSumZ.fill(0, 0, subClusterCount);
+    subCnt.fill(0, 0, subClusterCount);
+  }
   if (M > 1) {
     for (let s = 0; s < M; s++) {
       cSumX[s] = 0;
@@ -1382,6 +2316,15 @@ function stepPhysics(): void {
           cCnt[s]++;
         }
       }
+      if (useLiveSubCentroids) {
+        const sc = subClusterIds[i];
+        if (sc < subClusterCount && subActiveMask[sc] === 1) {
+          subSumX[sc] += posX[i];
+          subSumY[sc] += posY[i];
+          if (is3D) subSumZ[sc] += posZ[i];
+          subCnt[sc]++;
+        }
+      }
     }
     for (let s = 0; s < M; s++) {
       if (cCnt[s] > 0) {
@@ -1390,9 +2333,19 @@ function stepPhysics(): void {
         if (is3D) cSumZ[s] /= cCnt[s];
       }
     }
+    if (useLiveSubCentroids) {
+      for (let sc = 0; sc < subClusterCount; sc++) {
+        if (subCnt[sc] > 0) {
+          subSumX[sc] /= subCnt[sc];
+          subSumY[sc] /= subCnt[sc];
+          if (is3D) subSumZ[sc] /= subCnt[sc];
+        }
+      }
+    }
 
     // Soft non-overlap ONLY between cluster centroids: gives adjacent galaxies generous dark space between them
-    const sepK = 0.056 * alpha;
+    const sepK = (isNebula ? 0.050 : isNatural ? 0.048 : 0.056) * alpha;
+    const sepMult = isNebula ? 1.46 : isNatural ? 1.42 : 1.50;
     for (let a = 0; a < M; a++) {
       if (cCnt[a] === 0) continue;
       const ra = slotRadius[a];
@@ -1402,7 +2355,7 @@ function stepPhysics(): void {
         const dy = cSumY[a] - cSumY[b];
         const dz = is3D ? cSumZ[a] - cSumZ[b] : 0;
         const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
-        const pairMinSep = (ra + slotRadius[b]) * 1.50;
+        const pairMinSep = (ra + slotRadius[b]) * sepMult;
         if (dist < pairMinSep) {
           const push = ((pairMinSep - dist) / dist) * sepK;
           cPushX[a] += dx * push;
@@ -1438,12 +2391,40 @@ function stepPhysics(): void {
     }
 
     if (i === rootIdx) {
-      // Let root ride organically inside its own community (slot 0) rather than forcing (0, 0, 0)
-      if (M > 0 && cCnt[0] > 0) {
-        const pull = 0.14;
-        posX[i] += (cSumX[0] - posX[i]) * pull;
-        posY[i] += (cSumY[0] - posY[i]) * pull;
-        posZ[i] = is3D ? posZ[i] + (cSumZ[0] - posZ[i]) * pull : 0;
+      // Let root ride organically inside its own glowing sub-cluster / direct neighbors rather than
+      // sitting in an empty void between separated lobes of a multi-core nebula.
+      const pull = 0.18;
+      if (isOrganic) {
+        const hasRootSub =
+          useLiveSubCentroids &&
+          rootSub >= 0 &&
+          rootSub < subClusterCount &&
+          subActiveMask[rootSub] === 1 &&
+          subCnt[rootSub] >= 4;
+        if (rootNbW > 0 && hasRootSub) {
+          const tx = (rootNbX / rootNbW) * 0.65 + subSumX[rootSub] * 0.35;
+          const ty = (rootNbY / rootNbW) * 0.65 + subSumY[rootSub] * 0.35;
+          const tz = is3D ? (rootNbZ / rootNbW) * 0.65 + subSumZ[rootSub] * 0.35 : 0;
+          posX[i] += (tx - posX[i]) * pull;
+          posY[i] += (ty - posY[i]) * pull;
+          posZ[i] = is3D ? posZ[i] + (tz - posZ[i]) * pull : 0;
+        } else if (rootNbW > 0) {
+          posX[i] += (rootNbX / rootNbW - posX[i]) * pull;
+          posY[i] += (rootNbY / rootNbW - posY[i]) * pull;
+          posZ[i] = is3D ? posZ[i] + (rootNbZ / rootNbW - posZ[i]) * pull : 0;
+        } else if (hasRootSub) {
+          posX[i] += (subSumX[rootSub] - posX[i]) * pull;
+          posY[i] += (subSumY[rootSub] - posY[i]) * pull;
+          posZ[i] = is3D ? posZ[i] + (subSumZ[rootSub] - posZ[i]) * pull : 0;
+        } else if (M > 0 && cCnt[0] > 0) {
+          posX[i] += (cSumX[0] - posX[i]) * pull;
+          posY[i] += (cSumY[0] - posY[i]) * pull;
+          posZ[i] = is3D ? posZ[i] + (cSumZ[0] - posZ[i]) * pull : 0;
+        }
+      } else if (M > 0 && cCnt[0] > 0) {
+        posX[i] += (cSumX[0] - posX[i]) * 0.14;
+        posY[i] += (cSumY[0] - posY[i]) * 0.14;
+        posZ[i] = is3D ? posZ[i] + (cSumZ[0] - posZ[i]) * 0.14 : 0;
       }
       velX[i] = 0;
       velY[i] = 0;
@@ -1467,76 +2448,165 @@ function stepPhysics(): void {
       const rz = is3D ? z - cSumZ[s] : 0;
       const rC = Math.sqrt(rx * rx + ry * ry + rz * rz + 256);
       const coreScale = Math.max(36, slotRadius[s] * 0.68);
-      const ux = diskUX[s];
-      const uy = diskUY[s];
-      const uz = diskUZ[s];
-      const vxDir = diskVX[s];
-      const vyDir = diskVY[s];
-      const vzDir = diskVZ[s];
-
-      // Local coordinates in this galaxy's equatorial disk plane (u, v)
-      const lu = rx * ux + ry * uy + rz * uz;
-      const lv = rx * vxDir + ry * vyDir + rz * vzDir;
-      const rPlane = Math.sqrt(lu * lu + lv * lv + 64);
-
-      // 1. Lin-Shu spiral density wave potential in this galaxy's equatorial disk plane:
-      //    preserves crisp dark inter-arm dust lanes & sweeping tapered spiral arm tips against isotropic repulsion,
-      //    while letting the central bulge stay glowing & round and dwarf clusters stay soft & irregular.
-      const galR = Math.max(28, slotRadius[s]);
-      const rNorm = rPlane / galR;
-      const rNormSq = rNorm * rNorm;
-      const armEnv = (rNormSq / (rNormSq + 0.07)) * Math.exp(-rNorm * 0.42);
-      const arms = slotArmCount[s] || 2;
-      const swirlSign = slotSwirlSign[s] || 1;
-      const winding = slotWinding[s] || 3.2;
-      const theta = Math.atan2(lv, lu);
-      const armTheta =
-        slotArmOffset[s] + swirlSign * winding * (Math.log1p(rNorm * 4.4) / Math.log1p(4.4));
-      const wavePhase = arms * (theta - armTheta);
-      const sizeScale = Math.pow(galR / 140, 0.55);
-      const megaBoost = 1 + 0.42 * Math.min(1, (slotSize[s] || 0) / 25_000);
-      const spiralStrength =
-        (0.42 + 0.58 * Math.min(1, (slotSize[s] || 100) / 850)) * sizeScale * megaBoost;
-      // Leave ~14% of stars with lighter wave lock so galaxies keep a soft misty halo & inter-arm stardust
-      const haloSoft = (i & 7) === 0 ? 0.28 : 1.0;
-
-      // Tapering 1/r outer halo gravity modulated gently by the spiral density wave:
-      // spiral arm crests extend farther into feathery trailing tails while inter-arm lanes pull in slightly.
       const hubCoreBoost = 1 + 1.05 * (1 - nodeInvDegPow[i]);
-      const waveRadMod = 1 - Math.min(0.55, 0.44 * armEnv * spiralStrength) * haloSoft * Math.cos(wavePhase);
-      const gPull = (gravK * hubCoreBoost * waveRadMod * coreScale) / (rC + coreScale * 0.65);
 
-      ax += -rx * gPull + cPushX[s];
-      ay += -ry * gPull + cPushY[s];
-      if (is3D) az += -rz * gPull + cPushZ[s];
+      if (layoutAlgorithm === "spiral") {
+        const ux = diskUX[s];
+        const uy = diskUY[s];
+        const uz = diskUZ[s];
+        const vxDir = diskVX[s];
+        const vyDir = diskVY[s];
+        const vzDir = diskVZ[s];
 
-      // 2. Tangential Lin-Shu spiral restoring force + gentle Keplerian differential swirl
-      if (rPlane > 8) {
-        const waveTang =
-          (-waveBaseAccel * armEnv * spiralStrength * haloSoft * Math.sin(wavePhase)) / rPlane;
-        const swirlTang =
-          swirlK > 0.002
-            ? (swirlSign * swirlK * coreScale) / (rPlane * (rPlane + coreScale * 0.55))
-            : 0;
-        const tMag = waveTang + swirlTang;
-        const tu = -lv * tMag;
-        const tv = lu * tMag;
-        ax += ux * tu + vxDir * tv;
-        ay += uy * tu + vyDir * tv;
-        if (is3D) az += uz * tu + vzDir * tv;
-      }
+        // Local coordinates in this galaxy's equatorial disk plane (u, v)
+        const lu = rx * ux + ry * uy + rz * uz;
+        const lv = rx * vxDir + ry * vyDir + rz * vzDir;
+        const rPlane = Math.sqrt(lu * lu + lv * lv + 64);
 
-      if (is3D) {
-        // 4. Pull gently toward this galaxy's tilted equatorial disk outside the 3D central bulge
-        const nx = diskNX[s];
-        const ny = diskNY[s];
-        const nz = diskNZ[s];
-        const dotN = -(rx * nx + ry * ny + rz * nz);
-        const bulgeFactor = rC / (rC + coreScale * 0.55);
-        const planePull = dotN * diskFlatBase * bulgeFactor;
-        ax += nx * planePull;
-        ay += ny * planePull;
-        az += nz * planePull;
+        // 1. Lin-Shu spiral density wave potential in this galaxy's equatorial disk plane:
+        //    preserves crisp dark inter-arm dust lanes & sweeping tapered spiral arm tips against isotropic repulsion,
+        //    while letting the central bulge stay glowing & round and dwarf clusters stay soft & irregular.
+        const galR = Math.max(28, slotRadius[s]);
+        const rNorm = rPlane / galR;
+        const rNormSq = rNorm * rNorm;
+        const armEnv = (rNormSq / (rNormSq + 0.07)) * Math.exp(-rNorm * 0.42);
+        const arms = slotArmCount[s] || 2;
+        const swirlSign = slotSwirlSign[s] || 1;
+        const winding = slotWinding[s] || 3.2;
+        const theta = Math.atan2(lv, lu);
+        const armTheta =
+          slotArmOffset[s] + swirlSign * winding * (Math.log1p(rNorm * 4.4) / Math.log1p(4.4));
+        const wavePhase = arms * (theta - armTheta);
+        const sizeScale = Math.pow(galR / 140, 0.55);
+        const megaBoost = 1 + 0.42 * Math.min(1, (slotSize[s] || 0) / 25_000);
+        const spiralStrength =
+          (0.42 + 0.58 * Math.min(1, (slotSize[s] || 100) / 850)) * sizeScale * megaBoost;
+        // Leave ~14% of stars with lighter wave lock so galaxies keep a soft misty halo & inter-arm stardust
+        const haloSoft = (i & 7) === 0 ? 0.28 : 1.0;
+
+        // Tapering 1/r outer halo gravity modulated gently by the spiral density wave:
+        // spiral arm crests extend farther into feathery trailing tails while inter-arm lanes pull in slightly.
+        const waveRadMod = 1 - Math.min(0.55, 0.44 * armEnv * spiralStrength) * haloSoft * Math.cos(wavePhase);
+        const gPull = (gravK * hubCoreBoost * waveRadMod * coreScale) / (rC + coreScale * 0.65);
+
+        ax += -rx * gPull + cPushX[s];
+        ay += -ry * gPull + cPushY[s];
+        if (is3D) az += -rz * gPull + cPushZ[s];
+
+        // 2. Tangential Lin-Shu spiral restoring force + gentle Keplerian differential swirl
+        if (rPlane > 8) {
+          const waveTang =
+            (-waveBaseAccel * armEnv * spiralStrength * haloSoft * Math.sin(wavePhase)) / rPlane;
+          const swirlTang =
+            swirlK > 0.002
+              ? (swirlSign * swirlK * coreScale) / (rPlane * (rPlane + coreScale * 0.55))
+              : 0;
+          const tMag = waveTang + swirlTang;
+          const tu = -lv * tMag;
+          const tv = lu * tMag;
+          ax += ux * tu + vxDir * tv;
+          ay += uy * tu + vyDir * tv;
+          if (is3D) az += uz * tu + vzDir * tv;
+        }
+
+        if (is3D) {
+          // 4. Pull gently toward this galaxy's tilted equatorial disk outside the 3D central bulge
+          const nx = diskNX[s];
+          const ny = diskNY[s];
+          const nz = diskNZ[s];
+          const dotN = -(rx * nx + ry * ny + rz * nz);
+          const bulgeFactor = rC / (rC + coreScale * 0.55);
+          const planePull = dotN * diskFlatBase * bulgeFactor;
+          ax += nx * planePull;
+          ay += ny * planePull;
+          az += nz * planePull;
+        }
+      } else if (isNebula) {
+        // Nebulae: strong hub-vs-leaf density gradient (coreGrad 0.38..2.28) with lower CIC repulsion
+        // produces glowing dense star-forming nurseries that feather smoothly into dark space with
+        // ZERO hard circular bubble edge, while live sub-clusters preserve irregular cloud shapes.
+        const coreGrad = 0.38 + 1.90 * (1 - nodeInvDegPow[i]);
+        const gPull = ((0.0055 * alpha) * coreGrad * coreScale) / (rC + coreScale * 0.85);
+        ax += -rx * gPull + cPushX[s];
+        ay += -ry * gPull + cPushY[s];
+        if (is3D) az += -rz * gPull + cPushZ[s];
+
+        if (useLiveSubCentroids) {
+          const sc = subClusterIds[i];
+          if (sc < subClusterCount && subActiveMask[sc] === 1 && subCnt[sc] >= 8) {
+            const sdx = x - subSumX[sc];
+            const sdy = y - subSumY[sc];
+            const sdz = is3D ? z - subSumZ[sc] : 0;
+            const sR = Math.sqrt(sdx * sdx + sdy * sdy + sdz * sdz + 144);
+            const subScale = coreScale * 0.50;
+            const sPull = (0.0155 * alpha * coreGrad * subScale) / (sR + subScale * 0.62);
+            ax += -sdx * sPull;
+            ay += -sdy * sPull;
+            if (is3D) az += -sdz * sPull;
+          }
+        }
+      } else {
+        // Natural (Hubble diversity): morphology driven by real cluster stats (0=elliptical, 1=irregular, 2=flocculent shear)
+        // Uses feathery hub-vs-leaf coreGrad so outer halos dissolve naturally into deep space (no hard disk rim!).
+        const morph = slotMorphology[s];
+        const coreGrad = 0.38 + 1.95 * (1 - nodeInvDegPow[i]);
+        const baseG = morph === 0 ? 0.0175 : morph === 1 ? 0.0055 : 0.0120;
+        const gPull = (baseG * alpha * coreGrad * coreScale) / (rC + coreScale * (morph === 0 ? 0.54 : morph === 1 ? 0.85 : 0.68));
+        ax += -rx * gPull + cPushX[s];
+        ay += -ry * gPull + cPushY[s];
+        if (is3D) az += -rz * gPull + cPushZ[s];
+
+        if (morph !== 0 && useLiveSubCentroids) {
+          const sc = subClusterIds[i];
+          if (sc < subClusterCount && subActiveMask[sc] === 1 && subCnt[sc] >= 8) {
+            const sdx = x - subSumX[sc];
+            const sdy = y - subSumY[sc];
+            const sdz = is3D ? z - subSumZ[sc] : 0;
+            const sR = Math.sqrt(sdx * sdx + sdy * sdy + sdz * sdz + 144);
+            const subScale = coreScale * 0.48;
+            const subK = morph === 1 ? 0.0155 : 0.0070;
+            const sPull = (subK * alpha * coreGrad * subScale) / (sR + subScale * 0.64);
+            ax += -sdx * sPull;
+            ay += -sdy * sPull;
+            if (is3D) az += -sdz * sPull;
+          }
+        }
+
+        // Flocculent galaxies (morph === 2): gentle transient early-cooling Keplerian differential shear ONLY
+        // (zero sin(wavePhase) spiral stencil; real sub-cliques shear organically into wispy asymmetric arms).
+        if (morph === 2) {
+          const ux = diskUX[s];
+          const uy = diskUY[s];
+          const uz = diskUZ[s];
+          const vxDir = diskVX[s];
+          const vyDir = diskVY[s];
+          const vzDir = diskVZ[s];
+          const lu = rx * ux + ry * uy + rz * uz;
+          const lv = rx * vxDir + ry * vyDir + rz * vzDir;
+          const rPlane = Math.sqrt(lu * lu + lv * lv + 64);
+          if (alpha > 0.24 && rPlane > 8) {
+            const shearEnv = (alpha - 0.24) / 0.76;
+            const swirlSign = slotSwirlSign[s] || 1;
+            const shearMag =
+              (swirlSign * 5.0 * shearEnv * alpha * coreScale) / (rPlane * (rPlane + coreScale * 0.36));
+            const tu = -lv * shearMag;
+            const tv = lu * shearMag;
+            ax += ux * tu + vxDir * tv;
+            ay += uy * tu + vyDir * tv;
+            if (is3D) az += uz * tu + vzDir * tv;
+          }
+          if (is3D) {
+            const nx = diskNX[s];
+            const ny = diskNY[s];
+            const nz = diskNZ[s];
+            const dotN = -(rx * nx + ry * ny + rz * nz);
+            const bulgeFactor = rC / (rC + coreScale * 0.65);
+            const planePull = dotN * (0.048 * alpha) * bulgeFactor;
+            ax += nx * planePull;
+            ay += ny * planePull;
+            az += nz * planePull;
+          }
+        }
       }
     }
 
@@ -1577,14 +2647,21 @@ function stepPhysics(): void {
   alpha *= decay;
 }
 
-function emitPositions(settled: boolean): void {
+function emitPositions(settled: boolean, settleMs?: number): void {
   const out = new Float32Array(N * 3);
   for (let i = 0; i < N; i++) {
     out[i * 3] = posX[i];
     out[i * 3 + 1] = posY[i];
     out[i * 3 + 2] = is3D ? posZ[i] : 0;
   }
-  const msg: LayoutWorkerOut = { type: "positions", runId, positions: out, alpha, settled };
+  const msg: LayoutWorkerOut = {
+    type: "positions",
+    runId,
+    positions: out,
+    alpha,
+    settled,
+    ...(typeof settleMs === "number" ? { settleMs } : {}),
+  };
   self.postMessage(msg, [out.buffer]);
 }
 
@@ -1684,6 +2761,7 @@ function runFreshLayout(msg: {
   rootIndex: number;
   is3D: boolean;
   maxClusters?: number;
+  layoutAlgorithm?: GraphLayoutAlgorithm;
   distances: Uint8Array;
   followerCounts: Uint32Array;
   edges: Uint32Array;
@@ -1697,6 +2775,9 @@ function runFreshLayout(msg: {
   is3D = msg.is3D;
   if (typeof msg.maxClusters === "number") {
     maxClustersLimit = msg.maxClusters;
+  }
+  if (msg.layoutAlgorithm) {
+    layoutAlgorithm = msg.layoutAlgorithm;
   }
   edges = msg.edges;
   edgeFlags = msg.edgeFlags;
@@ -1751,6 +2832,7 @@ function runFreshLayout(msg: {
   lastRootShares = comm.rootClusterShares;
 
   emitLayoutProgress("Arranging clusters", 0.45, true);
+  const tLayoutStart = performance.now();
   initializeClusterPositions(
     msg.distances,
     msg.followerCounts,
@@ -1769,7 +2851,7 @@ function runFreshLayout(msg: {
     });
     alpha = 0;
     emitLayoutProgress("Settling layout", 1, true);
-    emitPositions(true);
+    emitPositions(true, performance.now() - tLayoutStart);
   } else {
     // Small/medium graphs: warm up 10 ticks so it starts organic, then settle at silky 60fps.
     if (N > 1) {
@@ -1778,7 +2860,7 @@ function runFreshLayout(msg: {
       });
     }
     emitLayoutProgress("Settling layout", 1, true);
-    emitPositions(N <= 1 || alpha <= 0.006);
+    emitPositions(N <= 1 || alpha <= 0.006, performance.now() - tLayoutStart);
     if (!paused && N > 1 && alpha > 0.006) {
       timerId = setTimeout(loop, 8);
     }
@@ -1806,12 +2888,17 @@ self.onmessage = (event: MessageEvent<LayoutWorkerIn>) => {
       N = msg.nodeCount;
       rootIdx = msg.rootIndex;
       is3D = msg.is3D;
+      if (msg.layoutAlgorithm) {
+        layoutAlgorithm = msg.layoutAlgorithm;
+      }
       edges = msg.edges;
       edgeFlags = msg.edgeFlags;
       clusterIds = msg.clusterIds;
       clusterCount = msg.clusterCount;
       subClusterIds = new Uint32Array(msg.clusterIds);
       subClusterCount = msg.clusterCount;
+      ensureSubCentroidBuffers(Math.max(1, subClusterCount));
+      subActiveMask.fill(0, 0, Math.max(1, subClusterCount));
       pinnedMask = msg.pinnedMask;
 
       layoutScale = Math.max(1, Math.pow(N / 450, 0.36));
@@ -1890,11 +2977,50 @@ self.onmessage = (event: MessageEvent<LayoutWorkerIn>) => {
         rootIndex: rootIdx,
         is3D,
         maxClusters: maxClustersLimit,
+        layoutAlgorithm,
         distances: lastDistances,
         followerCounts: lastFollowerCounts,
         edges,
         edgeFlags,
       });
+      break;
+    }
+    case "setLayoutAlgorithm": {
+      if (layoutAlgorithm === msg.layoutAlgorithm) break;
+      layoutAlgorithm = msg.layoutAlgorithm;
+      pinnedMask = null;
+      if (N === 0) break;
+      clearLoop();
+      tickCount = 0;
+      gridPhase = 0;
+      const tStart = performance.now();
+      if (
+        N > 1 &&
+        lastClusterSizes.length > 0 &&
+        lastDistances.length === N &&
+        lastFollowerCounts.length === N
+      ) {
+        initializeClusterPositions(
+          lastDistances,
+          lastFollowerCounts,
+          lastClusterSizes,
+          lastRootShareIds,
+          lastRootShares
+        );
+      }
+      if (N > PRESETTLE_NODE_THRESHOLD) {
+        alpha = 1.0;
+        preSettleTicks(N > 150_000 ? 32 : N > 40_000 ? 55 : 65, 0.01);
+        alpha = 0;
+        emitPositions(true, performance.now() - tStart);
+      } else {
+        alpha = 1.0;
+        if (N > 1) preSettleTicks(10, 0.02);
+        emitPositions(N <= 1 || alpha <= 0.006, performance.now() - tStart);
+        if (!paused && N > 1 && alpha > 0.006) {
+          timerId = setTimeout(loop, 8);
+        }
+      }
       break;
     }
     case "setMode": {

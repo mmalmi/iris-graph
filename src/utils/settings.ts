@@ -12,6 +12,17 @@ export const DEFAULT_GRAPH_RELAYS = [
 ] as const;
 
 export type GraphDisplayColorMode = "clusters" | "distance";
+export type GraphLayoutAlgorithm = "natural" | "nebula" | "spiral";
+
+export const DEFAULT_GRAPH_LAYOUT_ALGORITHM: GraphLayoutAlgorithm = "natural";
+export const GRAPH_LAYOUT_ALGORITHM_OPTIONS: readonly GraphLayoutAlgorithm[] = [
+  "natural",
+  "nebula",
+  "spiral",
+] as const;
+export const VALID_GRAPH_LAYOUT_ALGORITHMS = new Set<GraphLayoutAlgorithm>(
+  GRAPH_LAYOUT_ALGORITHM_OPTIONS
+);
 
 export const INFINITE_GRAPH_DISTANCE = 1000;
 export const VALID_GRAPH_DISTANCES = new Set([1, 2, 3, 4, INFINITE_GRAPH_DISTANCE]);
@@ -79,6 +90,7 @@ export interface GraphAppSettings {
   graphMaxDistance: number;
   graphNodeLimit: number | null;
   graphMaxClusters: number;
+  graphLayoutAlgorithm: GraphLayoutAlgorithm;
   graphColorMode: GraphDisplayColorMode;
   graphIs3D: boolean;
   graph3DFlyMode: boolean;
@@ -102,6 +114,7 @@ export const DEFAULT_APP_SETTINGS: GraphAppSettings = {
   graphMaxDistance: INFINITE_GRAPH_DISTANCE,
   graphNodeLimit: null,
   graphMaxClusters: DEFAULT_GRAPH_MAX_CLUSTERS,
+  graphLayoutAlgorithm: DEFAULT_GRAPH_LAYOUT_ALGORITHM,
   graphColorMode: "clusters",
   graphIs3D: false,
   graph3DFlyMode: false,
@@ -162,6 +175,11 @@ export function normalizeAppSettings(raw: unknown): GraphAppSettings {
     typeof obj.graphMaxClusters === "number" && VALID_GRAPH_MAX_CLUSTERS.has(obj.graphMaxClusters)
       ? obj.graphMaxClusters
       : DEFAULT_APP_SETTINGS.graphMaxClusters;
+  const graphLayoutAlgorithm: GraphLayoutAlgorithm =
+    typeof obj.graphLayoutAlgorithm === "string" &&
+    VALID_GRAPH_LAYOUT_ALGORITHMS.has(obj.graphLayoutAlgorithm as GraphLayoutAlgorithm)
+      ? (obj.graphLayoutAlgorithm as GraphLayoutAlgorithm)
+      : DEFAULT_APP_SETTINGS.graphLayoutAlgorithm;
   const graphColorMode: GraphDisplayColorMode =
     obj.graphColorMode === "distance" || obj.graphColorMode === "clusters"
       ? obj.graphColorMode
@@ -192,6 +210,7 @@ export function normalizeAppSettings(raw: unknown): GraphAppSettings {
     graphMaxDistance,
     graphNodeLimit,
     graphMaxClusters,
+    graphLayoutAlgorithm,
     graphColorMode,
     graphIs3D: obj.graphIs3D === true,
     graph3DFlyMode: obj.graph3DFlyMode === true,
@@ -217,6 +236,7 @@ function cloneSettings(s: GraphAppSettings): GraphAppSettings {
     graphMaxDistance: s.graphMaxDistance,
     graphNodeLimit: s.graphNodeLimit,
     graphMaxClusters: s.graphMaxClusters,
+    graphLayoutAlgorithm: s.graphLayoutAlgorithm,
     graphColorMode: s.graphColorMode,
     graphIs3D: s.graphIs3D,
     graph3DFlyMode: s.graph3DFlyMode,

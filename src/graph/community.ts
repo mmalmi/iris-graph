@@ -505,16 +505,28 @@ export function detectCommunities(
     }
   }
   if (rootIndex >= 0 && rootIndex < nodeCount) {
-    // Keep root in its primary cluster's densest neighbor sub-cluster if available
+    // Keep root in its primary cluster's strongest weighted neighbor sub-cluster
     const rootC = clusterIds[rootIndex];
+    const subVotes = new Map<number, number>();
+    let bestSub = -1;
+    let bestVote = -1;
     for (let e = 0; e < E; e++) {
       const u = edges[e * 2];
       const v = edges[e * 2 + 1];
       const other = u === rootIndex ? v : v === rootIndex ? u : -1;
       if (other >= 0 && other < nodeCount && clusterIds[other] === rootC) {
-        subClusterIds[rootIndex] = subClusterIds[other];
-        break;
+        const sc = subClusterIds[other];
+        const w = (edgeFlags[e] & 1) ? 2.5 : 1.0;
+        const next = (subVotes.get(sc) ?? 0) + w;
+        subVotes.set(sc, next);
+        if (next > bestVote || (next === bestVote && sc < bestSub)) {
+          bestVote = next;
+          bestSub = sc;
+        }
       }
+    }
+    if (bestSub >= 0) {
+      subClusterIds[rootIndex] = bestSub;
     }
   }
   subClusterCount = Math.max(1, subClusterCount);
