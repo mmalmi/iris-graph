@@ -763,6 +763,86 @@ export const TOPIC_DIM = {
   topicBadgeAlphaScale: 0.58,
 } as const;
 
+export interface ProjectedClusterBadgeInput {
+  id: number;
+  sx: number;
+  sy: number;
+  cw: number;
+  worldRadius: number;
+  screenRad: number;
+}
+
+function smoothstepRange(edge0: number, edge1: number, x: number): number {
+  const denom = edge1 - edge0;
+  if (Math.abs(denom) < 1e-6) return x >= edge1 ? 1 : 0;
+  const t = Math.max(0, Math.min(1, (x - edge0) / denom));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Compute target opacity for a cluster topic pill from projected screen scale, zoom proximity,
+ * and 3D foreground cluster occlusion so labels fade cleanly in as you zoom closer and stay
+ * hidden behind closer clusters in 3D instead of floating on top of foreground geometry.
+ */
+export function computeClusterTopicBadgeAlpha(
+  target: ProjectedClusterBadgeInput,
+  allProjected: readonly ProjectedClusterBadgeInput[],
+  opts: {
+    is3D: boolean;
+    viewportHeight: number;
+    zoomRatio2D: number;
+    camCenterDist3D: number;
+    spotlightScale: number;
+  }
+): number {
+  // Fade labels in smoothly as each cluster grows large enough on screen to read comfortably
+  const sizeFadeIn = smoothstepRange(20, 44, target.screenRad);
+  if (sizeFadeIn <= 0.001) return 0;
+
+  // In 2D, fade all cluster labels away when zoomed far out into a tiny overview
+  const globalFarFade = opts.is3D ? 1 : smoothstepRange(0.32, 0.72, opts.zoomRatio2D);
+  if (globalFarFade <= 0.001) return 0;
+
+  // Fade out when zoomed deep inside a single cluster so individual users stay unobstructed
+  const closeFadeStart = opts.viewportHeight * 0.34;
+  const closeFadeEnd = opts.viewportHeight * 0.58;
+  const closeFadeOut = 1 - smoothstepRange(closeFadeStart, closeFadeEnd, target.screenRad);
+  if (closeFadeOut <= 0.001) return 0;
+
+  let depthAlpha = 1;
+  let occlusionAlpha = 1;
+  if (opts.is3D) {
+    if (opts.camCenterDist3D > 1) {
+      // Gently attenuate clusters on the far hemisphere while keeping front-facing clusters crisp
+      depthAlpha =
+        1 -
+        0.82 *
+          smoothstepRange(
+            opts.camCenterDist3D * 1.05,
+            opts.camCenterDist3D * 1.75,
+            target.cw
+          );
+    }
+
+    // Hide or fade labels that sit behind closer foreground clusters in 3D space
+    for (let j = 0; j < allProjected.length; j++) {
+      const other = allProjected[j];
+      if (other.id === target.id) continue;
+      const minRad = Math.min(target.worldRadius, other.worldRadius);
+      if (other.cw >= target.cw - minRad * 0.35) continue;
+      const dist = Math.hypot(target.sx - other.sx, target.sy - other.sy);
+      const occR = Math.max(16, other.screenRad * 0.92);
+      if (dist < occR * 1.15) {
+        const occ = smoothstepRange(occR * 0.42, occR * 1.15, dist);
+        if (occ < occlusionAlpha) occlusionAlpha = occ;
+        if (occlusionAlpha <= 0.001) return 0;
+      }
+    }
+  }
+
+  return sizeFadeIn * globalFarFade * closeFadeOut * depthAlpha * occlusionAlpha * opts.spotlightScale;
+}
+
 const HALO_VERT = `
 precision mediump float;
 attribute vec3 aCenter;
@@ -1650,6 +1730,7 @@ export class NetworkGraphRenderer {
   private showClusterLabels = false;
   private showClusterTopicLabels = false;
   private clusterTopicLabels = new Map<number, ClusterTopicLabel>();
+  private clusterTopicAnim = new Map<number, number>();
   private topicHighlightIndices: Set<number> | null = null;
   private showAvatars = true;
   private yaw = 0;
@@ -1713,6 +1794,7 @@ export class NetworkGraphRenderer {
     side: 0 | 1 | 2 | 3;
     anchorR: number;
     showMiniAvatar: boolean;
+    priority: boolean;
     liveOverlay?: { css: string; glyph: string; eventContext?: LiveLabelEventRef };
   }[] = [];
   private drawnClusterTopicBoxes: {
@@ -2094,6 +2176,7 @@ export class NetworkGraphRenderer {
     this.drawnLabelBoxes = [];
     this.drawnClusterTopicBoxes = [];
     this.clusterTopicLabels.clear();
+    this.clusterTopicAnim.clear();
     this.topicHighlightIndices = null;
     this.activeTwinkles = [];
     this.activeComets = [];
@@ -2616,6 +2699,7 @@ export class NetworkGraphRenderer {
     }
     this.clusterInfos = infos;
     this.clusterTopicLabels.clear();
+    this.clusterTopicAnim.clear();
     this.drawnClusterTopicBoxes.length = 0;
     this.hoveredClusterId = -1;
 
@@ -3911,13 +3995,14 @@ export class NetworkGraphRenderer {
     if (!this.data || this.pointerLocked) return;
     if (this.pickVoidArrow(px, py)) return;
 
-    const labelBox = this.pickLabelBox(px, py);
-    const avatarEntry = labelBox ? null : this.pickAvatarEntry(px, py);
-    const topicBox = !labelBox && !avatarEntry ? this.pickClusterTopicBox(px, py) : null;
+    const priorityLabelBox = this.pickLabelBox(px, py, true);
+    const topicBox = priorityLabelBox ? null : this.pickClusterTopicBox(px, py);
     if (topicBox) {
       this.focusCluster(topicBox.clusterId);
       return;
     }
+    const labelBox = priorityLabelBox ?? this.pickLabelBox(px, py, false);
+    const avatarEntry = labelBox ? null : this.pickAvatarEntry(px, py);
     const hit = labelBox ? labelBox.idx : avatarEntry ? avatarEntry.idx : this.pickNode(px, py);
 
     this.panVelX = 0;
@@ -4647,10 +4732,11 @@ export class NetworkGraphRenderer {
     return [sx, sy, cz * invW, cw];
   }
 
-  private pickLabelBox(x: number, y: number) {
+  private pickLabelBox(x: number, y: number, priorityFilter?: boolean) {
     const pad = 5;
     for (let i = this.drawnLabelBoxes.length - 1; i >= 0; i--) {
       const b = this.drawnLabelBoxes[i];
+      if (priorityFilter !== undefined && b.priority !== priorityFilter) continue;
       if (x >= b.x - pad && x <= b.x + b.w + pad && y >= b.y - pad && y <= b.y + b.h + pad) {
         return b;
       }
@@ -6085,7 +6171,9 @@ export class NetworkGraphRenderer {
     }
 
     // Reserve label placements when labels are enabled so dimmed background labels can paint behind
-    // spotlight links while foreground spotlight & neighbor labels paint on top of links & avatars.
+    // spotlight links, ambient/live user pills paint behind cluster topic badges, and priority
+    // user labels (root, selected, spotlight, hovered) paint cleanly on top.
+    const backgroundUserLabelPaints: Array<() => void> = [];
     const foregroundLabelPaints: Array<() => void> = [];
     let deferredHoveredPaint: (() => void) | null = null;
     const drawnLabelIndices = new Set<number>();
@@ -6162,8 +6250,8 @@ export class NetworkGraphRenderer {
       }
     };
 
-    // Pre-compute visible cluster topic badge layout so ambient/live user pills avoid landing on top
-    // of clickable cluster topic badges and intercepting clicks.
+    // Pre-compute visible cluster topic badge layout with smooth zoom fade-in and 3D depth/occlusion
+    // so distant or occluded clusters stay uncluttered while nearby clusters fade in cleanly.
     const topicBadgeFont = '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
     const precomputedTopicBadges: Array<{
       info: ClusterDisplayInfo;
@@ -6174,6 +6262,7 @@ export class NetworkGraphRenderer {
       boxH: number;
       alpha: number;
     }> = [];
+    let anyTopicBadgeAnimating = false;
     if (this.showClusterTopicLabels && this.clusterTopicLabels.size > 0 && this.clusterInfos.length > 0) {
       const placedTopics: [number, number, number, number][] = [];
       const spotlightScale =
@@ -6185,6 +6274,45 @@ export class NetworkGraphRenderer {
       const boxH = 22;
       const minY = this.width < 768 ? 112 : 66;
       const maxY = Math.max(minY + boxH, this.height - 46);
+      const zoomRatio2D = this.defaultDistance / Math.max(25, this.distance);
+      const camCenterDist3D = this.is3D
+        ? this.flyMode3D
+          ? this.defaultDistance * 1.15
+          : Math.hypot(
+              this.camX - this.targetX,
+              this.camY - this.targetY,
+              this.camZ - this.targetZ
+            )
+        : 0;
+      const topicLerpK = dtSec > 0 ? 1 - Math.exp(-Math.min(dtSec, 0.08) * 10) : 1;
+
+      // Project all clusters (including unlabeled ones) so foreground clusters can occlude labels behind them in 3D
+      const allProjected: ProjectedClusterBadgeInput[] = [];
+      const projectedById = new Map<number, ProjectedClusterBadgeInput>();
+      for (let i = 0; i < this.clusterInfos.length; i++) {
+        const info = this.clusterInfos[i];
+        const proj = this.projectPoint(info.cx, info.cy, info.cz);
+        if (!proj || proj[2] < -1 || proj[2] > 1) continue;
+        const [sx, sy, , cw] = proj;
+        const screenRad = (info.radius * this.projMat[5] * this.height * 0.5) / Math.max(cw, 1);
+        const item: ProjectedClusterBadgeInput = {
+          id: info.id,
+          sx,
+          sy,
+          cw,
+          worldRadius: info.radius,
+          screenRad,
+        };
+        allProjected.push(item);
+        projectedById.set(info.id, item);
+      }
+
+      // In 3D, process clusters front-to-back so closer clusters always win placement over distant ones
+      const orderedInfos = this.is3D
+        ? this.clusterInfos
+            .filter((info) => projectedById.has(info.id))
+            .sort((a, b) => (projectedById.get(a.id)!.cw - projectedById.get(b.id)!.cw))
+        : this.clusterInfos;
 
       const overlapsTopic = (x: number, y: number, w: number, h: number): boolean => {
         for (let j = 0; j < placedTopics.length; j++) {
@@ -6196,27 +6324,25 @@ export class NetworkGraphRenderer {
         return false;
       };
 
+      const seenAnimatedIds = new Set<number>();
       ctx.save();
       ctx.font = topicBadgeFont;
-      for (let i = 0; i < this.clusterInfos.length; i++) {
-        const info = this.clusterInfos[i];
+      for (let i = 0; i < orderedInfos.length; i++) {
+        const info = orderedInfos[i];
         const topic = this.clusterTopicLabels.get(info.id);
         if (!topic || !topic.label) continue;
-
-        const proj = this.projectPoint(info.cx, info.cy, info.cz);
-        if (!proj || proj[2] < -1 || proj[2] > 1) continue;
-        const [sx, sy, , cw] = proj;
+        const proj = projectedById.get(info.id);
+        if (!proj) continue;
+        const { sx, sy } = proj;
         if (sx < -80 || sx > this.width + 80 || sy < minY - 24 || sy > this.height + 24) continue;
 
-        const screenRad = (info.radius * this.projMat[5] * this.height * 0.5) / Math.max(cw, 1);
-        const fadeStart = this.height * 0.34;
-        const fadeEnd = this.height * 0.58;
-        let zoomAlpha = 1.0;
-        if (screenRad > fadeStart) {
-          zoomAlpha = Math.max(0, 1 - (screenRad - fadeStart) / Math.max(1, fadeEnd - fadeStart));
-        }
-        const alpha = zoomAlpha * spotlightScale;
-        if (alpha < 0.06) continue;
+        let targetAlpha = computeClusterTopicBadgeAlpha(proj, allProjected, {
+          is3D: this.is3D,
+          viewportHeight: this.height,
+          zoomRatio2D,
+          camCenterDist3D,
+          spotlightScale,
+        });
 
         const labelText = truncateCodePoints(topic.label, 28);
         const widthKey = `t:${labelText}`;
@@ -6241,22 +6367,50 @@ export class NetworkGraphRenderer {
         let bx = 0;
         let by = 0;
         let fits = false;
-        for (let c = 0; c < candidates.length; c++) {
-          const [cx, cy] = candidates[c];
-          if (!overlapsTopic(cx, cy, boxW, boxH)) {
-            bx = cx;
-            by = cy;
-            fits = true;
-            break;
+        if (targetAlpha >= 0.04) {
+          for (let c = 0; c < candidates.length; c++) {
+            const [cx, cy] = candidates[c];
+            if (!overlapsTopic(cx, cy, boxW, boxH)) {
+              bx = cx;
+              by = cy;
+              fits = true;
+              break;
+            }
           }
         }
-        if (!fits) continue;
+        if (!fits) {
+          targetAlpha = 0;
+        }
+
+        seenAnimatedIds.add(info.id);
+        const prevAlpha = this.clusterTopicAnim.get(info.id) ?? 0;
+        let curAlpha = prevAlpha + (targetAlpha - prevAlpha) * topicLerpK;
+        if (Math.abs(targetAlpha - curAlpha) > 0.01) {
+          anyTopicBadgeAnimating = true;
+        } else {
+          curAlpha = targetAlpha;
+        }
+        if (curAlpha <= 0.01 && targetAlpha === 0) {
+          this.clusterTopicAnim.delete(info.id);
+          continue;
+        }
+        this.clusterTopicAnim.set(info.id, curAlpha);
+        if (!fits || curAlpha < 0.04) continue;
 
         placedTopics.push([bx, by, boxW, boxH]);
-        precomputedTopicBadges.push({ info, labelText, bx, by, boxW, boxH, alpha });
+        precomputedTopicBadges.push({ info, labelText, bx, by, boxW, boxH, alpha: curAlpha });
       }
       ctx.restore();
+
+      for (const id of Array.from(this.clusterTopicAnim.keys())) {
+        if (!seenAnimatedIds.has(id)) {
+          this.clusterTopicAnim.delete(id);
+        }
+      }
+    } else if (this.clusterTopicAnim.size > 0) {
+      this.clusterTopicAnim.clear();
     }
+    this.animatingAvatars = anyAvatarAnimating || anyTopicBadgeAnimating;
 
     if (this.showLabels) {
       const placed: [number, number, number, number][] = precomputedTopicBadges.map((b) => [
@@ -6402,9 +6556,22 @@ export class NetworkGraphRenderer {
             }
           }
           if (!found) return false;
-        } else if (sx + anchorR + 5 + boxW > this.width - 8) {
-          chosenSide = 1;
-          [boxX, boxY] = sidePositions[1];
+        } else {
+          // Priority labels (root, selected, spotlight) still prefer a side that doesn't cover a cluster topic pill
+          const preferRight = sx + anchorR + 5 + boxW <= this.width - 8;
+          const prioritySides: (0 | 1 | 2 | 3)[] = preferRight ? [0, 2, 3, 1] : [1, 2, 3, 0];
+          chosenSide = prioritySides[0];
+          [boxX, boxY] = sidePositions[chosenSide];
+          for (let c = 0; c < prioritySides.length; c++) {
+            const s = prioritySides[c];
+            const [cx, cy] = sidePositions[s];
+            if (!overlapsPlaced(cx, cy)) {
+              chosenSide = s;
+              boxX = cx;
+              boxY = cy;
+              break;
+            }
+          }
         }
 
         const ly = boxY + boxH * 0.5;
@@ -6419,6 +6586,7 @@ export class NetworkGraphRenderer {
           side: chosenSide,
           anchorR,
           showMiniAvatar,
+          priority,
           liveOverlay: liveOverlay
             ? {
                 css: liveOverlay.css,
@@ -6560,8 +6728,10 @@ export class NetworkGraphRenderer {
         } else if (repOpts?.dimmed) {
           // Paint dimmed background landmark labels immediately behind spotlight links
           paintLabel();
-        } else {
+        } else if (priority) {
           foregroundLabelPaints.push(paintLabel);
+        } else {
+          backgroundUserLabelPaints.push(paintLabel);
         }
         return true;
       };
@@ -6898,7 +7068,14 @@ export class NetworkGraphRenderer {
       ctx.restore();
     }
 
-    // 4b. Auto-detected cluster topic pills (fades smoothly out when zoomed deep into one cluster)
+    // 4b. Ambient & live user pills painted cleanly BEHIND cluster topic badges
+    if (this.showLabels) {
+      for (let i = 0; i < backgroundUserLabelPaints.length; i++) {
+        backgroundUserLabelPaints[i]();
+      }
+    }
+
+    // 4c. Auto-detected cluster topic pills painted ON TOP of stars, avatars, and background/live user pills
     if (precomputedTopicBadges.length > 0) {
       ctx.save();
       ctx.font = topicBadgeFont;
@@ -6909,7 +7086,9 @@ export class NetworkGraphRenderer {
         const { info, labelText, bx, by, boxW, boxH, alpha } = precomputedTopicBadges[i];
         const pillRadius = boxH * 0.5;
         const padLeft = 18;
-        this.drawnClusterTopicBoxes.push({ x: bx, y: by, w: boxW, h: boxH, clusterId: info.id });
+        if (alpha >= 0.25) {
+          this.drawnClusterTopicBoxes.push({ x: bx, y: by, w: boxW, h: boxH, clusterId: info.id });
+        }
 
         const isHovered = this.hoveredClusterId === info.id;
         const [cr, cg, cb] = info.colorRgb;
@@ -7596,11 +7775,16 @@ export class NetworkGraphRenderer {
       }
 
       const wasLabelHovered = this.hoveredLabelIndex !== -1;
-      const labelHitBox = this.pickLabelBox(x, y);
+      // Match visual Z-order: priority user labels (top) > cluster topic pills > background/live labels > avatars > stars
+      const priorityLabelBox = this.pickLabelBox(x, y, true);
+      let hoveredTopicBox: { x: number; y: number; w: number; h: number; clusterId: number } | null =
+        priorityLabelBox ? null : this.pickClusterTopicBox(x, y);
+      const labelHitBox =
+        priorityLabelBox ?? (hoveredTopicBox ? null : this.pickLabelBox(x, y, false));
       const labelHit = labelHitBox ? labelHitBox.idx : -1;
-      const avatarHit = labelHit >= 0 ? -1 : this.pickAvatar(x, y);
+      const avatarHit = !hoveredTopicBox && labelHit < 0 ? this.pickAvatar(x, y) : -1;
       let hit = labelHit >= 0 ? labelHit : avatarHit;
-      let clusterHit = -1;
+      let clusterHit = hoveredTopicBox ? hoveredTopicBox.clusterId : -1;
 
       if (labelHitBox) {
         if (this.hoveredLabelIndex !== labelHitBox.idx || !this.pinnedLabelMeta) {
@@ -7637,15 +7821,6 @@ export class NetworkGraphRenderer {
         this.hoveredLabelIndex = -1;
         this.pinnedLabelMeta = null;
         this.labelsDirty = true;
-      }
-
-      let hoveredTopicBox: { x: number; y: number; w: number; h: number; clusterId: number } | null =
-        null;
-      if (hit < 0) {
-        hoveredTopicBox = this.pickClusterTopicBox(x, y);
-        if (hoveredTopicBox) {
-          clusterHit = hoveredTopicBox.clusterId;
-        }
       }
 
       if (hit < 0 && clusterHit < 0) {
@@ -7752,7 +7927,14 @@ export class NetworkGraphRenderer {
         if (e.button === 0) {
           const cx = this.width * 0.5;
           const cy = this.height * 0.5;
-          const labelBox = this.pickLabelBox(cx, cy);
+          const priorityLabelBox = this.pickLabelBox(cx, cy, true);
+          const topicBox = priorityLabelBox ? null : this.pickClusterTopicBox(cx, cy);
+          if (topicBox) {
+            this.focusCluster(topicBox.clusterId);
+            this.callbacks.onClickCluster?.(topicBox.clusterId);
+            return;
+          }
+          const labelBox = priorityLabelBox ?? this.pickLabelBox(cx, cy, false);
           const avatarEntry = labelBox ? null : this.pickAvatarEntry(cx, cy);
           const hit = labelBox ? labelBox.idx : avatarEntry ? avatarEntry.idx : this.pickNode(cx, cy);
           if (hit >= 0) {
@@ -7792,10 +7974,11 @@ export class NetworkGraphRenderer {
       this.downPointerY = e.clientY;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
-      // Remember the exact visible pill or appearing avatar pressed on pointerdown
-      const lblBox = this.pickLabelBox(px, py);
-      const avEntry = lblBox ? null : this.pickAvatarEntry(px, py);
-      const topicBox = !lblBox && !avEntry ? this.pickClusterTopicBox(px, py) : null;
+      // Remember the exact visible pill or avatar pressed on pointerdown (visual top-to-bottom Z-order)
+      const priorityLblBox = this.pickLabelBox(px, py, true);
+      const topicBox = priorityLblBox ? null : this.pickClusterTopicBox(px, py);
+      const lblBox = priorityLblBox ?? (topicBox ? null : this.pickLabelBox(px, py, false));
+      const avEntry = !topicBox && !lblBox ? this.pickAvatarEntry(px, py) : null;
       this.downHitIndex = lblBox ? lblBox.idx : avEntry ? avEntry.idx : -1;
       this.downHitClusterId = topicBox ? topicBox.clusterId : -1;
       this.downHitLiveEvent = lblBox?.liveOverlay?.eventContext ?? avEntry?.eventContext;
@@ -8065,9 +8248,27 @@ export class NetworkGraphRenderer {
           );
           return;
         }
-        const labelBox = this.pickLabelBox(px, py);
-        if (labelBox) {
-          handleNodeClick(labelBox.idx, labelBox.liveOverlay?.eventContext ?? pressedLiveEvent);
+        const priorityLabelBox = this.pickLabelBox(px, py, true);
+        if (priorityLabelBox) {
+          handleNodeClick(
+            priorityLabelBox.idx,
+            priorityLabelBox.liveOverlay?.eventContext ?? pressedLiveEvent
+          );
+          return;
+        }
+        const topicBox = this.pickClusterTopicBox(px, py);
+        const clickedClusterId = topicBox ? topicBox.clusterId : pressedClusterId;
+        if (clickedClusterId >= 0) {
+          this.focusCluster(clickedClusterId);
+          this.callbacks.onClickCluster?.(clickedClusterId);
+          return;
+        }
+        const bgLabelBox = this.pickLabelBox(px, py, false);
+        if (bgLabelBox) {
+          handleNodeClick(
+            bgLabelBox.idx,
+            bgLabelBox.liveOverlay?.eventContext ?? pressedLiveEvent
+          );
           return;
         }
         const avatarEntry = this.pickAvatarEntry(px, py);
@@ -8077,13 +8278,6 @@ export class NetworkGraphRenderer {
         }
         if (pressedHit >= 0) {
           handleNodeClick(pressedHit, pressedLiveEvent);
-          return;
-        }
-        const topicBox = this.pickClusterTopicBox(px, py);
-        const clickedClusterId = topicBox ? topicBox.clusterId : pressedClusterId;
-        if (clickedClusterId >= 0) {
-          this.focusCluster(clickedClusterId);
-          this.callbacks.onClickCluster?.(clickedClusterId);
           return;
         }
         const hit = this.pickNode(px, py);

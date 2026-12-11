@@ -2,6 +2,7 @@
   import * as nip19 from "nostr-tools/nip19";
   import type { NostrEvent } from "nostr-pubsub";
   import { untrack } from "svelte";
+  import CardHeader from "../ui/CardHeader.svelte";
   import MediaModal from "../ui/MediaModal.svelte";
   import ZapModal, { type ZapModalTarget } from "../ui/ZapModal.svelte";
   import {
@@ -892,35 +893,15 @@
 </script>
 
 <div class="flex-1 min-h-0 flex flex-col">
-  <!-- Sticky Thread Header (constant single-row height so reply count never shifts layout) -->
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div
-    data-testid="thread-sticky-header"
-    data-sheet-handle="true"
-    onclick={(e) => {
-      if ((e.target as HTMLElement | null)?.closest("button, a")) return;
-      localScrollEl?.scrollTo({ top: 0, behavior: "smooth" });
-    }}
-    title="Scroll to top"
-    class="shrink-0 h-[50px] flex items-center justify-between gap-2 px-3 border-b border-slate-700/55 cursor-pointer select-none"
+  <!-- Sticky Thread Header (reuses shared CardHeader so Back/Close/sheet-handle stay identical) -->
+  <CardHeader
+    testId="thread-sticky-header"
+    {onBack}
+    {onClose}
+    closeLabel="Close thread"
+    onScrollTop={() => localScrollEl?.scrollTo({ top: 0, behavior: "smooth" })}
   >
-    <div class="flex items-center gap-2 min-w-0">
-      <button
-        type="button"
-        data-testid="card-back-btn"
-        onclick={onBack}
-        aria-label="Go back"
-        title="Back"
-        class="inline-flex items-center justify-center w-8 h-8 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/90 transition-colors cursor-pointer shrink-0"
-      >
-        <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
-          <path
-            fill-rule="evenodd"
-            d="M17 10a.75.75 0 0 1-.75.75H5.612l4.158 3.96a.75.75 0 1 1-1.04 1.08l-5.5-5.25a.75.75 0 0 1 0-1.08l5.5-5.25a.75.75 0 1 1 1.04 1.08L5.612 9.25H16.25A.75.75 0 0 1 17 10Z"
-            clip-rule="evenodd"
-          />
-        </svg>
-      </button>
+    {#snippet title()}
       <div class="flex items-baseline gap-1.5 min-w-0">
         <span class="text-sm font-semibold text-white leading-tight">Thread</span>
         {#if replyCount > 0}
@@ -929,9 +910,9 @@
           </span>
         {/if}
       </div>
-    </div>
+    {/snippet}
 
-    <div class="flex items-center gap-1 shrink-0">
+    {#snippet actions()}
       <a
         href={irisFallbackUrl}
         target="_blank"
@@ -948,23 +929,8 @@
           />
         </svg>
       </a>
-      {#if onClose}
-        <button
-          type="button"
-          onclick={onClose}
-          class="inline-flex items-center justify-center w-8 h-8 rounded-full text-slate-400 hover:text-white hover:bg-slate-800/90 transition-colors cursor-pointer"
-          aria-label="Close thread"
-          title="Close (Esc)"
-        >
-          <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
-            <path
-              d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z"
-            />
-          </svg>
-        </button>
-      {/if}
-    </div>
-  </div>
+    {/snippet}
+  </CardHeader>
 
   <!-- Scrollable Thread Body -->
   <div

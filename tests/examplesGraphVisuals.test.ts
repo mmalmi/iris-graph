@@ -30,6 +30,7 @@ import { CompactSocialGraph, DEFAULT_OVERMUTE_THRESHOLD } from "../src/worker/co
 import {
   SPOTLIGHT_DIM,
   TOPIC_DIM,
+  computeClusterTopicBadgeAlpha,
   computeVoidReturnDirection,
   type CameraBasis3D,
 } from "../src/graph/webglRenderer";
@@ -1051,6 +1052,48 @@ describe("spotlight background dimming & graph stability invariants", () => {
     expect(TOPIC_DIM.edgeColorScale * TOPIC_DIM.edgeAlphaScale).toBeGreaterThan(0.18);
     expect(TOPIC_DIM.nodeDesaturate).toBeLessThanOrEqual(0.65);
     expect(TOPIC_DIM.topicBadgeAlphaScale).toBeGreaterThanOrEqual(0.5);
+  });
+
+  it("fades cluster topic labels smoothly in on zoom and hides 3D labels occluded by closer clusters", () => {
+    const baseOpts = {
+      is3D: false,
+      viewportHeight: 800,
+      zoomRatio2D: 1.0,
+      camCenterDist3D: 0,
+      spotlightScale: 1.0,
+    };
+
+    // Tiny zoomed-out cluster stays hidden, then smoothly fades in as zoom brings it closer
+    const tiny = { id: 1, sx: 400, sy: 400, cw: 1, worldRadius: 50, screenRad: 14 };
+    const mid = { id: 1, sx: 400, sy: 400, cw: 1, worldRadius: 50, screenRad: 32 };
+    const close = { id: 1, sx: 400, sy: 400, cw: 1, worldRadius: 50, screenRad: 64 };
+    expect(computeClusterTopicBadgeAlpha(tiny, [tiny], baseOpts)).toBe(0);
+    const midAlpha = computeClusterTopicBadgeAlpha(mid, [mid], baseOpts);
+    expect(midAlpha).toBeGreaterThan(0.2);
+    expect(midAlpha).toBeLessThan(0.9);
+    expect(computeClusterTopicBadgeAlpha(close, [close], baseOpts)).toBe(1);
+
+    // Zoomed far away in 2D hides labels even for larger clusters
+    expect(computeClusterTopicBadgeAlpha(close, [close], { ...baseOpts, zoomRatio2D: 0.25 })).toBe(0);
+
+    // Zoomed deep inside a cluster fades its banner out so individual users aren't blocked
+    const inside = { id: 1, sx: 400, sy: 400, cw: 1, worldRadius: 120, screenRad: 500 };
+    expect(computeClusterTopicBadgeAlpha(inside, [inside], baseOpts)).toBe(0);
+
+    // In 3D, a foreground cluster occludes a background cluster label directly behind it
+    const front = { id: 1, sx: 600, sy: 400, cw: 600, worldRadius: 80, screenRad: 70 };
+    const occludedBack = { id: 2, sx: 610, sy: 405, cw: 1100, worldRadius: 70, screenRad: 55 };
+    const clearSide = { id: 3, sx: 850, sy: 400, cw: 950, worldRadius: 70, screenRad: 55 };
+    const opts3D = {
+      is3D: true,
+      viewportHeight: 800,
+      zoomRatio2D: 1.0,
+      camCenterDist3D: 900,
+      spotlightScale: 1.0,
+    };
+    expect(computeClusterTopicBadgeAlpha(front, [front, occludedBack, clearSide], opts3D)).toBe(1);
+    expect(computeClusterTopicBadgeAlpha(occludedBack, [front, occludedBack, clearSide], opts3D)).toBe(0);
+    expect(computeClusterTopicBadgeAlpha(clearSide, [front, occludedBack, clearSide], opts3D)).toBeGreaterThan(0.8);
   });
 
   it("keeps Clusters selector visible regardless of Color mode and avoids non-root layoutVersion bumps in ProfileCard", () => {

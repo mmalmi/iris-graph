@@ -8,6 +8,7 @@ export interface RouteState {
   navigationType: NavigationType;
   paramSelectedUser: string | undefined;
   paramTopicTag: string | undefined;
+  paramClusterId: number | undefined;
 }
 
 const RAW_BASE = (import.meta.env.BASE_URL || "/").replace(/\/+$/, "");
@@ -70,6 +71,21 @@ export function encodeTopicRoutePath(rawTag: string): string {
   return clean ? `/t/${encodeURIComponent(clean)}` : "/";
 }
 
+export function extractClusterId(appPath: string): number | undefined {
+  const trimmed = appPath.replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return undefined;
+  const parts = trimmed.split("/");
+  if (parts.length !== 2 || parts[0].toLowerCase() !== "c" || !/^\d+$/.test(parts[1])) {
+    return undefined;
+  }
+  const id = Number(parts[1]);
+  return Number.isSafeInteger(id) && id >= 0 ? id : undefined;
+}
+
+export function encodeClusterRoutePath(clusterId: number): string {
+  return Number.isSafeInteger(clusterId) && clusterId >= 0 ? `/c/${clusterId}` : "/";
+}
+
 function readWindowRoute(navigationType: NavigationType): RouteState {
   if (typeof window === "undefined") {
     return {
@@ -78,6 +94,7 @@ function readWindowRoute(navigationType: NavigationType): RouteState {
       navigationType,
       paramSelectedUser: undefined,
       paramTopicTag: undefined,
+      paramClusterId: undefined,
     };
   }
   const pathname = stripBase(window.location.pathname);
@@ -104,6 +121,7 @@ function readWindowRoute(navigationType: NavigationType): RouteState {
     navigationType,
     paramSelectedUser: extractSelectedUser(pathname),
     paramTopicTag: extractTopicTag(pathname),
+    paramClusterId: extractClusterId(pathname),
   };
 }
 
@@ -158,6 +176,7 @@ export function navigate(to: string | number, options?: { replace?: boolean }): 
     navigationType: replace ? "REPLACE" : "PUSH",
     paramSelectedUser: extractSelectedUser(normalized),
     paramTopicTag: extractTopicTag(normalized),
+    paramClusterId: extractClusterId(normalized),
   });
 }
 

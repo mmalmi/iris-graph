@@ -3,7 +3,6 @@
 </script>
 
 <script lang="ts">
-  import { copyToClipboard } from "@iris/svelte-ui/clipboard";
   import type { NostrEvent } from "nostr-pubsub";
   import { untrack, type Snippet } from "svelte";
   import type { LayoutWorkerOut } from "../graph/layoutWorker";
@@ -27,19 +26,8 @@
     type ClusterTopicLabel,
   } from "../utils/clusterTopicLabeler";
   import { ensureExchangeRates, isFiatCurrency } from "../utils/exchangeRates";
-  import {
-    clearHoveredGraphUser,
-    setHoveredGraphUser,
-    subscribeHoveredGraphUser,
-  } from "../utils/hoverHighlight";
+  import { subscribeHoveredGraphUser } from "../utils/hoverHighlight";
   import { horizontalWheelScroll } from "../utils/infiniteScroll";
-  import { encodeTopicRoutePath, router } from "../utils/router";
-  import {
-    clearTopicView,
-    getActiveTopicView,
-    openTopicView,
-    subscribeTopicView,
-  } from "../utils/topicFocus";
   import {
     startTopicGraphSearch,
     type TopicSearchState,
@@ -72,7 +60,9 @@
   import { appSettings, exchangeRateState } from "../utils/stores";
   import { graphClient } from "../worker/graphClient";
   import type { NostrListEvent, VisualGraphPayload } from "../worker/protocol";
+  import type { ClusterCardSummary, ClusterUserPreview } from "./ClusterCard.svelte";
   import LiveWhisperPanel, { type LiveWhisperItem } from "./LiveWhisperPanel.svelte";
+  import type { TopicViewAuthor, TopicViewSummary } from "./TopicCard.svelte";
   import { LIVE_CATEGORY_META } from "./WhisperEventIcon.svelte";
 
   const LIVE_WHISPER_DEDUP_MS = 4_000;
@@ -137,15 +127,6 @@
     return String(n);
   }
 
-  function formatRelativeShort(tsSec: number): string {
-    if (!tsSec) return "";
-    const diff = Math.max(0, Math.floor(Date.now() / 1000) - tsSec);
-    if (diff < 60) return "now";
-    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
-    return `${Math.floor(diff / 86400)}d`;
-  }
-
   function stripSnippetUrls(text: string): string {
     return text
       .replace(/https?:\/\/\S+/gi, "")
@@ -157,7 +138,10 @@
   interface Props {
     rootPubKey: string;
     selectedPubKey: string;
+    activeTopicTag?: string | null;
+    activeClusterId?: number | null;
     centerRequest?: { pubKey: string; seq: number } | null;
+    focusClusterRequest?: { clusterId: number; seq: number } | null;
     isDefaultRoot: boolean;
     layoutVersion: number;
     ready: boolean;
@@ -171,17 +155,22 @@
     ) => Promise<{ eventId: string; irisUrl: string; event: NostrEvent } | null>;
     onFocusLivePost?: (focus: { pubKey: string; eventId?: string; event?: NostrEvent }) => void;
     onSelectUser: (pubKey: string) => void;
+    onSelectCluster?: (clusterId: number) => void;
+    onTopicSummaryChange?: (summary: TopicViewSummary | null) => void;
+    onClusterSummaryChange?: (summary: ClusterCardSummary | null) => void;
     onViewAsUser: (pubKey: string) => void;
     onResetToDefault: () => void;
     onClickBackground?: () => void;
-    onBackTopic?: () => void;
     onLiveCardExpandedChange?: (expanded: boolean) => void;
   }
 
   let {
     rootPubKey,
     selectedPubKey,
+    activeTopicTag = null,
+    activeClusterId = null,
     centerRequest = null,
+    focusClusterRequest = null,
     isDefaultRoot,
     layoutVersion,
     ready,
@@ -193,10 +182,12 @@
     onPostLiveNote = undefined,
     onFocusLivePost = undefined,
     onSelectUser,
+    onSelectCluster = undefined,
+    onTopicSummaryChange = undefined,
+    onClusterSummaryChange = undefined,
     onViewAsUser,
     onResetToDefault,
     onClickBackground = undefined,
-    onBackTopic = undefined,
     onLiveCardExpandedChange = undefined,
   }: Props = $props();
 
@@ -215,6 +206,7 @@
   let prevSyncedPubKey = untrack(() => selectedPubKey);
   let pendingCenterPubKey: string | null = null;
   let lastCenterSeq = 0;
+  let lastFocusClusterSeq = 0;
   let liveStickToBottom = true;
   let liveProgrammaticScrollUntil = 0;
   let pendingLive: LiveWhisperItem[] = [];
@@ -257,11 +249,7 @@
     anchorY: number;
     anchorH: number;
   } | null>(null);
-  let selectedClusterId = $state<number | null>(null);
-  let activeTopicTag = $state<string | null>(getActiveTopicView());
   let topicSearch = $state<TopicSearchState | null>(null);
-  let topicLinkCopied = $state(false);
-  let topicLinkCopiedTimer: ReturnType<typeof setTimeout> | null = null;
   let clusterSummaryById = new Map<number, { label: string; size: number; colorCss: string }>();
   let layoutSettleMs = $state(0);
   let meta = $state<{
@@ -349,14 +337,9 @@
       },
       onClickCluster: (clusterId) => {
         hoveredCluster = null;
-        if (untrack(() => hasOpenPanel)) {
-          untrack(() => onClickBackground)?.();
-        }
-        clearTopicView();
-        selectedClusterId = clusterId;
+        untrack(() => onSelectCluster)?.(clusterId);
       },
       onClickNode: (index, liveEvent) => {
-        selectedClusterId = null;
         hoveredCluster = null;
         const d = graphData;
         if (!d || !d.pubKeys[index]) return;
@@ -375,7 +358,6 @@
         untrack(() => onSelectUser)(d.pubKeys[index]);
       },
       onClickBackground: () => {
-        selectedClusterId = null;
         hoveredCluster = null;
         untrack(() => onClickBackground)?.();
       },
@@ -408,7 +390,6 @@
           clusters.map((c) => [c.id, { label: c.label, size: c.size, colorCss: c.colorCss }])
         );
         hoveredCluster = null;
-        selectedClusterId = null;
         clustersRevision++;
       },
       onPointerLockChange: (locked) => {
@@ -501,12 +482,10 @@
     };
   });
 
-  // Escape clears spotlight first, then closes active Topic View / Cluster Card / selection / panel.
+  // Escape clears spotlight first, then closes active card / selection cleanly.
   $effect(() => {
     const curSpotlight = spotlight;
     const curHasSelection = hasSelection;
-    const curTopic = activeTopicTag;
-    const curCluster = selectedClusterId;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (renderer?.isPointerLocked() || renderer?.wasPointerLockJustExited()) {
@@ -516,10 +495,6 @@
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
       if (curSpotlight) {
         renderer?.clearSpotlight();
-      } else if (curCluster !== null) {
-        selectedClusterId = null;
-      } else if (curTopic) {
-        clearTopicView();
       } else if (curHasSelection) {
         renderer?.clearSelection();
         onClickBackground?.();
@@ -531,98 +506,12 @@
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  // Subscribe to global `#hashtag` Topic View bus (SearchBox, post `#hashtags`, Cluster Card chips).
+  // Clear hover tooltip when opening a topic or cluster route.
   $effect(() => {
-    return subscribeTopicView((nextTag) => {
-      activeTopicTag = nextTag;
-      topicLinkCopied = false;
-      if (topicLinkCopiedTimer) {
-        clearTimeout(topicLinkCopiedTimer);
-        topicLinkCopiedTimer = null;
-      }
-      if (nextTag) {
-        selectedClusterId = null;
-        hoveredCluster = null;
-      }
-    });
-  });
-
-  // Sync `/t/<tag>` URL route <-> Topic View (including direct loads and browser Back/Forward),
-  // without clearing Topic View when a profile/thread card is opened side-by-side.
-  $effect(() => {
-    const routeTag = $router.paramTopicTag;
-    const routeUser = $router.paramSelectedUser;
-    if (routeTag) {
-      openTopicView(routeTag, { syncRoute: false });
-    } else if (!routeUser) {
-      clearTopicView({ syncRoute: false });
+    if (activeTopicTag || activeClusterId !== null) {
+      hoveredCluster = null;
     }
   });
-
-  // Keep page title in sync with active Topic View when no profile/thread card owns the title.
-  $effect(() => {
-    const tag = activeTopicTag;
-    const panelOpen = hasOpenPanel;
-    if (panelOpen || typeof document === "undefined") return;
-    document.title = tag ? `#${tag} — Nostr Social Graph` : "Nostr Social Graph";
-  });
-
-  // Cleanup topic link copied timer on unmount.
-  $effect(() => {
-    return () => {
-      if (topicLinkCopiedTimer) {
-        clearTimeout(topicLinkCopiedTimer);
-        topicLinkCopiedTimer = null;
-      }
-    };
-  });
-
-  function buildTopicShareUrl(tag: string): string {
-    const routePath = encodeTopicRoutePath(tag);
-    if (typeof window === "undefined") return `https://graph.iris.to${routePath}`;
-    const base = import.meta.env.BASE_URL || "/";
-    return new URL(`${base.replace(/\/?$/, "/")}${routePath.replace(/^\//, "")}`, window.location.origin).toString();
-  }
-
-  async function copyTopicLink(tag: string) {
-    const url = buildTopicShareUrl(tag);
-    if ((await copyToClipboard(url)) === "copied") {
-      topicLinkCopied = true;
-      if (topicLinkCopiedTimer) clearTimeout(topicLinkCopiedTimer);
-      topicLinkCopiedTimer = setTimeout(() => {
-        topicLinkCopied = false;
-        topicLinkCopiedTimer = null;
-      }, 1800);
-    }
-  }
-
-  async function handleShareTopic(tag: string) {
-    const url = buildTopicShareUrl(tag);
-    const canNativeShare =
-      isTouchDevice &&
-      typeof navigator !== "undefined" &&
-      typeof navigator.share === "function" &&
-      (!navigator.canShare ||
-        (() => {
-          try {
-            return navigator.canShare({ url });
-          } catch {
-            return false;
-          }
-        })());
-    if (canNativeShare) {
-      try {
-        await navigator.share({
-          title: `#${tag} — Nostr Social Graph`,
-          url,
-        });
-        return;
-      } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-      }
-    }
-    await copyTopicLink(tag);
-  }
 
   // Run bandwidth-optimized single-REQ `#hashtag` Topic View search and sparkle matching authors.
   $effect(() => {
@@ -686,6 +575,14 @@
     pendingCenterPubKey = null;
   });
 
+  // Smoothly focus a cluster requested by the unified TopicCard.
+  $effect(() => {
+    const req = focusClusterRequest;
+    if (!req || req.seq === lastFocusClusterSeq) return;
+    lastFocusClusterSeq = req.seq;
+    renderer?.focusCluster(req.clusterId);
+  });
+
   $effect(() => {
     const mode3D = is3D;
     renderer?.setMode(mode3D);
@@ -729,7 +626,6 @@
     if (!enabled || rev <= 0 || !r) {
       clusterTopicLabelsMap = new Map();
       hoveredCluster = null;
-      selectedClusterId = null;
       return;
     }
     const reqs = r.getClusterSampleRequests(28, 16);
@@ -1665,14 +1561,6 @@
       });
   }
 
-  interface ClusterUserPreview {
-    pubKey: string;
-    name: string;
-    nip05: string;
-    picture?: string;
-    distance: number;
-  }
-
   function resolveClusterUsers(clusterId: number, limit = 8): ClusterUserPreview[] {
     void graphDataRevision;
     const d = graphData;
@@ -1711,7 +1599,7 @@
 
   const hoveredClusterPreview = $derived.by(() => {
     const hc = hoveredCluster;
-    if (!hc || isTouchDevice || selectedClusterId === hc.id) return null;
+    if (!hc || isTouchDevice || activeClusterId === hc.id) return null;
     const topic = clusterTopicLabelsMap.get(hc.id);
     const summary = clusterSummaryById.get(hc.id);
     if (!topic && !summary) return null;
@@ -1737,9 +1625,11 @@
     };
   });
 
-  const selectedClusterCard = $derived.by(() => {
-    const cid = selectedClusterId;
-    if (cid === null || hasOpenPanel || activeTopicTag) return null;
+  const activeClusterCardSummary = $derived.by<ClusterCardSummary | null>(() => {
+    void graphDataRevision;
+    void clustersRevision;
+    const cid = activeClusterId;
+    if (cid === null) return null;
     const topic = clusterTopicLabelsMap.get(cid);
     const summary = clusterSummaryById.get(cid);
     if (!topic && !summary) return null;
@@ -1753,7 +1643,7 @@
     };
   });
 
-  const topicViewSummary = $derived.by(() => {
+  const topicViewSummary = $derived.by<TopicViewSummary | null>(() => {
     void graphDataRevision;
     void clustersRevision;
     const tag = activeTopicTag;
@@ -1763,17 +1653,7 @@
     if (!tag) return null;
 
     const clusterCounts = new Map<number, number>();
-    const authors: Array<{
-      pubKey: string;
-      nodeIdx: number;
-      name: string;
-      nip05: string;
-      picture?: string;
-      distance: number;
-      snippet: string;
-      createdAt: number;
-      eventId: string;
-    }> = [];
+    const authors: TopicViewAuthor[] = [];
 
     if (state && d) {
       for (let i = 0; i < state.authors.length; i++) {
@@ -1821,22 +1701,13 @@
     };
   });
 
-  function handleSelectClusterOrTopicUser(pubKey: string, nodeIdx?: number, eventId?: string) {
-    const pk = pubKey.toLowerCase();
-    clearHoveredGraphUser(pk);
-    selectedClusterId = null;
-    lastGraphClickPubKey = pk;
-    renderer?.setSelectedPubKey(pk);
-    const idx = nodeIdx ?? graphData?.pubKeys.indexOf(pk) ?? -1;
-    if (idx >= 0) {
-      renderer?.triggerTwinkle(idx, [1.0, 0.88, 0.48], 1.15);
-    }
-    if (eventId && onFocusLivePost) {
-      onFocusLivePost({ pubKey: pk, eventId });
-    } else {
-      onSelectUser(pk);
-    }
-  }
+  $effect(() => {
+    onTopicSummaryChange?.(topicViewSummary);
+  });
+
+  $effect(() => {
+    onClusterSummaryChange?.(activeClusterCardSummary);
+  });
 </script>
 
 <div class="relative h-full w-full overflow-hidden bg-[#090b13] text-slate-100 select-none">
@@ -1989,318 +1860,6 @@
       {/if}
       <div class="mt-1.5 text-[10px] text-slate-400/80">Click to explore cluster & topics</div>
     </div>
-  {/if}
-
-  <!-- Click-to-open Cluster Card (full clickable topics + clickable core users) -->
-  {#if selectedClusterCard}
-    <aside
-      data-testid="cluster-topic-card"
-      class={`pointer-events-auto absolute left-3 md:left-4 top-[6.9rem] md:top-[4.5rem] z-30 w-[min(calc(100vw-1.5rem),348px)] flex flex-col rounded-2xl border glass-panel overflow-hidden ${
-        liveCardExpanded ? "max-h-[calc(100dvh-19.5rem)]" : "max-h-[calc(100dvh-10.5rem)]"
-      }`}
-    >
-      <div class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10">
-        <div class="flex items-center gap-2 min-w-0">
-          <span
-            class="w-2.5 h-2.5 rounded-full shrink-0"
-            style:background-color={selectedClusterCard.colorCss}
-          ></span>
-          <div class="min-w-0">
-            <div class="text-sm font-semibold text-white truncate">{selectedClusterCard.title}</div>
-            <div class="text-[11px] text-slate-400">
-              {formatCompact(selectedClusterCard.size)} users
-            </div>
-          </div>
-        </div>
-        <button
-          type="button"
-          onclick={() => {
-            selectedClusterId = null;
-          }}
-          class="inline-flex items-center justify-center w-7 h-7 rounded-full text-slate-400 hover:text-white hover:bg-slate-800/80 transition-colors cursor-pointer shrink-0"
-          aria-label="Close cluster card"
-        >
-          <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
-            <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
-          </svg>
-        </button>
-      </div>
-
-      <div class="overflow-y-auto px-3.5 py-2.5 space-y-3">
-        {#if selectedClusterCard.topic?.languageBreakdown?.length}
-          <div class="flex flex-wrap gap-1.5">
-            {#each selectedClusterCard.topic.languageBreakdown.slice(0, 4) as lang}
-              <span class="px-2 py-0.5 rounded-md bg-white/5 border border-white/10 text-[11px] text-slate-200">
-                {lang.name} {Math.round(lang.share * 100)}%
-              </span>
-            {/each}
-          </div>
-        {/if}
-
-        {#if selectedClusterCard.topic?.topTerms?.length}
-          <div>
-            <div class="text-[11px] font-medium text-slate-400 mb-1.5">
-              Topics · click to sparkle across graph
-            </div>
-            <div class="flex flex-wrap gap-1.5">
-              {#each selectedClusterCard.topic.topTerms as term (term.term)}
-                <button
-                  type="button"
-                  data-testid="cluster-card-topic-btn"
-                  onclick={() => openTopicView(term.searchTag)}
-                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-violet-500/15 hover:bg-amber-400/20 border border-violet-300/30 hover:border-amber-300/60 text-xs text-violet-100 hover:text-amber-100 transition-colors cursor-pointer"
-                  title={`Highlight #${term.searchTag} authors across the graph`}
-                >
-                  <span>{term.label.startsWith("#") ? term.label : `#${term.label}`}</span>
-                </button>
-              {/each}
-            </div>
-          </div>
-        {/if}
-
-        {#if selectedClusterCard.users.length > 0}
-          <div>
-            <div class="text-[11px] font-medium text-slate-400 mb-1.5">Core people</div>
-            <div class="flex flex-col gap-0.5">
-              {#each selectedClusterCard.users as u (u.pubKey)}
-                <button
-                  type="button"
-                  onmouseenter={() => {
-                    setHoveredGraphUser(u.pubKey);
-                    graphClient.prefetchProfileCard(u.pubKey);
-                  }}
-                  onmouseleave={() => clearHoveredGraphUser(u.pubKey)}
-                  onclick={() => handleSelectClusterOrTopicUser(u.pubKey)}
-                  class="flex items-center gap-2.5 px-2 py-1.5 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
-                >
-                  <Avatar
-                    width={28}
-                    showBadge={false}
-                    pubKey={u.pubKey}
-                    name={u.name}
-                    nip05={u.nip05}
-                    picture={u.picture}
-                  />
-                  <UserName
-                    pubKey={u.pubKey}
-                    name={u.name}
-                    nip05={u.nip05}
-                    className="text-xs font-medium text-slate-100 truncate"
-                  />
-                </button>
-              {/each}
-            </div>
-          </div>
-        {/if}
-      </div>
-    </aside>
-  {/if}
-
-  <!-- `#hashtag` Topic View Card (shifts cleanly right on desktop when Profile Card is open) -->
-  {#if topicViewSummary}
-    {#if hasOpenPanel && isMobileViewport}
-      <div
-        data-testid="topic-view-pill"
-        class="pointer-events-auto absolute right-3 top-[6.8rem] z-40 flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-amber-300/45 glass-popover text-xs text-amber-100"
-      >
-        <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true">
-          <path d="M10.868 2.884c-.321-.772-1.415-.772-1.736 0l-1.83 4.401-4.753.381c-.833.067-1.171 1.107-.536 1.651l3.62 3.102-1.106 4.637c-.194.813.691 1.456 1.405 1.02L10 15.591l4.069 2.485c.713.436 1.598-.207 1.404-1.02l-1.106-4.637 3.62-3.102c.635-.544.297-1.584-.536-1.65l-4.752-.382-1.831-4.401z" />
-        </svg>
-        <span class="font-semibold">#{topicViewSummary.tag}</span>
-        <span class="text-slate-300 tabular-nums">{topicViewSummary.totalAuthors}</span>
-        <button
-          type="button"
-          onclick={() => void handleShareTopic(topicViewSummary.tag)}
-          class="ml-0.5 text-slate-300 hover:text-white cursor-pointer"
-          aria-label={`Share #${topicViewSummary.tag}`}
-          title={`Share #${topicViewSummary.tag}`}
-        >
-          {#if topicLinkCopied}
-            <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5 text-emerald-400" aria-hidden="true">
-              <path
-                fill-rule="evenodd"
-                d="M16.704 5.29a1 1 0 010 1.42l-7.5 7.5a1 1 0 01-1.414 0l-3.5-3.5a1 1 0 111.414-1.42L8.5 12.086l6.79-6.796a1 1 0 011.414 0z"
-                clip-rule="evenodd"
-              />
-            </svg>
-          {:else}
-            <svg viewBox="0 0 24 24" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
-              <path d="M12 2.58582L18.2071 8.79292L16.7929 10.2071L13 6.41424V16H11V6.41424L7.20711 10.2071L5.79289 8.79292L12 2.58582ZM3 18V14H5V18C5 18.5523 5.44772 19 6 19H18C18.5523 19 19 18.5523 19 18V14H21V18C21 19.6569 19.6569 21 18 21H6C4.34315 21 3 19.6569 3 18Z" />
-            </svg>
-          {/if}
-        </button>
-        <button
-          type="button"
-          onclick={() => clearTopicView()}
-          class="ml-0.5 text-slate-400 hover:text-white cursor-pointer"
-          aria-label="Clear topic view"
-        >
-          ×
-        </button>
-      </div>
-    {:else}
-      <aside
-        data-testid="topic-view-card"
-        class={`pointer-events-auto absolute top-[6.9rem] md:top-[4.5rem] z-30 flex flex-col rounded-2xl border border-amber-300/30 glass-panel overflow-hidden ${
-          hasOpenPanel
-            ? "right-3 md:right-4 w-[min(calc(100vw-1.5rem),308px)] max-h-[calc(100dvh-10.5rem)]"
-            : `left-3 md:left-4 w-[min(calc(100vw-1.5rem),348px)] ${
-                liveCardExpanded ? "max-h-[calc(100dvh-19.5rem)]" : "max-h-[calc(100dvh-10.5rem)]"
-              }`
-        }`}
-      >
-        <div class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10">
-          <div class="flex items-center gap-2 min-w-0">
-            {#if $router.paramTopicTag}
-              <button
-                type="button"
-                data-testid="topic-back-btn"
-                onclick={() => (onBackTopic ? onBackTopic() : clearTopicView())}
-                aria-label="Go back"
-                title="Back"
-                class="inline-flex items-center justify-center w-7 h-7 -ml-1 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/90 transition-colors cursor-pointer shrink-0"
-              >
-                <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
-                  <path
-                    fill-rule="evenodd"
-                    d="M17 10a.75.75 0 0 1-.75.75H5.612l4.158 3.96a.75.75 0 1 1-1.04 1.08l-5.5-5.25a.75.75 0 0 1 0-1.08l5.5-5.25a.75.75 0 1 1 1.04 1.08L5.612 9.25H16.25A.75.75 0 0 1 17 10Z"
-                    clip-rule="evenodd"
-                  />
-                </svg>
-              </button>
-            {/if}
-            <span class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-amber-400/20 text-amber-300 shrink-0">
-              <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
-                <path d="M10.868 2.884c-.321-.772-1.415-.772-1.736 0l-1.83 4.401-4.753.381c-.833.067-1.171 1.107-.536 1.651l3.62 3.102-1.106 4.637c-.194.813.691 1.456 1.405 1.02L10 15.591l4.069 2.485c.713.436 1.598-.207 1.404-1.02l-1.106-4.637 3.62-3.102c.635-.544.297-1.584-.536-1.65l-4.752-.382-1.831-4.401z" />
-              </svg>
-            </span>
-            <div class="min-w-0">
-              <div class="text-sm font-semibold text-amber-100 truncate">#{topicViewSummary.tag}</div>
-              <div class="text-[11px] text-slate-400 flex items-center gap-1.5">
-                {#if topicViewSummary.loading}
-                  <span class="loading loading-spinner loading-xs text-amber-300"></span>
-                  <span>Finding authors ({topicViewSummary.totalAuthors})…</span>
-                {:else}
-                  <span>{topicViewSummary.totalAuthors} authors in graph</span>
-                {/if}
-              </div>
-            </div>
-          </div>
-          <div class="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              data-testid="share-topic-btn"
-              onclick={() => void handleShareTopic(topicViewSummary.tag)}
-              class={`inline-flex items-center justify-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium border transition-colors cursor-pointer ${
-                topicLinkCopied
-                  ? "bg-emerald-500/20 border-emerald-400/45 text-emerald-200"
-                  : "bg-white/5 hover:bg-white/15 border-white/10 text-slate-200 hover:text-white"
-              }`}
-              title={`Copy link (${buildTopicShareUrl(topicViewSummary.tag)})`}
-              aria-label={`Share #${topicViewSummary.tag}`}
-            >
-              {#if topicLinkCopied}
-                <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true">
-                  <path
-                    fill-rule="evenodd"
-                    d="M16.704 5.29a1 1 0 010 1.42l-7.5 7.5a1 1 0 01-1.414 0l-3.5-3.5a1 1 0 111.414-1.42L8.5 12.086l6.79-6.796a1 1 0 011.414 0z"
-                    clip-rule="evenodd"
-                  />
-                </svg>
-              {:else}
-                <svg viewBox="0 0 24 24" fill="currentColor" class="w-3.5 h-3.5 opacity-85 shrink-0" aria-hidden="true">
-                  <path d="M12 2.58582L18.2071 8.79292L16.7929 10.2071L13 6.41424V16H11V6.41424L7.20711 10.2071L5.79289 8.79292L12 2.58582ZM3 18V14H5V18C5 18.5523 5.44772 19 6 19H18C18.5523 19 19 18.5523 19 18V14H21V18C21 19.6569 19.6569 21 18 21H6C4.34315 21 3 19.6569 3 18Z" />
-                </svg>
-              {/if}
-              <span class="inline-grid">
-                <span class={`col-start-1 row-start-1 ${topicLinkCopied ? "invisible" : ""}`}>Share</span>
-                <span class={`col-start-1 row-start-1 text-center ${topicLinkCopied ? "" : "invisible"}`}>
-                  Copied
-                </span>
-              </span>
-            </button>
-            <button
-              type="button"
-              data-testid="close-topic-view-btn"
-              onclick={() => clearTopicView()}
-              class="inline-flex items-center justify-center w-7 h-7 rounded-full text-slate-400 hover:text-white hover:bg-slate-800/80 transition-colors cursor-pointer shrink-0"
-              aria-label="Clear topic view"
-            >
-              <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
-                <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
-              </svg>
-            </button>
-          </div>
-        </div>
-
-        {#if topicViewSummary.topClusters.length > 0}
-          <div class="px-3.5 py-2 border-b border-white/10 flex flex-wrap gap-1.5">
-            {#each topicViewSummary.topClusters as cl (cl.id)}
-              <button
-                type="button"
-                onclick={() => renderer?.focusCluster(cl.id)}
-                class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] text-slate-200 transition-colors cursor-pointer"
-                title={`Zoom to ${cl.label}`}
-              >
-                <span class="w-2 h-2 rounded-full shrink-0" style:background-color={cl.colorCss}></span>
-                <span class="truncate max-w-[140px]">{cl.label}</span>
-                <span class="text-slate-400 tabular-nums">{cl.count}</span>
-              </button>
-            {/each}
-          </div>
-        {/if}
-
-        <div class="overflow-y-auto px-2 py-1.5 flex-1 min-h-0">
-          {#if topicViewSummary.authors.length === 0 && !topicViewSummary.loading}
-            <div class="px-2 py-5 text-center text-xs text-slate-400">
-              No recent posts matching #{topicViewSummary.tag} found among visible users.
-            </div>
-          {:else}
-            {#each topicViewSummary.authors as item (item.pubKey)}
-              <button
-                type="button"
-                onmouseenter={() => {
-                  setHoveredGraphUser(item.pubKey);
-                  graphClient.prefetchProfileCard(item.pubKey);
-                }}
-                onmouseleave={() => clearHoveredGraphUser(item.pubKey)}
-                onclick={() => handleSelectClusterOrTopicUser(item.pubKey, item.nodeIdx, item.eventId)}
-                class="w-full flex items-start gap-2.5 px-2 py-2 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
-              >
-                <Avatar
-                  width={30}
-                  showBadge={false}
-                  pubKey={item.pubKey}
-                  name={item.name}
-                  nip05={item.nip05}
-                  picture={item.picture}
-                />
-                <div class="min-w-0 flex-1">
-                  <div class="flex items-center justify-between gap-2">
-                    <UserName
-                      pubKey={item.pubKey}
-                      name={item.name}
-                      nip05={item.nip05}
-                      className="text-xs font-medium text-slate-100 truncate"
-                    />
-                    {#if item.createdAt > 0}
-                      <span class="text-[10px] text-slate-400 shrink-0 tabular-nums">
-                        {formatRelativeShort(item.createdAt)}
-                      </span>
-                    {/if}
-                  </div>
-                  {#if item.snippet}
-                    <p class="mt-0.5 text-[11px] text-slate-300/85 line-clamp-2 leading-snug break-words">
-                      {item.snippet}
-                    </p>
-                  {/if}
-                </div>
-              </button>
-            {/each}
-          {/if}
-        </div>
-      </aside>
-    {/if}
   {/if}
 
   <!-- Loading / subgraph building indicator -->

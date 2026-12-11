@@ -3,9 +3,11 @@
   import type { NostrEvent } from "nostr-pubsub";
   import { untrack } from "svelte";
   import type { MobileSheetState } from "./cards/NetworkGraph.svelte";
+  import ClusterCard, { type ClusterCardSummary } from "./cards/ClusterCard.svelte";
   import ProfileCard from "./cards/ProfileCard.svelte";
   import SideMenuPanel, { MENU_PAGE_TITLES, type MenuPage } from "./cards/SideMenuPanel.svelte";
   import ThreadCard from "./cards/ThreadCard.svelte";
+  import TopicCard, { type TopicViewAuthor, type TopicViewSummary } from "./cards/TopicCard.svelte";
   import Avatar from "./ui/Avatar.svelte";
   import SearchBox from "./ui/SearchBox.svelte";
   import SignInModal, { type SignInModalMode } from "./ui/SignInModal.svelte";
@@ -20,7 +22,7 @@
     type GraphAccount,
   } from "./utils/auth";
   import {
-    decodeCardRoute,
+    decodeAppCardRoute,
     encodeProfileRoutePath,
     encodeThreadRoutePath,
     getKnownEvent,
@@ -49,8 +51,7 @@
     buildReplyEventDraft,
     buildRepostEventDraft,
   } from "./utils/noteParser";
-  import { encodeTopicRoutePath, getRouteState, navigate, router } from "./utils/router";
-  import { clearTopicView, getActiveTopicView } from "./utils/topicFocus";
+  import { encodeClusterRoutePath, getRouteState, navigate, router } from "./utils/router";
   import { settingsStore } from "./utils/settings";
   import {
     appSettings,
@@ -89,7 +90,7 @@
   const manualViewAsStore = createLocalStorageStore<boolean>("iris.graph.manualViewAs", false);
 
   const initialRoute = getRouteState();
-  const initialCardRoute = decodeCardRoute(initialRoute.paramSelectedUser);
+  const initialCardRoute = decodeAppCardRoute(initialRoute);
 
   const signedInAccount = $derived($authState.activeAccount);
   const signedInPubKey = $derived(signedInAccount?.pubkey ?? null);
@@ -143,9 +144,18 @@
 
   const paramSelectedUser = $derived($router.paramSelectedUser);
   const paramTopicTag = $derived($router.paramTopicTag);
-  const activeCardRoute = $derived(decodeCardRoute(paramSelectedUser));
+  const paramClusterId = $derived($router.paramClusterId);
+  const activeCardRoute = $derived(
+    decodeAppCardRoute({ paramSelectedUser, paramTopicTag, paramClusterId })
+  );
   const selectedUser = $derived(
     activeCardRoute?.kind === "profile" ? activeCardRoute.pubKey : null
+  );
+  const activeTopicRouteTag = $derived(
+    activeCardRoute?.kind === "topic" ? activeCardRoute.tag : null
+  );
+  const activeClusterRouteId = $derived(
+    activeCardRoute?.kind === "cluster" ? activeCardRoute.clusterId : null
   );
 
   let threadAuthorsById = $state<Record<string, string>>({});
@@ -180,13 +190,11 @@
   });
   let panelMode = $state<PanelMode>(initialCardRoute ? "card" : "none");
   let canGoBackInCard = $state(false);
-  let canGoBackInHistory = $state(false);
+  let topicSummariesByTag = $state<Record<string, TopicViewSummary>>({});
+  let clusterSummariesById = $state<Record<number, ClusterCardSummary>>({});
 
-  const initialRouteKey =
-    initialCardRoute?.key ??
-    (initialRoute.paramTopicTag ? `topic:${initialRoute.paramTopicTag}` : null);
   const historyTrail: { locationKey: string; routeKey: string | null }[] = [
-    { locationKey: initialRoute.key, routeKey: initialRouteKey },
+    { locationKey: initialRoute.key, routeKey: initialCardRoute?.key ?? null },
   ];
   let historyCursor = 0;
 
@@ -204,6 +212,8 @@
   );
   let centerRequest = $state<{ pubKey: string; seq: number } | null>(null);
   let centerSeq = 0;
+  let focusClusterRequest = $state<{ clusterId: number; seq: number } | null>(null);
+  let focusClusterSeq = 0;
   let focusedPost = $state<FocusedPostRequest | null>(null);
   let focusPostSeq = 0;
   let menuPage = $state<MenuPage>("root");
@@ -319,18 +329,16 @@
         panelMode = "none";
       }
       if (typeof document !== "undefined") {
-        const activeTopic = getActiveTopicView();
-        document.title = activeTopic ? `#${activeTopic} — Nostr Social Graph` : "Nostr Social Graph";
+        document.title = "Nostr Social Graph";
       }
     }
   });
 
-  // Track in-app navigation trail so card and hashtag Back buttons reliably return to the previous route.
+  // Track in-app navigation trail so the card Back button always appears whenever back-navigable history exists.
   $effect(() => {
     const locKey = routerKey;
     const navType = routerNavType;
-    const routeKey =
-      activeCardRoute?.key ?? (paramTopicTag ? `topic:${paramTopicTag}` : null);
+    const routeKey = activeCardRoute?.key ?? null;
     let cursor = historyCursor;
     const currentEntry = historyTrail[cursor];
 
@@ -354,8 +362,7 @@
     }
 
     historyCursor = cursor;
-    canGoBackInHistory = cursor > 0;
-    canGoBackInCard = cursor > 0 && historyTrail[cursor - 1]?.routeKey !== null;
+    canGoBackInCard = cursor > 0;
   });
 
   // Continuously persist active card's scroll offset & restore exact scrollTop on POP (Back/Forward).
@@ -742,12 +749,36 @@
     navigate("/");
   }
 
-  function handleTopicBack() {
-    if (canGoBackInHistory) {
-      navigate(-1);
-      return;
+  function handleSelectCluster(clusterId: number) {
+    captureActiveCardScroll();
+    focusedPost = null;
+    navigate(encodeClusterRoutePath(clusterId));
+    if (activeClusterRouteId === clusterId) {
+      if (panelMode !== "card") sheetExpanded = false;
+      panelMode = "card";
     }
-    clearTopicView();
+  }
+
+  function handleFocusCluster(clusterId: number) {
+    focusClusterRequest = { clusterId, seq: ++focusClusterSeq };
+  }
+
+  function handleSelectTopicAuthorPost(item: TopicViewAuthor) {
+    if (item.eventId) {
+      handleFocusLivePost({ pubKey: item.pubKey, eventId: item.eventId });
+    } else {
+      onSelect(item.pubKey);
+    }
+  }
+
+  function handleTopicSummaryChange(summary: TopicViewSummary | null) {
+    if (!summary) return;
+    topicSummariesByTag = { ...untrack(() => topicSummariesByTag), [summary.tag]: summary };
+  }
+
+  function handleClusterSummaryChange(summary: ClusterCardSummary | null) {
+    if (!summary) return;
+    clusterSummariesById = { ...untrack(() => clusterSummariesById), [summary.id]: summary };
   }
 
   function handleThreadAuthorResolved(eventId: string, pubKey: string) {
@@ -1165,9 +1196,8 @@
     focusedPost = null;
     panelMode = "none";
     sheetExpanded = false;
-    if (paramSelectedUser) {
-      const activeTopic = getActiveTopicView();
-      navigate(activeTopic ? encodeTopicRoutePath(activeTopic) : "/");
+    if (activeCardRoute) {
+      navigate("/");
     }
   }
 
@@ -1477,7 +1507,10 @@
     <NetworkGraph
       rootPubKey={normalizedViewAs}
       selectedPubKey={activeGraphSelectedPubKey ?? ""}
+      activeTopicTag={activeTopicRouteTag}
+      activeClusterId={activeClusterRouteId}
       {centerRequest}
+      {focusClusterRequest}
       isDefaultRoot={isHomeRoot}
       layoutVersion={statusLayoutVersion}
       ready={statusReady}
@@ -1489,10 +1522,12 @@
       onPostLiveNote={handlePostLiveNote}
       onFocusLivePost={handleFocusLivePost}
       onSelectUser={onSelect}
+      onSelectCluster={handleSelectCluster}
+      onTopicSummaryChange={handleTopicSummaryChange}
+      onClusterSummaryChange={handleClusterSummaryChange}
       onViewAsUser={handleViewAs}
       onResetToDefault={resetToDefault}
       onClickBackground={closePanel}
-      onBackTopic={handleTopicBack}
       onLiveCardExpandedChange={(expanded) => {
         liveCardExpanded = expanded;
       }}
@@ -1656,7 +1691,11 @@
       aria-label={panelMode === "card"
         ? activeCardRoute?.kind === "thread"
           ? "Post thread"
-          : "Profile details"
+          : activeCardRoute?.kind === "topic"
+            ? "Topic details"
+            : activeCardRoute?.kind === "cluster"
+              ? "Cluster details"
+              : "Profile details"
         : menuPage === "root"
           ? "Menu"
           : MENU_PAGE_TITLES[menuPage]}
@@ -1744,7 +1783,7 @@
                 viewAsSelectedUser={() => handleViewAs(entry.pubKey)}
                 onCenterSelectedUser={() => handleCenterUser(entry.pubKey)}
               />
-            {:else}
+            {:else if entry.kind === "thread"}
               <ThreadCard
                 eventId={entry.eventId}
                 authorHint={entry.authorHint}
@@ -1768,6 +1807,27 @@
                 onRepostPost={handleRepostPost}
                 onReplyPost={handleReplyPost}
                 onRequireSignIn={() => openSignInModal("create-profile")}
+              />
+            {:else if entry.kind === "topic"}
+              <TopicCard
+                tag={entry.tag}
+                summary={topicSummariesByTag[entry.tag] ?? null}
+                active={isActive}
+                onScrollEl={getCardScrollRef(entry.key)}
+                onBack={canGoBackInCard ? handleCardBack : undefined}
+                onClose={closePanel}
+                onFocusCluster={handleFocusCluster}
+                onSelectAuthorPost={handleSelectTopicAuthorPost}
+              />
+            {:else}
+              <ClusterCard
+                clusterId={entry.clusterId}
+                summary={clusterSummariesById[entry.clusterId] ?? null}
+                active={isActive}
+                onScrollEl={getCardScrollRef(entry.key)}
+                onBack={canGoBackInCard ? handleCardBack : undefined}
+                onClose={closePanel}
+                onSelectUser={onSelect}
               />
             {/if}
           </div>

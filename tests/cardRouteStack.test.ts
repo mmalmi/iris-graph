@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import * as nip19 from "nostr-tools/nip19";
 import {
   clearKnownEvents,
+  decodeAppCardRoute,
   decodeCardRoute,
   encodeProfileRoutePath,
   encodeThreadRoutePath,
@@ -10,6 +11,7 @@ import {
   syncCardRouteStack,
   type CardRoute,
 } from "../src/utils/cardRouteStack";
+import { encodeClusterRoutePath, extractClusterId } from "../src/utils/router";
 
 const pk = (n: number) => n.toString(16).padStart(64, "0");
 const eid = (n: number) => `e${n.toString(16).padStart(63, "0")}`;
@@ -71,6 +73,25 @@ describe("cardRouteStack", () => {
 
     expect(decodeCardRoute("not-a-valid-nostr-id")).toBeNull();
     expect(decodeCardRoute("")).toBeNull();
+
+    expect(extractClusterId("/c/0")).toBe(0);
+    expect(extractClusterId("/c/14/")).toBe(14);
+    expect(extractClusterId("/c/abc")).toBeUndefined();
+    expect(extractClusterId("/t/coffee")).toBeUndefined();
+    expect(encodeClusterRoutePath(5)).toBe("/c/5");
+    expect(encodeClusterRoutePath(-1)).toBe("/");
+
+    expect(decodeAppCardRoute({ paramTopicTag: "coffee" })).toEqual({
+      kind: "topic",
+      key: "topic:coffee",
+      tag: "coffee",
+    });
+    expect(decodeAppCardRoute({ paramClusterId: 3 })).toEqual({
+      kind: "cluster",
+      key: "cluster:3",
+      clusterId: 3,
+    });
+    expect(decodeAppCardRoute({})).toBeNull();
   });
 
   it("round-trips encoded profile and thread route paths", () => {

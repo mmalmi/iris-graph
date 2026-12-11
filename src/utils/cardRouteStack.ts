@@ -19,6 +19,16 @@ export type CardRoute =
       eventId: string;
       authorHint?: string;
       relaysHint?: string[];
+    }
+  | {
+      kind: "topic";
+      key: string;
+      tag: string;
+    }
+  | {
+      kind: "cluster";
+      key: string;
+      clusterId: number;
     };
 
 /**
@@ -72,6 +82,38 @@ export function decodeCardRoute(param?: string | null): CardRoute | null {
     return null;
   }
 
+  return null;
+}
+
+/**
+ * Decode any top-level app route (`/<npub>`, `/<note|nevent>`, `/t/<tag>`, or `/c/<clusterId>`)
+ * into a unified `CardRoute` rendered inside the shared desktop card / mobile bottom sheet.
+ */
+export function decodeAppCardRoute(route: {
+  paramSelectedUser?: string | null;
+  paramTopicTag?: string | null;
+  paramClusterId?: number | null;
+}): CardRoute | null {
+  if (route.paramSelectedUser) {
+    return decodeCardRoute(route.paramSelectedUser);
+  }
+  if (route.paramTopicTag) {
+    const tag = route.paramTopicTag.trim().replace(/^#+/, "").toLowerCase();
+    if (tag) {
+      return { kind: "topic", key: `topic:${tag}`, tag };
+    }
+  }
+  if (
+    typeof route.paramClusterId === "number" &&
+    Number.isSafeInteger(route.paramClusterId) &&
+    route.paramClusterId >= 0
+  ) {
+    return {
+      kind: "cluster",
+      key: `cluster:${route.paramClusterId}`,
+      clusterId: route.paramClusterId,
+    };
+  }
   return null;
 }
 

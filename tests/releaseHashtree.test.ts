@@ -132,6 +132,6 @@ describe("Hashtree web app release", () => {
     );
     expect(routerSource).toContain("export function extractSelectedUser");
     expect(routerSource).toContain('if (!trimmed || trimmed.includes("/")) return undefined;');
-    expect(appSource).toContain("decodeCardRoute(paramSelectedUser)");
+    expect(appSource).toContain("decodeAppCardRoute({ paramSelectedUser, paramTopicTag, paramClusterId })");
   });
 });

@@ -1284,7 +1284,7 @@ test.describe("iris-graph web app E2E", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("defaults cluster labels to Topics and supports Back navigation on /t/<tag> hashtag routes", async ({
+  test("defaults cluster labels to Topics and unifies Topic/Cluster cards into the main card/sheet with Back history", async ({
     browser,
   }) => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -1303,43 +1303,86 @@ test.describe("iris-graph web app E2E", () => {
     await expect(labelBtn).toBeVisible();
     await expect(labelBtn).toContainText(/Topics/);
 
-    // 2. Navigating / -> /t/coffee -> /t/photography -> Back -> /t/coffee -> Back -> /
+    const activeBackBtn = page.locator('[data-card-active="true"] [data-testid="card-back-btn"]');
+
+    // 2. Navigating / -> Profile shows Back button and returns cleanly to /
+    await page.getByTestId("topbar-viewing-as-toggle").click();
+    await expect(activeBackBtn).toBeVisible();
+    await activeBackBtn.click();
+    await expect(page).toHaveURL(/\/$/);
+
+    // 3. Navigating / -> /t/coffee -> /t/photography -> Back -> /t/coffee -> Profile -> Back -> /t/coffee -> Back -> /
     const searchInput = page.locator('input[placeholder*="Search"]');
     await searchInput.fill("#coffee");
     await searchInput.press("Enter");
     await expect(page).toHaveURL(/\/t\/coffee$/);
-    await expect(page.getByTestId("topic-view-card")).toBeVisible();
-    await expect(page.getByTestId("topic-back-btn")).toBeVisible();
+    await expect(
+      page.locator('[data-card-active="true"] [data-testid="topic-view-card"]')
+    ).toBeVisible();
+    await expect(activeBackBtn).toBeVisible();
 
     await searchInput.fill("#photography");
     await searchInput.press("Enter");
     await expect(page).toHaveURL(/\/t\/photography$/);
-    await expect(page.getByTestId("topic-view-card")).toContainText("#photography");
+    await expect(
+      page.locator('[data-card-active="true"] [data-testid="topic-view-card"]')
+    ).toContainText("#photography");
 
-    await page.getByTestId("topic-back-btn").click();
+    await activeBackBtn.click();
     await expect(page).toHaveURL(/\/t\/coffee$/);
-    await expect(page.getByTestId("topic-view-card")).toContainText("#coffee");
+    await expect(
+      page.locator('[data-card-active="true"] [data-testid="topic-view-card"]')
+    ).toContainText("#coffee");
 
-    // 3. Opening a profile from /t/coffee enables ProfileCard Back to return to /t/coffee
     await page.getByTestId("topbar-viewing-as-toggle").click();
-    await expect(page.locator('[data-card-active="true"] [data-testid="card-back-btn"]')).toBeVisible();
-    await page.locator('[data-card-active="true"] [data-testid="card-back-btn"]').click();
+    await expect(activeBackBtn).toBeVisible();
+    await activeBackBtn.click();
     await expect(page).toHaveURL(/\/t\/coffee$/);
-    await expect(page.getByTestId("topic-back-btn")).toBeVisible();
+    await expect(activeBackBtn).toBeVisible();
 
-    // 4. Back from /t/coffee returns to /
-    await page.getByTestId("topic-back-btn").click();
+    await activeBackBtn.click();
     await expect(page).toHaveURL(/\/$/);
-    await expect(page.getByTestId("topic-view-card")).toBeHidden();
+    await expect(page.locator('[data-card-active="true"] [data-testid="topic-view-card"]')).toBeHidden();
 
-    // 5. Direct landing on /t/bitcoin still shows Back and returns to /
-    await page.goto(`${baseUrl}/t/bitcoin`, { waitUntil: "domcontentloaded" });
-    await expect(page.getByTestId("topic-view-card")).toBeVisible();
-    await expect(page.getByTestId("topic-back-btn")).toBeVisible();
-    await page.getByTestId("topic-back-btn").click();
-    await expect(page).toHaveURL(/\/$/);
-    await expect(page.getByTestId("topic-view-card")).toBeHidden();
+    // 4. Direct cold landing on /t/bitcoin has no in-app Back history and closes cleanly to /
+    const directPage = await context.newPage();
+    directPage.on("pageerror", (err) => pageErrors.push(err.message));
+    await directPage.goto(`${baseUrl}/t/bitcoin`, { waitUntil: "domcontentloaded" });
+    await expect(
+      directPage.locator('[data-card-active="true"] [data-testid="topic-view-card"]')
+    ).toBeVisible();
+    await expect(
+      directPage.locator('[data-card-active="true"] [data-testid="card-back-btn"]')
+    ).toHaveCount(0);
+    await directPage.locator('[data-card-active="true"] [data-testid="close-topic-view-btn"]').click();
+    await expect(directPage).toHaveURL(/\/$/);
+    await directPage.close();
 
+    // 5. Mobile viewport renders both TopicCard (/t/<tag>) and ClusterCard (/c/<id>) inside the draggable bottom sheet
+    const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const mobilePage = await mobileContext.newPage();
+    mobilePage.on("pageerror", (err) => pageErrors.push(err.message));
+    await mobilePage.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await mobilePage.waitForFunction(
+      () => /[1-9][0-9,]*\s+stars/.test(document.body.innerText || ""),
+      null,
+      { timeout: 25_000 }
+    );
+    const mobileSearch = mobilePage.locator('input[placeholder*="Search"]');
+    await mobileSearch.fill("#coffee");
+    await mobileSearch.press("Enter");
+    await expect(mobilePage).toHaveURL(/\/t\/coffee$/);
+    const mobileSheet = mobilePage.locator('aside[data-sheet-detent="half"]');
+    await expect(mobileSheet).toBeVisible();
+    await expect(mobileSheet.locator('[data-card-active="true"] [data-testid="topic-view-card"]')).toBeVisible();
+    await expect(mobileSheet.locator('[data-card-active="true"] [data-testid="card-back-btn"]')).toBeVisible();
+    await mobileSheet.locator('[data-card-active="true"] [data-testid="card-back-btn"]').click();
+    await expect(mobilePage).toHaveURL(/\/$/);
+
+    await mobilePage.goto(`${baseUrl}/c/0`, { waitUntil: "domcontentloaded" });
+    await expect(mobilePage.locator('aside[data-sheet-detent="half"] [data-testid="cluster-topic-card"]')).toBeVisible();
+
+    await mobileContext.close();
     await context.close();
     expect(pageErrors).toEqual([]);
   });
