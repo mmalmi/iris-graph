@@ -3,7 +3,10 @@
   import type { NostrEvent } from "nostr-pubsub";
   import { untrack } from "svelte";
   import type { MobileSheetState } from "./cards/NetworkGraph.svelte";
-  import ClusterCard, { type ClusterCardSummary } from "./cards/ClusterCard.svelte";
+  import ClusterCard, {
+    type ClusterCardSummary,
+    type ProfileClusterBadge,
+  } from "./cards/ClusterCard.svelte";
   import ProfileCard from "./cards/ProfileCard.svelte";
   import SideMenuPanel, { MENU_PAGE_TITLES, type MenuPage } from "./cards/SideMenuPanel.svelte";
   import ThreadCard from "./cards/ThreadCard.svelte";
@@ -192,6 +195,7 @@
   let canGoBackInCard = $state(false);
   let topicSummariesByTag = $state<Record<string, TopicViewSummary>>({});
   let clusterSummariesById = $state<Record<number, ClusterCardSummary>>({});
+  let lookupUserCluster = $state<(pubKey: string) => ProfileClusterBadge | null>(() => null);
 
   const historyTrail: { locationKey: string; routeKey: string | null }[] = [
     { locationKey: initialRoute.key, routeKey: initialCardRoute?.key ?? null },
@@ -762,6 +766,11 @@
 
   function handleFocusCluster(clusterId: number) {
     focusClusterRequest = { clusterId, seq: ++focusClusterSeq };
+  }
+
+  function handleOpenClusterFromProfile(clusterId: number) {
+    handleFocusCluster(clusterId);
+    handleSelectCluster(clusterId);
   }
 
   function handleSelectTopicAuthorPost(item: TopicViewAuthor) {
@@ -1526,6 +1535,9 @@
       onSelectCluster={handleSelectCluster}
       onTopicSummaryChange={handleTopicSummaryChange}
       onClusterSummaryChange={handleClusterSummaryChange}
+      onClusterLookupChange={(fn) => {
+        lookupUserCluster = fn;
+      }}
       onViewAsUser={handleViewAs}
       onResetToDefault={resetToDefault}
       onClickBackground={closePanel}
@@ -1781,6 +1793,8 @@
                 onBack={canGoBackInCard ? handleCardBack : undefined}
                 onClose={closePanel}
                 onOpenThread={handleOpenThread}
+                clusterBadge={lookupUserCluster(entry.pubKey)}
+                onOpenCluster={handleOpenClusterFromProfile}
                 viewAsSelectedUser={() => handleViewAs(entry.pubKey)}
                 onCenterSelectedUser={() => handleCenterUser(entry.pubKey)}
               />

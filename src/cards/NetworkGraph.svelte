@@ -29,6 +29,7 @@
   import { ensureExchangeRates, isFiatCurrency } from "../utils/exchangeRates";
   import { subscribeHoveredGraphUser } from "../utils/hoverHighlight";
   import { horizontalWheelScroll } from "../utils/infiniteScroll";
+  import { openTopicView } from "../utils/topicFocus";
   import {
     startTopicGraphSearch,
     type TopicSearchState,
@@ -61,7 +62,11 @@
   import { appSettings, exchangeRateState } from "../utils/stores";
   import { graphClient } from "../worker/graphClient";
   import type { NostrListEvent, VisualGraphPayload } from "../worker/protocol";
-  import type { ClusterCardSummary, ClusterUserPreview } from "./ClusterCard.svelte";
+  import type {
+    ClusterCardSummary,
+    ClusterUserPreview,
+    ProfileClusterBadge,
+  } from "./ClusterCard.svelte";
   import LiveWhisperPanel, { type LiveWhisperItem } from "./LiveWhisperPanel.svelte";
   import type { TopicViewAuthor, TopicViewSummary } from "./TopicCard.svelte";
   import { LIVE_CATEGORY_META } from "./WhisperEventIcon.svelte";
@@ -159,6 +164,7 @@
     onSelectCluster?: (clusterId: number) => void;
     onTopicSummaryChange?: (summary: TopicViewSummary | null) => void;
     onClusterSummaryChange?: (summary: ClusterCardSummary | null) => void;
+    onClusterLookupChange?: (lookup: (pubKey: string) => ProfileClusterBadge | null) => void;
     onViewAsUser: (pubKey: string) => void;
     onResetToDefault: () => void;
     onClickBackground?: () => void;
@@ -186,6 +192,7 @@
     onSelectCluster = undefined,
     onTopicSummaryChange = undefined,
     onClusterSummaryChange = undefined,
+    onClusterLookupChange = undefined,
     onViewAsUser,
     onResetToDefault,
     onClickBackground = undefined,
@@ -219,6 +226,31 @@
   let topicSampleReqsById = new Map<number, ClusterSampleRequest>();
   let topicLabelCancel: (() => void) | null = null;
   let topicLabelGeneration = 0;
+  let hoverClusterHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let hoverCardPointerInside = false;
+
+  function cancelClusterHoverHide() {
+    if (hoverClusterHideTimer !== null) {
+      clearTimeout(hoverClusterHideTimer);
+      hoverClusterHideTimer = null;
+    }
+  }
+
+  function dismissClusterHover() {
+    cancelClusterHoverHide();
+    hoverCardPointerInside = false;
+    hoveredCluster = null;
+  }
+
+  function scheduleClusterHoverHide(delayMs = 180) {
+    cancelClusterHoverHide();
+    hoverClusterHideTimer = setTimeout(() => {
+      hoverClusterHideTimer = null;
+      if (!hoverCardPointerInside) {
+        hoveredCluster = null;
+      }
+    }, delayMs);
+  }
 
   let liveOpenedAt = $state(Date.now());
   let pointerLocked = $state(false);
@@ -334,17 +366,18 @@
       },
       onHoverCluster: (clusterId, anchorX, anchorY, anchorH) => {
         if (clusterId < 0) {
-          hoveredCluster = null;
+          scheduleClusterHoverHide(180);
         } else {
+          cancelClusterHoverHide();
           hoveredCluster = { id: clusterId, anchorX, anchorY, anchorH };
         }
       },
       onClickCluster: (clusterId) => {
-        hoveredCluster = null;
+        dismissClusterHover();
         untrack(() => onSelectCluster)?.(clusterId);
       },
       onClickNode: (index, liveEvent) => {
-        hoveredCluster = null;
+        dismissClusterHover();
         const d = graphData;
         if (!d || !d.pubKeys[index]) return;
         const focusCb = untrack(() => onFocusLivePost);
@@ -362,7 +395,7 @@
         untrack(() => onSelectUser)(d.pubKeys[index]);
       },
       onClickBackground: () => {
-        hoveredCluster = null;
+        dismissClusterHover();
         untrack(() => onClickBackground)?.();
       },
       onSelectionChange: (index) => {
@@ -503,6 +536,7 @@
 
     return () => {
       unsubExternalHover();
+      cancelClusterHoverHide();
       ro.disconnect();
       if (liveListFlushTimer !== null) {
         clearTimeout(liveListFlushTimer);
@@ -1661,9 +1695,10 @@
     const cardW = 264;
     const left = Math.max(12, Math.min(w - cardW - 12, hc.anchorX - cardW * 0.5));
     const showAbove = hc.anchorY + hc.anchorH + 175 > h;
+    // Anchor flush against the cluster pill; outer wrapper padding creates an invisible zero-gap hover bridge.
     const top = showAbove
-      ? Math.max(68, hc.anchorY - 8)
-      : Math.min(h - 160, hc.anchorY + hc.anchorH + 8);
+      ? Math.max(68, hc.anchorY)
+      : Math.min(h - 168, hc.anchorY + hc.anchorH);
     return {
       id: hc.id,
       title: topic?.label || summary?.label || `Cluster ${hc.id + 1}`,
@@ -1759,6 +1794,29 @@
 
   $effect(() => {
     onClusterSummaryChange?.(activeClusterCardSummary);
+  });
+
+  // Expose a synchronous pubkey -> cluster badge lookup for ProfileCard, refreshing whenever
+  // graph membership, cluster boundaries, or live topic labels update.
+  $effect(() => {
+    void graphDataRevision;
+    void clustersRevision;
+    const labelsMap = clusterTopicLabelsMap;
+    const pkMap = pubKeyIndexMap;
+    const r = renderer;
+    onClusterLookupChange?.((pubKey: string): ProfileClusterBadge | null => {
+      if (!r || !pubKey) return null;
+      const idx = pkMap.get(pubKey.toLowerCase());
+      if (idx === undefined) return null;
+      const cid = r.getClusterIdForNode(idx);
+      if (cid < 0) return null;
+      const info = r.getClusterInfoById(cid);
+      if (!info) return null;
+      const topic = labelsMap.get(cid);
+      const label = topic?.label || info.label;
+      if (!label) return null;
+      return { id: cid, label, colorCss: info.colorCss };
+    });
   });
 </script>
 
@@ -1861,56 +1919,86 @@
     </div>
   </div>
 
-  <!-- Desktop hover preview tooltip for cluster topic pills (reveals full topics & core users) -->
+  <!-- Desktop hover preview tooltip for cluster topic pills (zero-gap hover bridge, clickable topics & card) -->
   {#if hoveredClusterPreview}
     <div
+      role="tooltip"
       data-testid="cluster-hover-preview"
-      class="pointer-events-none fixed z-40 w-[264px] rounded-2xl border glass-popover p-3 text-xs text-slate-100 shadow-2xl"
+      onpointerenter={() => {
+        hoverCardPointerInside = true;
+        cancelClusterHoverHide();
+      }}
+      onpointerleave={() => {
+        hoverCardPointerInside = false;
+        scheduleClusterHoverHide(140);
+      }}
+      class={`pointer-events-auto fixed z-40 w-[264px] ${hoveredClusterPreview.showAbove ? "pb-2" : "pt-2"}`}
       style:left={`${hoveredClusterPreview.left}px`}
       style:top={`${hoveredClusterPreview.top}px`}
       style:transform={hoveredClusterPreview.showAbove ? "translateY(-100%)" : undefined}
     >
-      <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-2 min-w-0">
-          <span
-            class="w-2.5 h-2.5 rounded-full shrink-0"
-            style:background-color={hoveredClusterPreview.colorCss}
-          ></span>
-          <span class="font-semibold text-white truncate">{hoveredClusterPreview.title}</span>
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div
+        onclick={() => {
+          const cid = hoveredClusterPreview.id;
+          dismissClusterHover();
+          renderer?.focusCluster(cid);
+          onSelectCluster?.(cid);
+        }}
+        class="rounded-2xl border glass-popover p-3 text-xs text-slate-100 shadow-2xl cursor-pointer hover:border-white/25 transition-colors"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <span
+              class="w-2.5 h-2.5 rounded-full shrink-0"
+              style:background-color={hoveredClusterPreview.colorCss}
+            ></span>
+            <span class="font-semibold text-white truncate">{hoveredClusterPreview.title}</span>
+          </div>
+          {#if hoveredClusterPreview.size > 0}
+            <span class="text-[11px] text-slate-400 tabular-nums shrink-0">
+              {formatCompact(hoveredClusterPreview.size)}
+            </span>
+          {/if}
         </div>
-        {#if hoveredClusterPreview.size > 0}
-          <span class="text-[11px] text-slate-400 tabular-nums shrink-0">
-            {formatCompact(hoveredClusterPreview.size)}
-          </span>
+
+        {#if hoveredClusterPreview.topic?.languageBreakdown?.length}
+          <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
+            {#each hoveredClusterPreview.topic.languageBreakdown.slice(0, 3) as lang}
+              <span class="px-1.5 py-0.5 rounded-md bg-white/5 border border-white/10">
+                {lang.name} {Math.round(lang.share * 100)}%
+              </span>
+            {/each}
+          </div>
         {/if}
+
+        {#if hoveredClusterPreview.topic?.topTerms?.length}
+          <div class="mt-2 flex flex-wrap gap-1">
+            {#each hoveredClusterPreview.topic.topTerms.slice(0, 6) as term}
+              <button
+                type="button"
+                data-testid="cluster-hover-topic-btn"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  dismissClusterHover();
+                  openTopicView(term.searchTag);
+                }}
+                class="px-2 py-0.5 rounded-full bg-violet-500/15 hover:bg-amber-400/20 border border-violet-300/25 hover:border-amber-300/60 text-[11px] text-violet-100 hover:text-amber-100 transition-colors cursor-pointer"
+                title={`Highlight #${term.searchTag} authors across the graph`}
+              >
+                {term.label.startsWith("#") ? term.label : `#${term.label}`}
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if hoveredClusterPreview.users.length > 0}
+          <div class="mt-2 text-[11px] text-slate-400 truncate">
+            {hoveredClusterPreview.users.map((u) => u.name || u.pubKey.slice(0, 8)).join(" · ")}
+          </div>
+        {/if}
+        <div class="mt-1.5 text-[10px] text-slate-400/80">Click to explore cluster & topics</div>
       </div>
-
-      {#if hoveredClusterPreview.topic?.languageBreakdown?.length}
-        <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
-          {#each hoveredClusterPreview.topic.languageBreakdown.slice(0, 3) as lang}
-            <span class="px-1.5 py-0.5 rounded-md bg-white/5 border border-white/10">
-              {lang.name} {Math.round(lang.share * 100)}%
-            </span>
-          {/each}
-        </div>
-      {/if}
-
-      {#if hoveredClusterPreview.topic?.topTerms?.length}
-        <div class="mt-2 flex flex-wrap gap-1">
-          {#each hoveredClusterPreview.topic.topTerms.slice(0, 6) as term}
-            <span class="px-2 py-0.5 rounded-full bg-violet-500/15 border border-violet-300/25 text-[11px] text-violet-100">
-              {term.label.startsWith("#") ? term.label : `#${term.label}`}
-            </span>
-          {/each}
-        </div>
-      {/if}
-
-      {#if hoveredClusterPreview.users.length > 0}
-        <div class="mt-2 text-[11px] text-slate-400 truncate">
-          {hoveredClusterPreview.users.map((u) => u.name || u.pubKey.slice(0, 8)).join(" · ")}
-        </div>
-      {/if}
-      <div class="mt-1.5 text-[10px] text-slate-400/80">Click to explore cluster & topics</div>
     </div>
   {/if}
 

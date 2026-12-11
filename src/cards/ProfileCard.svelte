@@ -27,6 +27,7 @@
   import { appSettings } from "../utils/stores";
   import { graphClient } from "../worker/graphClient";
   import type { ExploreBucket, ProfileEntry, ProfileSummary } from "../worker/protocol";
+  import type { ProfileClusterBadge } from "./ClusterCard.svelte";
 
   const PRIMARY_DISTANCE_MAX = 3;
 
@@ -72,6 +73,8 @@
     onBack?: () => void;
     onClose?: () => void;
     onOpenThread?: (event: NostrEvent) => void;
+    clusterBadge?: ProfileClusterBadge | null;
+    onOpenCluster?: (clusterId: number) => void;
     viewAsSelectedUser: () => void;
     onCenterSelectedUser: () => void;
   }
@@ -101,6 +104,8 @@
     onBack = undefined,
     onClose = undefined,
     onOpenThread = undefined,
+    clusterBadge = null,
+    onOpenCluster = undefined,
     viewAsSelectedUser,
     onCenterSelectedUser,
   }: Props = $props();
@@ -1003,6 +1008,24 @@
         {/if}
       {/if}
     </div>
+
+    {#if clusterBadge && onOpenCluster}
+      <div class="h-[24px] flex items-center min-w-0 select-none">
+        <button
+          type="button"
+          data-testid="profile-cluster-badge"
+          onclick={() => onOpenCluster(clusterBadge.id)}
+          title={`Open ${clusterBadge.label} community`}
+          class="inline-flex items-center gap-1.5 max-w-full h-[24px] px-2.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/15 hover:border-white/30 text-[11px] font-medium text-slate-200 hover:text-white transition-colors cursor-pointer"
+        >
+          <span
+            class="w-2 h-2 rounded-full shrink-0"
+            style:background-color={clusterBadge.colorCss}
+          ></span>
+          <span class="truncate">{clusterBadge.label}</span>
+        </button>
+      </div>
+    {/if}
 
     <div class="flex flex-wrap items-center gap-2 select-none">
       <button

@@ -1305,9 +1305,20 @@ test.describe("iris-graph web app E2E", () => {
 
     const activeBackBtn = page.locator('[data-card-active="true"] [data-testid="card-back-btn"]');
 
-    // 2. Navigating / -> Profile shows Back button and returns cleanly to /
+    // 2. Navigating / -> Profile shows Back button + clickable cluster badge -> ClusterCard -> Back -> Profile -> Back -> /
     await page.getByTestId("topbar-viewing-as-toggle").click();
     await expect(activeBackBtn).toBeVisible();
+    const profileClusterBadge = page.locator(
+      '[data-card-active="true"] [data-testid="profile-cluster-badge"]'
+    );
+    await expect(profileClusterBadge).toBeVisible();
+    await profileClusterBadge.click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(
+      page.locator('[data-card-active="true"] [data-testid="cluster-topic-card"]')
+    ).toBeVisible();
+    await activeBackBtn.click();
+    await expect(profileClusterBadge).toBeVisible();
     await activeBackBtn.click();
     await expect(page).toHaveURL(/\/$/);
 

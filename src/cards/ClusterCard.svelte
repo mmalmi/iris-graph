@@ -17,6 +17,12 @@
     topic?: ClusterTopicLabel;
     users: ClusterUserPreview[];
   }
+
+  export interface ProfileClusterBadge {
+    id: number;
+    label: string;
+    colorCss: string;
+  }
 </script>
 
 <script lang="ts">
