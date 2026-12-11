@@ -744,6 +744,25 @@ export const SPOTLIGHT_DIM = {
   liveAlphaScale: 0.28,
 } as const;
 
+/**
+ * High-contrast dimming & desaturation multipliers applied to non-matching graph layers
+ * when a `#hashtag` Topic View is active, turning the rest of the galaxy into a calm
+ * midnight-slate silhouette while matched authors blaze in radiant amber-gold.
+ */
+export const TOPIC_DIM = {
+  haloAlphaScale: 0.16,
+  edgeColorScale: 0.26,
+  edgeAlphaScale: 0.15,
+  nodeColorScale: 0.34,
+  nodeAlphaScale: 0.22,
+  nodeDesaturate: 0.84,
+  nodeFallbackAlphaScale: 0.18,
+  avatarAlphaScale: 0.20,
+  particleAlphaScale: 0.10,
+  cometAlphaScale: 0.28,
+  topicBadgeAlphaScale: 0.36,
+} as const;
+
 const HALO_VERT = `
 precision mediump float;
 attribute vec3 aCenter;
@@ -841,7 +860,8 @@ void main() {
   float ps = uIs3D > 0.5
     ? aSize * uPointScale * uPixelRatio * invW
     : aSize * uPointScale * uPixelRatio;
-  if (aHighlight > 1.5) ps *= 1.48;
+  if (aHighlight > 2.5) ps = max(ps * 1.85, 7.2 * uPixelRatio);
+  else if (aHighlight > 1.5) ps *= 1.48;
   else if (aHighlight > 0.5) ps *= 1.24;
   float clampedPs = clamp(ps, uMinPointSize * uPixelRatio, 38.0 * uPixelRatio);
   gl_PointSize = clampedPs;
@@ -876,7 +896,11 @@ void main() {
     float spark = falloff * falloff;
     vec3 starCol = mix(vColor, vec3(1.0, 0.99, 1.0), spark * falloff * mix(0.05, 0.36, bright));
     float alpha = (spark * 0.72 + falloff * 0.22) * bright * vDepthFade * uAdditiveGain;
-    if (vHighlight < -0.5) {
+    if (vHighlight < -1.5) {
+      float luma = dot(starCol, vec3(0.299, 0.587, 0.114));
+      starCol = mix(starCol, vec3(luma * 0.66, luma * 0.78, luma * 0.98), ${TOPIC_DIM.nodeDesaturate.toFixed(3)}) * ${TOPIC_DIM.nodeColorScale.toFixed(3)};
+      alpha *= ${TOPIC_DIM.nodeAlphaScale.toFixed(3)};
+    } else if (vHighlight < -0.5) {
       starCol *= ${SPOTLIGHT_DIM.nodeColorScale.toFixed(3)};
       alpha *= ${SPOTLIGHT_DIM.nodeAlphaScale.toFixed(3)};
     }
@@ -885,13 +909,17 @@ void main() {
   }
 
   float r = sqrt(r2);
-  // Crisp luminous ring for spotlighted / root / selected stars
+  // Crisp luminous ring for spotlighted / topic-matched / root / selected stars
   if (vHighlight > 0.5) {
     float coreR = 0.68;
     if (r > coreR) {
       float ring = smoothstep(1.0, coreR, r);
-      vec3 ringCol = vHighlight > 1.5 ? vec3(1.0, 1.0, 1.0) : mix(vColor, vec3(1.0), 0.62);
-      gl_FragColor = vec4(ringCol, ring * 0.78);
+      vec3 ringCol = vHighlight > 2.5
+        ? vec3(1.0, 0.86, 0.34)
+        : vHighlight > 1.5
+          ? vec3(1.0, 1.0, 1.0)
+          : mix(vColor, vec3(1.0), 0.62);
+      gl_FragColor = vec4(ringCol, ring * (vHighlight > 2.5 ? 0.92 : 0.78));
       return;
     }
     p /= coreR;
@@ -906,9 +934,14 @@ void main() {
   float bright = vHighlight > 0.5 ? 1.0 : vBrilliance;
   float zoomGain = vHighlight > 0.5 ? 1.0 : mix(uAdditiveGain, 0.60, smoothstep(4.2, 13.5, vPointSize));
   float coreMix = core * mix(0.08, 0.68, bright);
-  vec3 starCol = mix(vColor, vec3(1.0, 0.99, 1.0), coreMix);
+  vec3 baseCol = vHighlight > 2.5 ? vec3(1.0, 0.74, 0.16) : vColor;
+  vec3 starCol = mix(baseCol, vec3(1.0, 0.99, 1.0), coreMix);
   float alpha = max(disc * 0.84, corona * 0.44) * bright * vDepthFade * zoomGain;
-  if (vHighlight < -0.5) {
+  if (vHighlight < -1.5) {
+    float luma = dot(starCol, vec3(0.299, 0.587, 0.114));
+    starCol = mix(starCol, vec3(luma * 0.66, luma * 0.78, luma * 0.98), ${TOPIC_DIM.nodeDesaturate.toFixed(3)}) * ${TOPIC_DIM.nodeColorScale.toFixed(3)};
+    alpha *= ${TOPIC_DIM.nodeAlphaScale.toFixed(3)};
+  } else if (vHighlight < -0.5) {
     starCol *= ${SPOTLIGHT_DIM.nodeColorScale.toFixed(3)};
     alpha *= ${SPOTLIGHT_DIM.nodeAlphaScale.toFixed(3)};
   }
@@ -3453,9 +3486,14 @@ export class NetworkGraphRenderer {
     this.labelsDirty = true;
   }
 
+  private isTopicHighlightActive(): boolean {
+    return this.topicHighlightIndices !== null && this.spotlightIndex === -1;
+  }
+
   setTopicHighlight(indices: ReadonlySet<number> | null): void {
-    this.topicHighlightIndices = indices && indices.size > 0 ? new Set(indices) : null;
+    this.topicHighlightIndices = indices !== null ? new Set(indices) : null;
     this.rebuildHighlights();
+    this.rebuildHaloGeometry();
     this.webglDirty = true;
     this.labelsDirty = true;
   }
@@ -4032,8 +4070,13 @@ export class NetworkGraphRenderer {
 
     // Scale additive halo intensity & radius gracefully when many communities are present
     const densityAtten = Math.min(1, Math.sqrt(10 / Math.max(10, eligibleHalos)));
-    const baseAlpha =
-      0.17 * (this.spotlightIndex >= 0 ? SPOTLIGHT_DIM.haloAlphaScale : 1.0) * densityAtten;
+    const haloDimScale =
+      this.spotlightIndex >= 0
+        ? SPOTLIGHT_DIM.haloAlphaScale
+        : this.isTopicHighlightActive()
+          ? TOPIC_DIM.haloAlphaScale
+          : 1.0;
+    const baseAlpha = 0.17 * haloDimScale * densityAtten;
     const radiusMult = eligibleHalos > 16 ? 1.24 : 1.42;
     let v = 0;
     for (let k = 0; k < eligibleHalos; k++) {
@@ -4174,7 +4217,7 @@ export class NetworkGraphRenderer {
       }
     }
 
-    const hasTopic = this.topicHighlightIndices !== null && this.topicHighlightIndices.size > 0;
+    const hasTopic = this.isTopicHighlightActive();
     for (let i = 0; i < N; i++) {
       if (i === this.externalHoverIndex) {
         this.nodeHighlights[i] = 2.0;
@@ -4183,10 +4226,12 @@ export class NetworkGraphRenderer {
       } else if (active >= 0) {
         this.nodeHighlights[i] = this.spotlightNeighbors.has(i) ? 1.0 : -1.0;
       } else if (hasTopic) {
-        if (this.topicHighlightIndices!.has(i) || i === this.selectedIndex) {
+        if (this.topicHighlightIndices!.has(i)) {
+          this.nodeHighlights[i] = 3.0;
+        } else if (i === this.selectedIndex) {
           this.nodeHighlights[i] = 2.0;
         } else {
-          this.nodeHighlights[i] = -1.0;
+          this.nodeHighlights[i] = -2.0;
         }
       } else if (i === this.selectedIndex) {
         this.nodeHighlights[i] = 2.0;
@@ -4908,14 +4953,21 @@ export class NetworkGraphRenderer {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
 
-    // 1. Draw all edges in 1 draw call (dim softly behind spotlighted connections instead of hiding)
+    // 1. Draw all edges in 1 draw call (dim behind spotlight or active Topic View)
     if (E > 0 && this.edgeProg && this.edgeLocs) {
       const loc = this.edgeLocs;
-      const dimEdges = this.spotlightIndex >= 0;
+      const dimSpotlight = this.spotlightIndex >= 0;
+      const dimTopic = !dimSpotlight && this.isTopicHighlightActive();
       gl.useProgram(this.edgeProg);
       gl.uniformMatrix4fv(loc.uMVP, false, this.mvpMat);
-      gl.uniform1f(loc.uColorScale, dimEdges ? SPOTLIGHT_DIM.edgeColorScale : 1.0);
-      gl.uniform1f(loc.uAlphaScale, dimEdges ? SPOTLIGHT_DIM.edgeAlphaScale : 1.0);
+      gl.uniform1f(
+        loc.uColorScale,
+        dimSpotlight ? SPOTLIGHT_DIM.edgeColorScale : dimTopic ? TOPIC_DIM.edgeColorScale : 1.0
+      );
+      gl.uniform1f(
+        loc.uAlphaScale,
+        dimSpotlight ? SPOTLIGHT_DIM.edgeAlphaScale : dimTopic ? TOPIC_DIM.edgeAlphaScale : 1.0
+      );
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.edgePosBuf);
       gl.enableVertexAttribArray(loc.aPos);
@@ -4945,7 +4997,14 @@ export class NetworkGraphRenderer {
       gl.uniform1f(loc.uPixelRatio, glDpr);
       gl.uniform1f(loc.uIs3D, this.is3D ? 1.0 : 0.0);
       gl.uniform1f(loc.uPointScale, pointScale);
-      gl.uniform1f(loc.uAlphaScale, this.spotlightIndex >= 0 ? 0.92 : 0.52);
+      gl.uniform1f(
+        loc.uAlphaScale,
+        this.spotlightIndex >= 0
+          ? 0.92
+          : this.isTopicHighlightActive()
+            ? TOPIC_DIM.particleAlphaScale
+            : 0.52
+      );
       gl.uniform1f(loc.uSpeed, this.spotlightIndex >= 0 ? 0.34 : 0.20);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.partSrcBuf);
@@ -5056,7 +5115,14 @@ export class NetworkGraphRenderer {
       gl.useProgram(this.cometProg);
       gl.uniformMatrix4fv(loc.uMVP, false, this.mvpMat);
       gl.uniform1f(loc.uPixelRatio, glDpr);
-      gl.uniform1f(loc.uAlphaScale, this.spotlightIndex >= 0 ? SPOTLIGHT_DIM.liveAlphaScale : 1.0);
+      gl.uniform1f(
+        loc.uAlphaScale,
+        this.spotlightIndex >= 0
+          ? SPOTLIGHT_DIM.liveAlphaScale
+          : this.isTopicHighlightActive()
+            ? TOPIC_DIM.cometAlphaScale
+            : 1.0
+      );
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.cometHeadPosBuf);
       gl.bufferData(gl.ARRAY_BUFFER, this.cometHeadPos.subarray(0, this.cometHeadCount * 3), gl.STREAM_DRAW);
@@ -5087,7 +5153,14 @@ export class NetworkGraphRenderer {
       gl.useProgram(this.twinkleProg);
       gl.uniformMatrix4fv(loc.uMVP, false, this.mvpMat);
       gl.uniform1f(loc.uPixelRatio, glDpr);
-      gl.uniform1f(loc.uAlphaScale, this.spotlightIndex >= 0 ? SPOTLIGHT_DIM.liveAlphaScale : 1.0);
+      gl.uniform1f(
+        loc.uAlphaScale,
+        this.spotlightIndex >= 0
+          ? SPOTLIGHT_DIM.liveAlphaScale
+          : this.isTopicHighlightActive()
+            ? TOPIC_DIM.cometAlphaScale
+            : 1.0
+      );
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.twinklePosBuf);
       gl.bufferData(gl.ARRAY_BUFFER, this.twinklePos.subarray(0, this.twinkleCount * 3), gl.STREAM_DRAW);
@@ -5139,7 +5212,13 @@ export class NetworkGraphRenderer {
       }
       const densityAtten = Math.min(1, Math.sqrt(10 / Math.max(10, eligible)));
       const alphaScale =
-        0.14 * (this.spotlightIndex >= 0 ? SPOTLIGHT_DIM.haloAlphaScale : 1.0) * densityAtten;
+        0.14 *
+        (this.spotlightIndex >= 0
+          ? SPOTLIGHT_DIM.haloAlphaScale
+          : this.isTopicHighlightActive()
+            ? TOPIC_DIM.haloAlphaScale
+            : 1.0) *
+        densityAtten;
       let drawn = 0;
       for (const info of this.clusterInfos) {
         if (info.size < 6) continue;
@@ -5162,9 +5241,14 @@ export class NetworkGraphRenderer {
       }
     }
 
-    // Draw edges (dim softly behind spotlighted connections instead of hiding)
+    // Draw edges (dim behind spotlight or Topic View instead of hiding)
     ctx.lineWidth = 0.85;
-    const edgeDimScale = this.spotlightIndex >= 0 ? SPOTLIGHT_DIM.edgeAlphaScale : 1.0;
+    const edgeDimScale =
+      this.spotlightIndex >= 0
+        ? SPOTLIGHT_DIM.edgeAlphaScale
+        : this.isTopicHighlightActive()
+          ? TOPIC_DIM.edgeAlphaScale
+          : 1.0;
     const E = data.edgeCount;
     for (let e = 0; e < E; e++) {
       const u = data.edges[e * 2];
@@ -5191,19 +5275,22 @@ export class NetworkGraphRenderer {
       const i = order ? order[k] : k;
       if (this.screenZ[i] > 1 || this.screenZ[i] < -1) continue;
       const hi = this.nodeHighlights[i];
+      const isTopicMatch = hi > 2.5;
+      const isTopicMuted = hi < -1.5;
       const bright = hi > 0.5 ? 1.0 : distanceBrilliance(data.distances[i], useClusters ? "clusters" : "distance");
-      const alpha =
-        hi < -0.5
+      const alpha = isTopicMuted
+        ? Math.max(0.06, 0.94 * bright * TOPIC_DIM.nodeFallbackAlphaScale)
+        : hi < -0.5
           ? Math.max(0.10, 0.94 * bright * SPOTLIGHT_DIM.nodeFallbackAlphaScale)
           : 0.94 * bright;
-      const r = this.screenR[i];
-      ctx.globalAlpha = alpha * 0.55;
-      ctx.fillStyle = this.nodeColorCss(i);
+      const r = isTopicMatch ? Math.max(4.0, this.screenR[i] * 1.75) : this.screenR[i];
+      ctx.globalAlpha = alpha * (isTopicMatch ? 0.85 : 0.55);
+      ctx.fillStyle = isTopicMatch ? "#fbbf24" : isTopicMuted ? "#64748b" : this.nodeColorCss(i);
       ctx.beginPath();
       ctx.arc(this.screenX[i], this.screenY[i], r * 1.35, 0, Math.PI * 2);
       ctx.fill();
       ctx.globalAlpha = alpha * (0.25 + 0.75 * bright);
-      ctx.fillStyle = "#f8fafc";
+      ctx.fillStyle = isTopicMatch ? "#fef3c7" : "#f8fafc";
       ctx.beginPath();
       ctx.arc(this.screenX[i], this.screenY[i], Math.max(1.0, r * 0.58), 0, Math.PI * 2);
       ctx.fill();
@@ -5735,11 +5822,19 @@ export class NetworkGraphRenderer {
         activeSlots++;
         const img = this.avatarCache.getOrLoad(picUrl, c.score);
         if (img) {
-          const dimmed = this.nodeHighlights[c.idx] < -0.5 && !isNodeInteracted(c.idx);
+          const hi = this.nodeHighlights[c.idx];
+          const interacted = isNodeInteracted(c.idx);
+          const dimScale = interacted
+            ? 1.0
+            : hi < -1.5
+              ? TOPIC_DIM.avatarAlphaScale
+              : hi < -0.5
+                ? SPOTLIGHT_DIM.avatarAlphaScale
+                : 1.0;
           targetMap.set(c.idx, {
             img,
             radius: c.radius,
-            alpha: (dimmed ? SPOTLIGHT_DIM.avatarAlphaScale : 1.0) * c.fade,
+            alpha: dimScale * c.fade,
             z: c.z,
           });
         }
@@ -5750,11 +5845,19 @@ export class NetworkGraphRenderer {
           const c = candidates[cursor];
           const prevAnim = this.avatarAnim.get(c.idx);
           if (!prevAnim || prevAnim.alpha < 0.12) continue;
-          const dimmed = this.nodeHighlights[c.idx] < -0.5 && !isNodeInteracted(c.idx);
+          const hi = this.nodeHighlights[c.idx];
+          const interacted = isNodeInteracted(c.idx);
+          const dimScale = interacted
+            ? 1.0
+            : hi < -1.5
+              ? TOPIC_DIM.avatarAlphaScale
+              : hi < -0.5
+                ? SPOTLIGHT_DIM.avatarAlphaScale
+                : 1.0;
           targetMap.set(c.idx, {
             img: prevAnim.img,
             radius: c.radius,
-            alpha: (dimmed ? SPOTLIGHT_DIM.avatarAlphaScale : 1.0) * c.fade,
+            alpha: dimScale * c.fade,
             z: c.z,
           });
         }
@@ -5804,11 +5907,13 @@ export class NetworkGraphRenderer {
           ? 4
           : idx === this.spotlightIndex
             ? 3
-            : idx === this.selectedIndex
-              ? 2
-              : idx === data.rootIndex
-                ? 1
-                : 0;
+            : this.nodeHighlights[idx] > 2.5
+              ? 2.5
+              : idx === this.selectedIndex
+                ? 2
+                : idx === data.rootIndex
+                  ? 1
+                  : 0;
       toDraw.sort((a, b) => {
         const la = avatarLayer(a.idx);
         const lb = avatarLayer(b.idx);
@@ -5819,7 +5924,7 @@ export class NetworkGraphRenderer {
         const item = toDraw[i];
         avatarDrawnRadius.set(item.idx, item.radius);
         if (
-          this.spotlightIndex >= 0 &&
+          (this.spotlightIndex >= 0 || this.isTopicHighlightActive()) &&
           this.nodeHighlights[item.idx] < -0.5 &&
           !isNodeInteracted(item.idx)
         ) {
@@ -5841,10 +5946,11 @@ export class NetworkGraphRenderer {
         const isHovered = idx === this.hoveredIndex;
         const isSpotlight = idx === this.spotlightIndex;
         const isActiveUser = idx === this.selectedIndex;
+        const isTopicMatch = this.nodeHighlights[idx] > 2.5;
         const isRoot = idx === data.rootIndex;
-        const isGlowing = isSpotlight || isHovered || isActiveUser || isRoot;
+        const isGlowing = isSpotlight || isHovered || isActiveUser || isTopicMatch || isRoot;
         const dimmed = this.nodeHighlights[idx] < -0.5 && !isNodeInteracted(idx);
-        const [cr, cg, cb] = this.nodeColorRgb(idx);
+        const [cr, cg, cb] = isTopicMatch ? [1.0, 0.76, 0.18] : this.nodeColorRgb(idx);
         const r255 = Math.round(cr * 255);
         const g255 = Math.round(cg * 255);
         const b255 = Math.round(cb * 255);
@@ -5935,14 +6041,16 @@ export class NetworkGraphRenderer {
           ctx.strokeStyle =
             isSpotlight || isHovered || isActiveUser
               ? "#ffffff"
-              : liveVis
-                ? liveVis.css
-                : isRoot
-                  ? DISTANCE_PALETTE_CSS[0]
-                  : this.nodeColorCss(idx);
+              : isTopicMatch
+                ? "#fbbf24"
+                : liveVis
+                  ? liveVis.css
+                  : isRoot
+                    ? DISTANCE_PALETTE_CSS[0]
+                    : this.nodeColorCss(idx);
           ctx.lineWidth = isSpotlight
             ? 2.4
-            : isActiveUser
+            : isActiveUser || isTopicMatch
               ? 2.2
               : liveVis
                 ? 2.0
@@ -6067,8 +6175,8 @@ export class NetworkGraphRenderer {
       const spotlightScale =
         this.spotlightIndex >= 0
           ? 0.24
-          : this.topicHighlightIndices && this.topicHighlightIndices.size > 0
-            ? 0.45
+          : this.isTopicHighlightActive()
+            ? TOPIC_DIM.topicBadgeAlphaScale
             : 1.0;
       const boxH = 22;
       const minY = this.width < 768 ? 112 : 66;
