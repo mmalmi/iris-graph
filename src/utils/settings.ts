@@ -29,7 +29,20 @@ export const VALID_GRAPH_LAYOUT_ALGORITHMS = new Set<GraphLayoutAlgorithm>(
 );
 
 export const INFINITE_GRAPH_DISTANCE = 1000;
-export const VALID_GRAPH_DISTANCES = new Set([1, 2, 3, 4, INFINITE_GRAPH_DISTANCE]);
+export const MAX_FINITE_GRAPH_DISTANCE = 10;
+export const VALID_GRAPH_DISTANCES = new Set([
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  INFINITE_GRAPH_DISTANCE,
+]);
 export const INFINITE_GRAPH_NODE_LIMIT = 0;
 export const GRAPH_NODE_LIMIT_OPTIONS = [
   1000,

@@ -260,7 +260,7 @@ export interface VisualSubgraphOptions {
   focusPubKey?: string;
   /** Node-ranking builder strategy (`"ppr"` default, `"bfs"` optional). */
   builder?: VisualGraphBuilderMode;
-  /** Minimum PPR score relative to `directSeed` required at distance >= 3 (default `3e-8`). */
+  /** Optional opt-in minimum PPR score ratio at distance >= 3 (default `0`, ranking-only). */
   pprMinRankRatio?: number;
 }
 
@@ -272,8 +272,9 @@ export interface VisualSubgraphOptions {
 export const DEFAULT_OVERMUTE_THRESHOLD = 3;
 export const DEFAULT_BRIDGE_MIN_OVERMUTED_FOLLOWS = 10;
 export const DEFAULT_BRIDGE_MIN_OVERMUTED_RATIO = 0.1;
-export const DEFAULT_PPR_MIN_RANK_RATIO = 3e-8;
+export const DEFAULT_PPR_MIN_RANK_RATIO = 1e-9;
 export const DEFAULT_PPR_BFS_WARMUP_DISTANCE = 2;
+const PPR_THRESHOLD_REF_DIRECT_COUNT = 200;
 
 export interface VisualSubgraphData {
   nodeCount: number;
@@ -2450,7 +2451,7 @@ export class CompactSocialGraph {
     const pprMinRankRatio =
       options.pprMinRankRatio !== undefined && Number.isFinite(options.pprMinRankRatio)
         ? Math.max(0, options.pprMinRankRatio)
-        : DEFAULT_PPR_MIN_RANK_RATIO;
+        : 0;
     const gateDeepByPpr =
       usePprBuilder &&
       pprMinRankRatio > 0 &&
@@ -2512,9 +2513,9 @@ export class CompactSocialGraph {
       return false;
     };
 
-    // Run Personalized PageRank up front whenever deep hops (>= 3) are present in PPR mode,
-    // so even `Users: ∞` enforces the same `relRank >= pprMinRankRatio` admission gate as
-    // `nostr-social-graph` and never dumps deep Sybil/airdrop swarms onto the canvas.
+    // Run Personalized PageRank up front only when an explicit deep admission gate
+    // (`pprMinRankRatio > 0`) was requested; by default PPR ranks candidates whenever
+    // `nodeLimit` caps the graph without silently dropping longer follow distances.
     const bfsOrder = activeOrder;
     const mutualCountsAll = this.getCachedMutualFriendCounts();
     let pprData = gateDeepByPpr
@@ -2524,10 +2525,18 @@ export class CompactSocialGraph {
       : null;
     let pprScores = pprData?.scores ?? null;
     let pprInvSeed = pprData && pprData.directSeed > 0 ? 1 / pprData.directSeed : 0;
-    const minPprScore =
-      gateDeepByPpr && pprScores !== null && pprInvSeed > 0
-        ? pprData!.directSeed * pprMinRankRatio
-        : 0;
+    let minPprScore = 0;
+    if (gateDeepByPpr && pprScores !== null && pprInvSeed > 0) {
+      const d1Count = activeMaxDist >= 1 ? activeOffsets[2] - activeOffsets[1] : 0;
+      const warmupEnd = Math.min(activeMaxDist, DEFAULT_PPR_BFS_WARMUP_DISTANCE);
+      const warmupCount = warmupEnd >= 1 ? activeOffsets[warmupEnd + 1] - activeOffsets[1] : 0;
+      const effectiveDirectCount = Math.max(
+        d1Count,
+        Math.min(warmupCount, PPR_THRESHOLD_REF_DIRECT_COUNT)
+      );
+      const thresholdSeed = effectiveDirectCount > 0 ? 0.25 / effectiveDirectCount : pprData!.directSeed;
+      minPprScore = thresholdSeed * pprMinRankRatio;
+    }
 
     const userCountByDistance: number[] = [];
     for (let d = 0; d <= activeMaxDist; d++) {

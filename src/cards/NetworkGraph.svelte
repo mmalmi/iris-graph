@@ -52,6 +52,7 @@
     INFINITE_GRAPH_DISTANCE,
     INFINITE_GRAPH_MAX_CLUSTERS,
     INFINITE_GRAPH_NODE_LIMIT,
+    MAX_FINITE_GRAPH_DISTANCE,
     settingsStore,
     VALID_GRAPH_LABEL_MODES,
     VALID_GRAPH_LAYOUT_ALGORITHMS,
@@ -1376,8 +1377,12 @@
   const hideOnMobileSheet = $derived(mobileSheetState !== "closed" ? "hidden md:flex" : "flex");
 
   const availableDegrees = $derived.by(() => {
+    const maxObserved = Math.min(
+      MAX_FINITE_GRAPH_DISTANCE,
+      Math.max(4, meta.userCountByDistance.length - 1)
+    );
     const out: number[] = [];
-    for (let d = 1; d <= 4; d++) {
+    for (let d = 1; d <= maxObserved; d++) {
       if (meta.userCountByDistance.length <= 1 || (meta.userCountByDistance[d] ?? 0) > 0) {
         out.push(d);
       }

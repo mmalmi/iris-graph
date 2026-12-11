@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { SocialGraph, toBinary } from "nostr-social-graph";
-import { CompactSocialGraph } from "../src/worker/compactGraph";
+import { CompactSocialGraph, DEFAULT_PPR_MIN_RANK_RATIO } from "../src/worker/compactGraph";
 import { FastProfileStore } from "../src/worker/profileIndex";
 import { detectCommunities } from "../src/graph/community";
 import {
@@ -412,7 +412,7 @@ describe("CompactSocialGraph CSR engine", () => {
     expect(orphanCount).toBe(0);
   });
 
-  it("gates deep low-PPR airdrop/sybil swarms even when nodeLimit is Infinity", async () => {
+  it("preserves all reachable deeper hops by default and supports opt-in PPR admission gating", async () => {
     const hex = (n: number) => n.toString(16).padStart(64, "0");
     const root = hex(1);
     const d1 = hex(2);
@@ -460,11 +460,23 @@ describe("CompactSocialGraph CSR engine", () => {
     const bytes = await toBinary(sg);
     const g = CompactSocialGraph.fromBinary(root, bytes);
 
+    // By default (no pprMinRankRatio), Users: ∞ + Distance: ∞ shows all visible hops without dropping deep nodes
+    const defaultSub = g.extractVisualSubgraph({
+      maxDistance: 100,
+      nodeLimit: Infinity,
+      builder: "ppr",
+    });
+    const defaultSet = new Set(defaultSub.pubKeys);
+    expect(defaultSet.has(d4Legit)).toBe(true);
+    expect(defaultSet.has(d5Bots[0]!)).toBe(true);
+    expect(defaultSub.userCountByDistance[5]).toBe(d5Bots.length);
+
+    // Explicit opt-in pprMinRankRatio still gates deep low-PPR swarms even when nodeLimit is Infinity
     const pprSub = g.extractVisualSubgraph({
       maxDistance: 100,
       nodeLimit: Infinity,
       builder: "ppr",
-      pprMinRankRatio: 1e-6,
+      pprMinRankRatio: 1e-5,
     });
     const pprSet = new Set(pprSub.pubKeys);
     expect(pprSet.has(d4Legit)).toBe(true);
@@ -472,6 +484,15 @@ describe("CompactSocialGraph CSR engine", () => {
     expect(pprSet.has(d4Bots[0]!)).toBe(false);
     expect(pprSet.has(d5Bots[0]!)).toBe(false);
     expect(pprSub.userCountByDistance[5] ?? 0).toBe(0);
+
+    // With DEFAULT_PPR_MIN_RANK_RATIO (1e-9), low-follow roots still admit deep organic hops
+    const gentleSub = g.extractVisualSubgraph({
+      maxDistance: 100,
+      nodeLimit: Infinity,
+      builder: "ppr",
+      pprMinRankRatio: DEFAULT_PPR_MIN_RANK_RATIO,
+    });
+    expect(new Set(gentleSub.pubKeys).has(d4Legit)).toBe(true);
 
     const bfsSub = g.extractVisualSubgraph({
       maxDistance: 100,

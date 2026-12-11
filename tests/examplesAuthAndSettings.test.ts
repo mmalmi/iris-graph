@@ -349,6 +349,10 @@ describe("examples settings store", () => {
     expect(defaultGraphNodeLimit({ innerWidth: 1440, hardwareConcurrency: 8 })).toBe(100000);
     expect(defaultGraphNodeLimit({ innerWidth: 1440, hardwareConcurrency: 2, deviceMemory: 2 })).toBe(10000);
 
+    // Longer finite distances (5..10) are preserved during normalization
+    expect(normalizeAppSettings({ graphMaxDistance: 6 }).graphMaxDistance).toBe(6);
+    expect(normalizeAppSettings({ graphMaxDistance: 10 }).graphMaxDistance).toBe(10);
+
     // Invalid display values fall back safely during normalization (legacy keys ignored)
     const fallbackNorm = normalizeAppSettings({
       graphMaxDistance: 99,
