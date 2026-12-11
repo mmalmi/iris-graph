@@ -1,5 +1,4 @@
 // Fast deterministic multi-level Louvain community detection for visual subgraphs.
-// Runs in ~3–10ms on 1,000 nodes and ~30–50ms on 15,000 nodes inside the layout worker.
 // Excludes root star edges during clustering so the perspective root doesn't collapse
 // distinct communities into one giant blob, preserves all detected communities without
 // forced consolidation, and records root's weighted neighbor mix across communities.
@@ -85,7 +84,6 @@ export function detectCommunities(
   edgeFlags: Uint8Array,
   rootIndex: number,
   resolution = 1.12,
-  maxClusters = 0,
   onProgress?: (progress: number) => void
 ): CommunityResult {
   const clusterIds = new Uint16Array(nodeCount);
@@ -122,7 +120,11 @@ export function detectCommunities(
   }
 
   const start = new Uint32Array(nodeCount + 1);
-  for (let i = 0; i < nodeCount; i++) start[i + 1] = start[i] + rawDeg[i];
+  const attenuation = new Float64Array(nodeCount);
+  for (let i = 0; i < nodeCount; i++) {
+    start[i + 1] = start[i] + rawDeg[i];
+    attenuation[i] = Math.pow(Math.max(1, rawDeg[i]), -0.18);
+  }
 
   const nbr = new Uint32Array(start[nodeCount]);
   const wArr = new Float32Array(start[nodeCount]);
@@ -137,7 +139,7 @@ export function detectCommunities(
     const isMutual = (edgeFlags[e] & 1) !== 0;
     // Mutual edges carry stronger community signal; gentle hub attenuation prevents
     // global celebrity accounts from merging otherwise distinct clusters.
-    const w = (isMutual ? 2.5 : 1.0) / Math.pow(Math.max(1, rawDeg[u] * rawDeg[v]), 0.18);
+    const w = (isMutual ? 2.5 : 1.0) * attenuation[u] * attenuation[v];
     nbr[cur[u]] = v;
     wArr[cur[u]] = w;
     cur[u]++;
@@ -190,7 +192,8 @@ export function detectCommunities(
       for (let i = 0; i < curN; i++) {
         const s = curStart[i];
         const end = curStart[i + 1];
-        if (s === end) continue;
+        // A vertex already in its only neighbor's community has no other candidate.
+        if (s === end || (s + 1 === end && cOf[i] === cOf[curNbr[s]])) continue;
         const ki = curK[i];
         const origC = cOf[i];
         sigmaTot[origC] -= ki;
@@ -198,23 +201,23 @@ export function detectCommunities(
         let tLen = 0;
         for (let p = s; p < end; p++) {
           const j = curNbr[p];
-          if (j === i) continue;
           const cj = cOf[j];
           if (commW[cj] === 0) touched[tLen++] = cj;
           commW[cj] += curW[p];
         }
 
+        const penalty = resolution * ki * invTwoM;
         let bestC = origC;
-        let bestGain = commW[origC] - resolution * sigmaTot[origC] * ki * invTwoM;
+        let bestGain = commW[origC] - sigmaTot[origC] * penalty;
         for (let t = 0; t < tLen; t++) {
           const c = touched[t];
-          const gain = commW[c] - resolution * sigmaTot[c] * ki * invTwoM;
+          const gain = commW[c] - sigmaTot[c] * penalty;
+          commW[c] = 0;
           if (gain > bestGain + 1e-12 || (Math.abs(gain - bestGain) <= 1e-12 && c < bestC)) {
             bestGain = gain;
             bestC = c;
           }
         }
-        for (let t = 0; t < tLen; t++) commW[touched[t]] = 0;
 
         cOf[i] = bestC;
         sigmaTot[bestC] += ki;
@@ -236,14 +239,14 @@ export function detectCommunities(
       if (remap[c] === -1) remap[c] = nextC++;
       cOf[i] = remap[c];
     }
+    // Save an actual child partition before coarsening. The last partition
+    // itself would give every group just one child, identical to the parent.
+    if (level > 0 && nextC < curN && !fineSubSnapshot) {
+      fineSubSnapshot = nodeToCur.slice();
+      fineSubCount = curN;
+    }
     for (let i = 0; i < nodeCount; i++) {
       nodeToCur[i] = cOf[nodeToCur[i]];
-    }
-    // Capture an intermediate fine hierarchy snapshot (ideally 80–2500 sub-communities)
-    // so even uncapped graphs preserve internal star-forming knots inside each galaxy.
-    if (nextC > 1 && (fineSubSnapshot === null || (nextC >= 60 && nextC <= 2500))) {
-      fineSubSnapshot = nodeToCur.slice();
-      fineSubCount = nextC;
     }
     if (nextC >= curN) break;
 
@@ -288,8 +291,8 @@ export function detectCommunities(
     const accW = new Float64Array(nextC);
     const accTouched = new Int32Array(nextC);
     const nextStart = new Uint32Array(nextC + 1);
-    const nextNbrTmp = new Uint32Array(totalInter);
-    const nextWTmp = new Float32Array(totalInter);
+    // Aggregate each row before writing it. A compacted row can never
+    // overtake the next unread row, so no second edge-sized buffer is needed.
     let outPos = 0;
     for (let c = 0; c < nextC; c++) {
       const rs = rawStart[c];
@@ -302,8 +305,8 @@ export function detectCommunities(
       }
       for (let t = 0; t < tLen; t++) {
         const cj = accTouched[t];
-        nextNbrTmp[outPos] = cj;
-        nextWTmp[outPos] = accW[cj];
+        rawDst[outPos] = cj;
+        rawW[outPos] = accW[cj];
         accW[cj] = 0;
         outPos++;
       }
@@ -312,118 +315,9 @@ export function detectCommunities(
 
     curN = nextC;
     curStart = nextStart;
-    curNbr = outPos === totalInter ? nextNbrTmp : nextNbrTmp.subarray(0, outPos);
-    curW = outPos === totalInter ? nextWTmp : nextWTmp.subarray(0, outPos);
+    curNbr = rawDst.subarray(0, outPos);
+    curW = rawW.subarray(0, outPos);
     curK = nextK;
-  }
-
-  // Optional cap consolidation when maxClusters > 0 (0 = ∞ preserves all Louvain communities).
-  const mergeTarget = new Int32Array(curN);
-  for (let c = 0; c < curN; c++) mergeTarget[c] = c;
-
-  if (maxClusters > 0 && curN > maxClusters) {
-    onProgress?.(0.75);
-    const rawCounts = new Int32Array(curN);
-    for (let i = 0; i < nodeCount; i++) {
-      if (i === rootIndex) continue;
-      if (rawDeg[i] === 0 && hasRootEdge[i] === 1) continue;
-      rawCounts[nodeToCur[i]]++;
-    }
-    const candidates: number[] = [];
-    for (let c = 0; c < curN; c++) {
-      if (rawCounts[c] > 0) candidates.push(c);
-    }
-    candidates.sort((a, b) => rawCounts[b] - rawCounts[a] || a - b);
-    const keepCount = Math.min(maxClusters, candidates.length);
-    const majorSlot = new Int32Array(curN).fill(-1);
-    for (let k = 0; k < keepCount; k++) majorSlot[candidates[k]] = k;
-
-    // Group non-major nodes by their Louvain cluster once in flat CSR so multi-hop consolidation
-    // runs with zero JS Map allocations.
-    const minorCounts = new Uint32Array(curN);
-    let totalMinorNodes = 0;
-    for (let i = 0; i < nodeCount; i++) {
-      if (i === rootIndex) continue;
-      if (rawDeg[i] === 0 && hasRootEdge[i] === 1) continue;
-      const ci = nodeToCur[i];
-      if (majorSlot[ci] === -1) {
-        minorCounts[ci]++;
-        totalMinorNodes++;
-      }
-    }
-    const minorStart = new Uint32Array(curN + 1);
-    for (let c = 0; c < curN; c++) minorStart[c + 1] = minorStart[c] + minorCounts[c];
-    const minorNodes = new Uint32Array(totalMinorNodes);
-    const minorCur = minorStart.slice();
-    for (let i = 0; i < nodeCount; i++) {
-      if (i === rootIndex) continue;
-      if (rawDeg[i] === 0 && hasRootEdge[i] === 1) continue;
-      const ci = nodeToCur[i];
-      if (majorSlot[ci] === -1) {
-        minorNodes[minorCur[ci]++] = i;
-      }
-    }
-
-    const majorW = new Float64Array(keepCount);
-    const touchedMajors = new Int32Array(keepCount);
-    const pendingUpdates = new Int32Array(curN);
-
-    // Up to 3 passes let multi-hop minor communities flow into their strongest coupled major cluster.
-    for (let pass = 0; pass < 3; pass++) {
-      pendingUpdates.fill(-1);
-      let anyUpdated = false;
-      for (let c = 0; c < curN; c++) {
-        if (majorSlot[mergeTarget[c]] !== -1) continue;
-        const ms = minorStart[c];
-        const me = minorStart[c + 1];
-        if (ms === me) continue;
-        let tLen = 0;
-        for (let idx = ms; idx < me; idx++) {
-          const u = minorNodes[idx];
-          const s = start[u];
-          const end = start[u + 1];
-          for (let p = s; p < end; p++) {
-            const cj = mergeTarget[nodeToCur[nbr[p]]];
-            const slot = majorSlot[cj];
-            if (slot === -1) continue;
-            if (majorW[slot] === 0) touchedMajors[tLen++] = slot;
-            majorW[slot] += wArr[p];
-          }
-        }
-        if (tLen === 0) continue;
-        let bestC = c;
-        let bestW = 0;
-        for (let t = 0; t < tLen; t++) {
-          const slot = touchedMajors[t];
-          const cand = candidates[slot];
-          const w = majorW[slot];
-          majorW[slot] = 0;
-          if (w > bestW || (w === bestW && rawCounts[cand] > rawCounts[bestC])) {
-            bestW = w;
-            bestC = cand;
-          }
-        }
-        if (bestC !== c) {
-          pendingUpdates[c] = bestC;
-          anyUpdated = true;
-        }
-      }
-      if (!anyUpdated) break;
-      for (let c = 0; c < curN; c++) {
-        const mapped = pendingUpdates[mergeTarget[c]];
-        if (mapped !== -1) mergeTarget[c] = mapped;
-      }
-    }
-
-    // Fold any remaining disconnected minor components into the smallest kept cluster so maxClusters is strictly honored.
-    if (keepCount > 0) {
-      const fallbackCluster = candidates[keepCount - 1];
-      for (let c = 0; c < curN; c++) {
-        if (majorSlot[mergeTarget[c]] === -1) {
-          mergeTarget[c] = fallbackCluster;
-        }
-      }
-    }
   }
 
   onProgress?.(0.9);
@@ -433,7 +327,7 @@ export function detectCommunities(
   for (let i = 0; i < nodeCount; i++) {
     if (i === rootIndex) continue;
     if (rawDeg[i] === 0 && hasRootEdge[i] === 1) continue;
-    denseCounts[mergeTarget[nodeToCur[i]]]++;
+    denseCounts[nodeToCur[i]]++;
   }
   const ranked: number[] = [];
   for (let c = 0; c < curN; c++) {
@@ -452,7 +346,7 @@ export function detectCommunities(
   for (let i = 0; i < nodeCount; i++) {
     if (i === rootIndex) continue;
     if (rawDeg[i] === 0 && hasRootEdge[i] === 1) continue;
-    const rawC = finalRemap[mergeTarget[nodeToCur[i]]];
+    const rawC = finalRemap[nodeToCur[i]];
     const finalC = rawC < MAX_CLUSTER_SLOTS ? rawC : tailBucket;
     clusterIds[i] = finalC;
     clusterSizes[finalC]++;
@@ -481,15 +375,8 @@ export function detectCommunities(
     }
   }
 
-  // Build dense nested sub-cluster IDs:
-  // - When maxClusters consolidated many Louvain communities, use the pre-consolidation `nodeToCur`
-  //   (every sub-cluster is strictly nested inside its merged parent macro-cluster!).
-  // - Otherwise use the finer intermediate Louvain level snapshot so uncapped clusters keep substructure.
-  const usePreConsolidationSub = maxClusters > 0 && curN > maxClusters;
-  const rawSubSource = usePreConsolidationSub
-    ? nodeToCur
-    : (fineSubSnapshot ?? nodeToCur);
-  const rawSubCap = Math.max(1, usePreConsolidationSub ? curN : (fineSubSnapshot ? fineSubCount : curN));
+  const rawSubSource = fineSubSnapshot ?? nodeToCur;
+  const rawSubCap = fineSubSnapshot ? fineSubCount : curN;
   const subRemap = new Int32Array(rawSubCap).fill(-1);
   const subClusterIds = new Uint32Array(nodeCount);
   let subClusterCount = 0;

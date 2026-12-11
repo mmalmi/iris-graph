@@ -128,26 +128,6 @@ function nextPow2(n: number): number {
   return p;
 }
 
-function gallopLowerBound(arr: Uint32Array, start: number, end: number, target: number): number {
-  if (start >= end || arr[start] >= target) return start;
-  let step = 1;
-  let prev = start;
-  let cur = start + 1;
-  while (cur < end && arr[cur] < target) {
-    prev = cur;
-    step <<= 1;
-    cur = start + step;
-  }
-  let lo = prev + 1;
-  let hi = cur < end ? cur : end - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    if (arr[mid] < target) lo = mid + 1;
-    else hi = mid - 1;
-  }
-  return lo;
-}
-
 function binarySearchRange(arr: Uint32Array, start: number, end: number, target: number): boolean {
   let lo = start;
   let hi = end - 1;
@@ -276,7 +256,14 @@ export const DEFAULT_PPR_MIN_RANK_RATIO = 1e-9;
 export const DEFAULT_PPR_BFS_WARMUP_DISTANCE = 2;
 const PPR_THRESHOLD_REF_DIRECT_COUNT = 200;
 
+/** Unique, directly linked visible pairs for analysis, before the screen edge budget. */
+export interface GraphTopology {
+  edges: Uint32Array;
+  edgeFlags: Uint8Array;
+}
+
 export interface VisualSubgraphData {
+  topology: GraphTopology;
   nodeCount: number;
   edgeCount: number;
   rootIndex: number;
@@ -2887,7 +2874,7 @@ export class CompactSocialGraph {
       }
     };
 
-    // Always include tree-spanning edges from closer rings first so every visible node stays connected!
+    // Reserve room for spanning edges to accounts with a visible follower.
     const hasIncoming = new Uint8Array(nodeCount);
     hasIncoming[0] = 1;
     let connectedCount = 1;
@@ -2915,33 +2902,30 @@ export class CompactSocialGraph {
     const topMut = new Uint8Array(perNodeEdgeCap);
     const topScore = new Float32Array(perNodeEdgeCap);
 
+    // Collect the induced graph in the same pass as the much sparser line
+    // budget. The stamp array tests reciprocity in O(1), including live updates.
+    const capacity = Math.min(
+      nodeCount * (nodeCount - 1) / 2,
+      followingCounts.reduce((sum, count) => sum + count, 0),
+      followerCounts.reduce((sum, count) => sum + count, 0)
+    );
+    const pairs = new Uint32Array(capacity * 2);
+    const flags = new Uint8Array(capacity);
+    const seenFollower = new Int32Array(totalNodes).fill(-1);
+    let pairCount = 0;
+
     // Pass 1: root's edges + spanning parent edges + prioritized mutual/peer community edges.
     const edgeProgressStride = Math.max(1024, nodeCount >> 4);
-    for (let i = 0; i < nodeCount && edgeCount < maxTotalEdges; i++) {
+    for (let i = 0; i < nodeCount; i++) {
       if (onProgress && i > 0 && (i & 1023) === 0 && i % edgeProgressStride === 0) {
         reportProgress("Building edges", 0.42 + 0.46 * (i / nodeCount));
       }
       const uGid = selectedIds[i];
       const uDist = distances[i];
 
-      if (i === 0) {
-        const rootCap = Math.min(nodeCount, 500);
-        let added = 0;
-        const visitRootTarget = (vGid: number) => {
-          if (edgeCount >= maxTotalEdges) return;
-          const vIdx = selectedIdx[vGid];
-          if (vIdx <= 0) return;
-          const isMutual = isFollowingFast(vGid, uGid);
-          const isSpanning = distances[vIdx] === uDist + 1 && hasIncoming[vIdx] === 0;
-          if (!isSpanning && (added >= rootCap || edgeCount + (nodeCount - connectedCount) >= maxTotalEdges)) {
-            return;
-          }
-          if (emitEdge(0, vIdx, uDist, isMutual)) added++;
-        };
-        this.forEachFollowedId(uGid, visitRootTarget);
-        continue;
-      }
-
+      if (!followingCounts[i]) continue;
+      this.forEachFollowerId(uGid, (id) => { seenFollower[id] = i; });
+      let added = 0;
       const cap = perNodeEdgeCap;
       let topCount = 0;
       let cutoff = -1;
@@ -2974,115 +2958,28 @@ export class CompactSocialGraph {
         }
       };
 
-      // Fast L1-sequential path for base CSR nodes without overlay mutations:
-      // Both followTargets[u] and followerSources[u] are strictly sorted ascending,
-      // so checking mutual edges is a sequential two-pointer merge with ZERO random binary searches!
-      if (!hasFollowOverlay && !hasFollowerDeltas && uGid < baseN) {
-        const fs = followOffsets[uGid];
-        const fe = followOffsets[uGid + 1];
-        if (fs === fe) continue;
-        const rs = followerOffsets[uGid];
-        const re = followerOffsets[uGid + 1];
-        const outDeg = fe - fs;
-        const inDeg = re - rs;
+      this.forEachFollowedId(uGid, (vGid) => {
+        const vIdx = selectedIdx[vGid];
+        if (vIdx < 0 || vIdx === i) return;
+        const isMutual = seenFollower[vGid] === i;
+        if (!isMutual || i < vIdx) {
+          pairs[2 * pairCount] = i;
+          pairs[2 * pairCount + 1] = vIdx;
+          flags[pairCount++] = isMutual ? 1 : 0;
+        }
 
-        if (inDeg === 0) {
-          // Node has 0 followers -> zero edges can be mutual! Pure sequential scan.
-          for (let p = fs; p < fe && edgeCount < maxTotalEdges; p++) {
-            const vIdx = selectedIdx[followTargets[p]];
-            if (vIdx === -1 || vIdx === i) continue;
-            if (distances[vIdx] === uDist + 1 && hasIncoming[vIdx] === 0) {
-              emitEdge(i, vIdx, uDist, false);
-            } else {
-              const spec = specificity[vIdx];
-              if (topCount < cap || spec > cutoff) {
-                insertTopCandidate(vIdx, 0, spec);
-              }
-            }
-          }
-        } else if (inDeg <= outDeg * 6) {
-          // Sequential two-pointer merge over followTargets[fs..fe] and followerSources[rs..re]
-          let rp = rs;
-          for (let p = fs; p < fe && edgeCount < maxTotalEdges; p++) {
-            const vGid = followTargets[p];
-            const vIdx = selectedIdx[vGid];
-            if (vIdx === -1 || vIdx === i) continue;
-            const isSpanning = distances[vIdx] === uDist + 1 && hasIncoming[vIdx] === 0;
-            const spec = specificity[vIdx];
-            if (!isSpanning && topCount === cap && 100 + spec <= cutoff) continue;
-
-            if (rp < re && followerSources[rp] < vGid) {
-              rp = gallopLowerBound(followerSources, rp, re, vGid);
-            }
-            const isMutual = rp < re && followerSources[rp] === vGid;
-            if (isSpanning) {
-              emitEdge(i, vIdx, uDist, isMutual);
-            } else {
-              const score = (isMutual ? 100 : 0) + spec;
-              if (topCount < cap || score > cutoff) {
-                insertTopCandidate(vIdx, isMutual ? 1 : 0, score);
-              }
-            }
-          }
+        if (edgeCount >= maxTotalEdges) return;
+        const isSpanning = distances[vIdx] === uDist + 1 && hasIncoming[vIdx] === 0;
+        if (i === 0) {
+          if (!isSpanning && (added >= 500 || edgeCount + nodeCount - connectedCount >= maxTotalEdges)) return;
+          if (emitEdge(i, vIdx, uDist, isMutual)) added++;
+        } else if (isSpanning) {
+          emitEdge(i, vIdx, uDist, isMutual);
         } else {
-          // Celebrity node with huge inDeg >> outDeg: binary-search the smaller of followerSources[u] or followTargets[v]
-          for (let p = fs; p < fe && edgeCount < maxTotalEdges; p++) {
-            const vGid = followTargets[p];
-            const vIdx = selectedIdx[vGid];
-            if (vIdx === -1 || vIdx === i) continue;
-            const isSpanning = distances[vIdx] === uDist + 1 && hasIncoming[vIdx] === 0;
-            const spec = specificity[vIdx];
-            if (!isSpanning && topCount === cap && 100 + spec <= cutoff) continue;
-
-            const vOutDeg = followOffsets[vGid + 1] - followOffsets[vGid];
-            const isMutual =
-              vOutDeg === 0
-                ? false
-                : vOutDeg < inDeg
-                  ? binarySearchRange(followTargets, followOffsets[vGid], followOffsets[vGid + 1], uGid)
-                  : binarySearchRange(followerSources, rs, re, vGid);
-            if (isSpanning) {
-              emitEdge(i, vIdx, uDist, isMutual);
-            } else {
-              const score = (isMutual ? 100 : 0) + spec;
-              if (topCount < cap || score > cutoff) {
-                insertTopCandidate(vIdx, isMutual ? 1 : 0, score);
-              }
-            }
-          }
+          const score = (isMutual ? 100 : 0) + specificity[vIdx];
+          if (topCount < cap || score > cutoff) insertTopCandidate(vIdx, isMutual ? 1 : 0, score);
         }
-      } else {
-        const considerTarget = (vGid: number) => {
-          const vIdx = selectedIdx[vGid];
-          if (vIdx === -1 || vIdx === i) return;
-          const isSpanning = distances[vIdx] === uDist + 1 && hasIncoming[vIdx] === 0;
-          const spec = specificity[vIdx];
-          if (!isSpanning && topCount === cap && 100 + spec <= cutoff) return;
-
-          const isMutual = isFollowingFast(vGid, uGid);
-          if (isSpanning) {
-            emitEdge(i, vIdx, uDist, isMutual);
-            return;
-          }
-          const score = (isMutual ? 100 : 0) + spec;
-          if (topCount < cap || score > cutoff) {
-            insertTopCandidate(vIdx, isMutual ? 1 : 0, score);
-          }
-        };
-
-        const over = hasFollowOverlay ? this.followOverlay.get(uGid) : undefined;
-        if (over !== undefined) {
-          for (let k = 0; k < over.length && edgeCount < maxTotalEdges; k++) {
-            considerTarget(over[k]);
-          }
-        } else if (uGid < baseN) {
-          const fs = followOffsets[uGid];
-          const fe = followOffsets[uGid + 1];
-          for (let p = fs; p < fe && edgeCount < maxTotalEdges; p++) {
-            considerTarget(followTargets[p]);
-          }
-        }
-      }
+      });
 
       for (let k = 0; k < topCount && edgeCount < maxTotalEdges; k++) {
         const vIdx = topV[k];
@@ -3092,11 +2989,8 @@ export class CompactSocialGraph {
       }
     }
 
-    // Pass 2: if any distance > 0 node was left without a visible edge (e.g. "Following 0" leaves
-    // whose direct follower missed the nodeLimit cut), connect it to its closest visible follower
-    // or bounded follower-ancestor (max 2 extra hops, <= 64 nodes) so no artificial orphan ring forms.
-    const orphanAncQueue = new Int32Array(64);
-    const orphanAncHop = new Uint8Array(64);
+    // Add a visible direct follower when possible. A path through an omitted
+    // account is not a direct link between the two remaining endpoints.
     for (let vIdx = 1; vIdx < nodeCount && edgeCount < maxTotalEdges; vIdx++) {
       if (hasIncoming[vIdx]) continue;
       const vGid = selectedIds[vIdx];
@@ -3126,72 +3020,15 @@ export class CompactSocialGraph {
         this.forEachFollowerId(vGid, considerFollower);
       }
 
-      // If all direct followers were pruned by nodeLimit, walk up to 2 bounded ancestor hops
-      // along incoming followers to attach the node to its real reachable ancestor's community.
-      if (bestParent === -1 && distances[vIdx] > 1 && distances[vIdx] < 255) {
-        let qHead = 0;
-        let qTail = 0;
-        const enqueueFollowers = (gid: number, nextHop: number) => {
-          const maxPerNode = 16;
-          let added = 0;
-          const pushCandidate = (fGid: number) => {
-            if (added >= maxPerNode || qTail >= 64) return;
-            if (fGid === vGid) return;
-            const fIdx = selectedIdx[fGid];
-            if (fIdx !== -1 && fIdx !== vIdx) {
-              considerFollower(fGid);
-              return;
-            }
-            // Only expand closer-distance followers so we climb strictly toward visible ancestors.
-            const fDist = fGid < activeDistArr.length ? activeDistArr[fGid] : -1;
-            const curDist = gid < activeDistArr.length ? activeDistArr[gid] : 255;
-            if (fDist < 0 || fDist >= curDist) return;
-            for (let k = 0; k < qTail; k++) {
-              if (orphanAncQueue[k] === fGid) return;
-            }
-            orphanAncQueue[qTail] = fGid;
-            orphanAncHop[qTail] = nextHop;
-            qTail++;
-            added++;
-          };
-          if (!hasFollowerDeltas && gid < baseN) {
-            const fs = followerOffsets[gid];
-            const fe = followerOffsets[gid + 1];
-            for (let p = fs; p < fe && added < maxPerNode && qTail < 64; p++) {
-              pushCandidate(followerSources[p]);
-            }
-          } else {
-            this.forEachFollowerId(gid, pushCandidate);
-          }
-        };
-
-        enqueueFollowers(vGid, 1);
-        let foundAtHop = 0;
-        while (qHead < qTail) {
-          const curGid = orphanAncQueue[qHead];
-          const curHop = orphanAncHop[qHead];
-          qHead++;
-          if (foundAtHop > 0 && curHop > foundAtHop) break;
-          if (curHop <= 2) {
-            enqueueFollowers(curGid, curHop + 1);
-            if (bestParent !== -1 && foundAtHop === 0) {
-              foundAtHop = curHop;
-            }
-          }
-        }
-      }
-
       if (bestParent !== -1) {
-        edgesBuf[edgeCount * 2] = bestParent;
-        edgesBuf[edgeCount * 2 + 1] = vIdx;
-        edgeDistBuf[edgeCount] = bestDist;
-        edgeFlagBuf[edgeCount] = isFollowingFast(vGid, selectedIds[bestParent]) ? 1 : 0;
-        edgeCount++;
-        hasIncoming[vIdx] = 1;
-        connectedCount++;
+        emitEdge(bestParent, vIdx, bestDist, isFollowingFast(vGid, selectedIds[bestParent]));
       }
     }
 
+    const topology = {
+      edges: pairs.subarray(0, pairCount * 2),
+      edgeFlags: flags.subarray(0, pairCount),
+    };
     this.lastVisualSelectedIdx = selectedIdx;
     reportProgress("Building edges", 1, true);
 
@@ -3199,6 +3036,7 @@ export class CompactSocialGraph {
       nodeCount,
       edgeCount,
       rootIndex: 0,
+      topology,
       focusIndex: focusGraphId !== -1 ? selectedIdx[focusGraphId] : -1,
       pubKeys,
       overmutedPubKeys: includeOvermuted ? [] : this.getOvermutedPubKeys(),

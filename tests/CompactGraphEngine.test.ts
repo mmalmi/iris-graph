@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { SocialGraph, toBinary } from "nostr-social-graph";
 import { CompactSocialGraph, DEFAULT_PPR_MIN_RANK_RATIO } from "../src/worker/compactGraph";
 import { FastProfileStore } from "../src/worker/profileIndex";
+import { communityBridges } from "../src/graph/bridges";
 import { detectCommunities } from "../src/graph/community";
 import {
   DEFAULT_SPOTLIGHT_FILTER,
@@ -90,6 +91,34 @@ describe("CompactSocialGraph CSR engine", () => {
     expect(sub.rootIndex).toBe(0);
     expect(sub.pubKeys).not.toContain(d);
     expect(sub.overmutedPubKeys).toContain(d);
+
+    // Updating an overlay to a mutual follow changes the flag, not the pair count.
+    g.applyEvent({ kind: 3, pubkey: b, created_at: 103, tags: [["p", a], ["p", c], ["p", d]] });
+    for (const graph of [g, CompactSocialGraph.fromBinary(a, g.toBinaryV5())]) {
+      const { pubKeys, topology } = graph.extractVisualSubgraph({ maxDistance: 2, nodeLimit: 50 });
+      const pairs = Array.from(topology.edgeFlags, (flag, i) =>
+        [pubKeys[topology.edges[i * 2]], pubKeys[topology.edges[i * 2 + 1]], flag]
+      );
+      expect(pairs).toHaveLength(3);
+      expect(pairs).toEqual(expect.arrayContaining([[a, b, 1], [a, c, 0], [b, c, 0]]));
+    }
+  });
+
+  it("counts only cross-group pairs and shows a real example in the correct direction", () => {
+    const ids = new Uint16Array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]);
+    const sizes = new Uint32Array([4, 4, 4]);
+    const topology = {
+      edges: new Uint32Array([0, 1, 0, 4, 5, 2, 1, 6, 8, 1, 8, 2, 9, 3, 10, 4]),
+      edgeFlags: new Uint8Array([1, 0, 1, 0, 0, 0, 0, 1]),
+    };
+    const bridges = communityBridges(topology, ids, sizes, sizes.length);
+    expect(bridges).toHaveLength(2);
+    expect(bridges.find((link) => link.b === 1)).toMatchObject({
+      a: 0, pairs: 3, mutual: 1, source: 5, target: 2,
+    });
+    const direct = bridges.find((link) => link.b === 2)!;
+    expect(direct).toMatchObject({ a: 0, pairs: 3, mutual: 0 });
+    expect([[8, 1], [8, 2], [9, 3]]).toContainEqual([direct.source, direct.target]);
   });
 
   it("indexes and ranks profiles accurately with FastProfileStore", () => {
@@ -122,7 +151,7 @@ describe("CompactSocialGraph CSR engine", () => {
     );
     const g = CompactSocialGraph.fromBinary(DEFAULT_ROOT, expandedBytes);
     const sub = g.extractVisualSubgraph({ maxDistance: 2, nodeLimit: 1000 });
-    const comm = detectCommunities(sub.nodeCount, sub.edges, sub.edgeFlags, sub.rootIndex);
+    const comm = detectCommunities(sub.nodeCount, sub.topology.edges, sub.topology.edgeFlags, sub.rootIndex);
 
     expect(comm.clusterIds.length).toBe(sub.nodeCount);
     expect(comm.clusterCount).toBeGreaterThanOrEqual(4);
@@ -143,33 +172,19 @@ describe("CompactSocialGraph CSR engine", () => {
 
     // Larger subgraphs preserve >10 genuine Louvain communities without forced 10-cluster consolidation
     const sub5k = g.extractVisualSubgraph({ maxDistance: 3, nodeLimit: 5000 });
-    const comm5k = detectCommunities(sub5k.nodeCount, sub5k.edges, sub5k.edgeFlags, sub5k.rootIndex);
+    const comm5k = detectCommunities(sub5k.nodeCount, sub5k.topology.edges, sub5k.topology.edgeFlags, sub5k.rootIndex);
     const largeCommunities = Array.from(comm5k.clusterSizes).filter((sz) => sz >= 20).length;
     expect(largeCommunities).toBeGreaterThan(10);
     expect(comm5k.clusterIds[sub5k.rootIndex]).toBe(comm5k.rootClusterIds[0]);
 
-    // Optional maxClusters cap consolidates smaller communities cleanly into top-K while keeping root shares valid
-    const capped10 = detectCommunities(
-      sub5k.nodeCount,
-      sub5k.edges,
-      sub5k.edgeFlags,
-      sub5k.rootIndex,
-      1.12,
-      10
-    );
-    expect(capped10.clusterCount).toBeLessThanOrEqual(10);
-    expect(capped10.clusterCount).toBeGreaterThanOrEqual(6);
-    expect(capped10.clusterIds[sub5k.rootIndex]).toBe(capped10.rootClusterIds[0]);
-    expect(capped10.rootClusterShares.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 4);
-
-    // Pre-consolidation fine Louvain sub-clusters are preserved and strictly nested inside macro-clusters
-    expect(capped10.subClusterIds.length).toBe(sub5k.nodeCount);
-    expect(capped10.subClusterCount).toBeGreaterThan(capped10.clusterCount);
-    const subParent = new Int32Array(capped10.subClusterCount).fill(-1);
+    // A previous Louvain level is available for detail without imposing a cluster count.
+    expect(comm5k.subClusterIds.length).toBe(sub5k.nodeCount);
+    expect(comm5k.subClusterCount).toBeGreaterThan(comm5k.clusterCount);
+    const subParent = new Int32Array(comm5k.subClusterCount).fill(-1);
     for (let i = 0; i < sub5k.nodeCount; i++) {
-      const sc = capped10.subClusterIds[i];
-      const mc = capped10.clusterIds[i];
-      expect(sc).toBeLessThan(capped10.subClusterCount);
+      const sc = comm5k.subClusterIds[i];
+      const mc = comm5k.clusterIds[i];
+      expect(sc).toBeLessThan(comm5k.subClusterCount);
       if (subParent[sc] === -1) subParent[sc] = mc;
       else expect(subParent[sc]).toBe(mc);
     }
@@ -373,14 +388,13 @@ describe("CompactSocialGraph CSR engine", () => {
     const commProgress: number[] = [];
     const comm = detectCommunities(
       subPpr.nodeCount,
-      subPpr.edges,
-      subPpr.edgeFlags,
+      subPpr.topology.edges,
+      subPpr.topology.edgeFlags,
       subPpr.rootIndex,
       1.12,
-      25,
       (p) => commProgress.push(p)
     );
-    expect(comm.clusterCount).toBeLessThanOrEqual(25);
+    expect(comm.clusterCount).toBeGreaterThan(1);
     expect(commProgress.length).toBeGreaterThanOrEqual(2);
     expect(commProgress[commProgress.length - 1]).toBe(1);
     for (let i = 1; i < commProgress.length; i++) {
@@ -391,25 +405,28 @@ describe("CompactSocialGraph CSR engine", () => {
     expect(subBfs.nodeCount).toBe(5000);
   });
 
-  it("attaches Following-0 leaves to visible followers/ancestors without leaving 0-edge orphans", () => {
+  it("keeps visible direct connections even for leaves and never draws a shortcut through a hidden account", () => {
     const expandedBytes = new Uint8Array(
       fs.readFileSync(path.join(tsRoot, "public/social-graph-expanded.bin"))
     );
     const g = CompactSocialGraph.fromBinary(DEFAULT_ROOT, expandedBytes);
     const sub = g.extractVisualSubgraph({ maxDistance: 1000, nodeLimit: 25_000 });
-    const deg = new Uint32Array(sub.nodeCount);
+    const { nodeCount, edges, topology, pubKeys } = sub;
+    expect(topology.edgeFlags.length).toBeGreaterThan(sub.edgeCount);
+    const connected = new Uint8Array(nodeCount);
+    const drawn = new Uint8Array(nodeCount);
+    for (let i = 0; i < topology.edges.length; i++) connected[topology.edges[i]] = 1;
+    let invalid = 0;
     for (let e = 0; e < sub.edgeCount; e++) {
-      deg[sub.edges[e * 2]]++;
-      deg[sub.edges[e * 2 + 1]]++;
+      const u = edges[e * 2], v = edges[e * 2 + 1];
+      drawn[u] = drawn[v] = 1;
+      if (!g.isFollowing(pubKeys[u], pubKeys[v])) invalid++;
     }
-    let zeroFollowCount = 0;
-    let orphanCount = 0;
-    for (let i = 1; i < sub.nodeCount; i++) {
-      if (sub.followingCounts[i] === 0) zeroFollowCount++;
-      if (deg[i] === 0) orphanCount++;
-    }
-    expect(zeroFollowCount).toBeGreaterThan(0);
-    expect(orphanCount).toBe(0);
+    expect(invalid).toBe(0);
+    expect(sub.followingCounts.some((n, i) => n === 0 && drawn[i] === 1)).toBe(true);
+    // A selected person may have no remaining neighbors when their only
+    // follower is outside the view. Everyone else should still have a line.
+    expect(drawn.every((v, i) => v === connected[i])).toBe(true);
   });
 
   it("enforces gentle 1e-9 PPR admission by default without a distance cap and supports raw BFS opt-out", async () => {

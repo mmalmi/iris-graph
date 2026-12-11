@@ -29,7 +29,7 @@ export const DEFAULT_PERF_BUDGETS = {
   maxHardwareDragDtP95Ms: 22.0,
   maxBootLongTaskTotalMs: 260,
 
-  // Memory & DOM budgets (100k graph + Clusters:∞ + card open/close cycle)
+  // Memory & DOM budgets (100k graph + automatic communities + card open/close cycle)
   maxPeakJsHeapMB: 120,
   maxPostGcJsHeapMB: 90,
   maxLiveDomNodes: 800,
@@ -187,6 +187,7 @@ export function evaluatePerfReport(report, budgets = DEFAULT_PERF_BUDGETS) {
   const r = report.runtime;
   const hardwareGl = !isSoftwareWebGLRenderer(r.glRenderer);
 
+  checkMax('boot.communityRuns', r.boot.communityRuns, 1);
   checkMax('boot.longTaskTotalMs', r.boot.longTaskTotalMs, budgets.maxBootLongTaskTotalMs, 'ms');
   checkMax('idle.jsAvgMs', r.idle.jsAvgMs, budgets.maxIdleJsAvgMs, 'ms');
   checkMax('idle.shadowBlurPerFrame', r.idle.shadowBlurPerFrame, budgets.maxShadowBlurDrawsPerFrame);
@@ -342,14 +343,6 @@ function startMockRelay() {
   });
 }
 
-async function selectDropdownOption(page, ariaLabel, optionName) {
-  await page.getByRole('button', { name: ariaLabel }).click();
-  await page
-    .getByRole('listbox', { name: ariaLabel })
-    .getByRole('option', { name: optionName, exact: true })
-    .click();
-}
-
 async function continuousDrag(page, durationMs, cx = 720, cy = 450, radius = 110) {
   await page.mouse.move(cx + radius, cy);
   await page.mouse.down();
@@ -441,7 +434,6 @@ async function runBrowserAudit(distDir) {
             refreshProfiles: false,
             relayGraphUpdates: false,
             graphLabelMode: 'topics',
-            graphMaxClusters: 25,
             liveEnabled: true,
           }),
         );
@@ -449,6 +441,20 @@ async function runBrowserAudit(distDir) {
         // ignore
       }
 
+      // A settled graph is the first usable map. Measure it independently of
+      // topic fetches, and catch accidental re-clustering on camera changes.
+      const layout = window.__layoutPerf = { settledMs: 0, communityRuns: 0 };
+      window.Worker = class extends Worker {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('message', ({ data }) => {
+            if (data?.type === 'clusters') layout.communityRuns++;
+            if (data?.type === 'positions' && data.settled && !layout.settledMs) {
+              layout.settledMs = Math.round(performance.now());
+            }
+          });
+        }
+      };
       const st = {
         dts: [],
         jsTimes: [],
@@ -543,13 +549,13 @@ async function runBrowserAudit(distDir) {
     await page.waitForFunction(
       () => {
         const txt = document.body?.innerText || '';
-        return txt.includes('stars') && txt.includes('clusters');
+        return window.__layoutPerf.settledMs > 0 && txt.includes('stars') && txt.includes('clusters');
       },
       null,
       { timeout: 45_000 },
     );
-    await page.waitForTimeout(1500);
     const bootMs = Date.now() - bootStart;
+    await page.waitForTimeout(700);
     const bootSnap = await page.evaluate(() => window.__gateSnap());
     const bootLongTaskTotalMs = bootSnap.longTasks.reduce((a, b) => a + b, 0);
     let peakHeapMB = (await readMemoryMetrics(cdp)).jsHeapUsedMB;
@@ -563,7 +569,7 @@ async function runBrowserAudit(distDir) {
 
     const drags = {};
 
-    // 3. 2D Overview pan drag (Clusters: 25, Topics ON)
+    // 3. 2D Overview pan drag (Automatic communities, Topics ON)
     mockRelay.resetWindow();
     await page.evaluate(() => window.__gateReset());
     await continuousDrag(page, 2000, 720, 450, 100);
@@ -572,8 +578,7 @@ async function runBrowserAudit(distDir) {
       wsReqs: mockRelay.getWindowReqs(),
     };
 
-    // 4. 2D Clusters:∞ zoomed-in pan drag (verifies debounced topic scan stays quiet mid-drag)
-    await selectDropdownOption(page, 'Maximum clusters', '∞');
+    // 4. 2D automatic communities zoomed-in pan drag (verifies debounced topic scan stays quiet mid-drag)
     await page.waitForTimeout(1200);
     for (let i = 0; i < 4; i++) {
       await page.getByLabel('Zoom in').click();
@@ -584,12 +589,12 @@ async function runBrowserAudit(distDir) {
     mockRelay.resetWindow();
     await page.evaluate(() => window.__gateReset());
     await continuousDrag(page, 2000, 720, 450, 140);
-    drags.infiniteClusters2D = {
+    drags.detail2D = {
       ...(await page.evaluate(() => window.__gateSnap())),
       wsReqs: mockRelay.getWindowReqs(),
     };
 
-    // 5. 3D Clusters:∞ orbit drag
+    // 5. 3D automatic communities orbit drag
     await page.getByLabel('Fit graph to view').click();
     await page.waitForTimeout(300);
     await page.getByRole('checkbox', { name: /3D/i }).click();
@@ -597,7 +602,7 @@ async function runBrowserAudit(distDir) {
     mockRelay.resetWindow();
     await page.evaluate(() => window.__gateReset());
     await continuousDrag(page, 2000, 720, 450, 120);
-    drags.infiniteClusters3D = {
+    drags.orbit3D = {
       ...(await page.evaluate(() => window.__gateSnap())),
       wsReqs: mockRelay.getWindowReqs(),
     };
@@ -627,6 +632,7 @@ async function runBrowserAudit(distDir) {
       glRenderer: bootSnap.glRenderer,
       boot: {
         bootMs,
+        ...(await page.evaluate(() => window.__layoutPerf)),
         longTasks: bootSnap.longTasks,
         longTaskTotalMs: bootLongTaskTotalMs,
       },
@@ -696,7 +702,7 @@ async function main() {
       )
       .join(' ');
     console.log(
-      `[perf-gate] ${verdict.ok ? 'PASS' : 'FAIL'} (${hwTag}) | ${distSummary} | bootLT=${runtime.boot.longTaskTotalMs}ms idleJS=${runtime.idle.jsAvgMs}ms | ${dragSummary} | heap=${runtime.memory.peakJsHeapMB}MB(gc=${runtime.memory.postGcJsHeapMB}MB) dom=${runtime.memory.liveDomNodes}(+${runtime.memory.domLeakDelta},cdp=${runtime.memory.cdpNodesPre}->${runtime.memory.cdpNodesPost}) | http=${fmtMB(runtime.bandwidth.httpTransferBytes)} wsReqs=${runtime.bandwidth.totalWsReqs}`,
+      `[perf-gate] ${verdict.ok ? 'PASS' : 'FAIL'} (${hwTag}) | ${distSummary} | settled=${runtime.boot.settledMs}ms bootLT=${runtime.boot.longTaskTotalMs}ms idleJS=${runtime.idle.jsAvgMs}ms | ${dragSummary} | heap=${runtime.memory.peakJsHeapMB}MB(gc=${runtime.memory.postGcJsHeapMB}MB) dom=${runtime.memory.liveDomNodes}(+${runtime.memory.domLeakDelta},cdp=${runtime.memory.cdpNodesPre}->${runtime.memory.cdpNodesPost}) | http=${fmtMB(runtime.bandwidth.httpTransferBytes)} wsReqs=${runtime.bandwidth.totalWsReqs}`,
     );
   }
   console.log(`[perf-gate] report: ${opts.reportPath}`);

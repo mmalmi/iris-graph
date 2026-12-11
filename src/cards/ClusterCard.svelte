@@ -12,6 +12,7 @@
   }
 
   export interface ClusterCardSummary {
+    parentLabel?: string;
     id: number;
     title: string;
     size: number;
@@ -253,6 +254,14 @@
     data-testid="cluster-scroll-body"
     class="flex-1 min-h-0 overflow-y-auto overscroll-contain [overflow-anchor:auto] px-3.5 py-2.5 space-y-3"
   >
+    {#if displaySummary.parentLabel}
+      <div class="truncate text-xs text-slate-300">Subgroup of {displaySummary.parentLabel}</div>
+    {/if}
+    {#if displaySummary.topic?.sampledAuthors}
+      <div class="text-[11px] text-slate-400">
+        Sample of {displaySummary.topic.sampledAuthors} authors · {displaySummary.topic.sampledPosts} posts
+      </div>
+    {/if}
     {#if displaySummary.topic?.languageBreakdown?.length}
       <div class="flex flex-wrap gap-1.5">
         {#each displaySummary.topic.languageBreakdown.slice(0, 4) as lang}

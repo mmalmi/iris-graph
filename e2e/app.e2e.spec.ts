@@ -1126,7 +1126,7 @@ test.describe("iris-graph web app E2E", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("Clusters selector stays visible in Distance color mode and incremental patch keeps pinned nodes stationary", async ({
+  test("Automatic grouping persists in Distance color mode and incremental patch keeps pinned nodes stationary", async ({
     browser,
   }) => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -1141,8 +1141,9 @@ test.describe("iris-graph web app E2E", () => {
       let lastPatchMask: Uint8Array | null = null;
       let graphWorkerRef: Worker | null = null;
       let sampleFollows: string[] = [];
+      const partitions: number[] = [];
       (window as unknown as Record<string, unknown>).__patchStability = {
-        patches,
+        patches, partitions,
         triggerRootPatch: () => {
           if (!graphWorkerRef || sampleFollows.length < 2) return false;
           const tags = sampleFollows.slice(1).map((pk) => ["p", pk]);
@@ -1199,6 +1200,7 @@ test.describe("iris-graph web app E2E", () => {
           }) as typeof w.postMessage;
           w.addEventListener("message", (ev: MessageEvent) => {
             const d = ev.data as { type?: string; positions?: Float32Array } | null;
+            if (d?.type === "clusters") partitions.push(ev.data.clusterIds.length);
             if (d?.type === "positions" && d.positions) {
               lastPositions = new Float32Array(d.positions);
               if (lastPatchSeed && lastPatchMask && lastPositions.length === lastPatchSeed.length) {
@@ -1238,12 +1240,13 @@ test.describe("iris-graph web app E2E", () => {
     );
     await page.waitForTimeout(1_000);
 
-    // 1. Clusters selector is visible in Clusters mode AND stays visible after switching Color to Distance.
-    const clustersBtn = page.getByRole("button", { name: "Maximum clusters" });
-    await expect(clustersBtn).toBeVisible();
+    await expect(page.getByRole("button", { name: "Maximum clusters" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Layout algorithm" })).toHaveCount(0);
+    const count = (await page.locator("body").innerText()).match(/(\d+) clusters/)?.[1];
+    expect(Number(count)).toBeGreaterThan(1);
     await page.getByRole("button", { name: "Color mode" }).click();
     await page.getByRole("option", { name: "Distance" }).click();
-    await expect(clustersBtn).toBeVisible();
+    await expect(page.getByText(new RegExp(count + " clusters"))).toBeVisible();
 
     // 2. Trigger an incremental root patch and verify every pinned existing node moves 0.000px.
     const triggered = await page.evaluate(() =>
@@ -1280,8 +1283,79 @@ test.describe("iris-graph web app E2E", () => {
     expect(patches[0].pinnedCount).toBeGreaterThan(1000);
     expect(patches[0].maxPinnedDrift).toBe(0);
 
+    // Explicit filters must recompute even when enough users overlap to allow a live patch.
+    const partitions = () => page.evaluate(() =>
+      (window as unknown as { __patchStability: { partitions: number[] } }).__patchStability.partitions
+    );
+    const initial = await partitions();
+    const next = initial.at(-1) === 50_000 ? 100_000 : 50_000;
+    await page.getByRole("button", { name: "Node render limit" }).click();
+    await page.getByRole("option", { name: `${next / 1000}k`, exact: true }).click();
+    await expect.poll(partitions, { timeout: 10_000 }).toEqual([...initial, next]);
+
     await context.close();
     expect(pageErrors).toEqual([]);
+  });
+
+  test("opens a real pair from a bridge and a smaller community on zoom", async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    await context.routeWebSocket(/.*/, (socket) => socket.close());
+    await context.route("**/*", (route) =>
+      route.request().url().startsWith(baseUrl) ? route.continue() : route.abort()
+    );
+    const page = await context.newPage();
+
+    // Observe real canvas geometry so the test works with different partitions
+    // and snapshot sizes, without hard-coding the location of a particular user.
+    type Point = { x: number; y: number };
+    type MapView = Window & { filament?: Point; subgroup?: Point };
+    await page.addInitScript(() => {
+      localStorage.setItem("iris.graph.settings.v1", JSON.stringify({
+        graphNodeLimit: 100_000, liveEnabled: false, liveFeedOpen: false,
+        useHashtreeIndex: false, enableP2P: false, refreshProfiles: false, relayGraphUpdates: false,
+      }));
+      const view = window as MapView;
+      const ctx = CanvasRenderingContext2D.prototype;
+      const gradient = ctx.createLinearGradient;
+      let longest = 0;
+      ctx.createLinearGradient = function (x, y, u, v) {
+        const length = Math.hypot(x - u, y - v);
+        if (this.globalCompositeOperation === "lighter" && length > longest && !view.subgroup) {
+          longest = length;
+          view.filament = { x: (x + u) / 2, y: (y + v) / 2 };
+        }
+        return gradient.call(this, x, y, u, v);
+      };
+      const text = ctx.fillText;
+      ctx.fillText = function (label, x, y, maxWidth) {
+        if (/ · [0-9,]+$/.test(label) && x > 100 && x < innerWidth - 150 && y > 115 && y < innerHeight - 100) {
+          view.subgroup = { x: x + 5, y };
+        }
+        text.call(this, label, x, y, maxWidth);
+      };
+    });
+
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    const mid = await (await page.waitForFunction(() => (window as MapView).filament!)).jsonValue();
+    await page.mouse.move(mid.x, mid.y);
+    const bridge = page.getByTestId("community-bridge");
+    await expect(bridge).toContainText(/linked pairs.*mutual/);
+    await page.mouse.click(mid.x, mid.y);
+    await expect(bridge.getByRole("button", { name: "Close bridge" })).toBeVisible();
+    await bridge.getByRole("button").nth(1).click();
+    await page.getByRole("button", { name: "Close profile" }).click();
+
+    for (let i = 0; i < 4; i++) await page.getByLabel("Zoom in").click();
+    const tooltip = page.getByTestId("cluster-hover-preview");
+    await expect(async () => {
+      const p = await page.evaluate(() => (window as MapView).subgroup);
+      expect(p).toBeDefined();
+      await page.mouse.move(p!.x, p!.y);
+      await expect(tooltip).toContainText("Subgroup of", { timeout: 500 });
+    }).toPass({ timeout: 8000 });
+    await tooltip.click({ position: { x: 25, y: 30 }, timeout: 3000 });
+    await expect(page.getByTestId("cluster-topic-card")).toContainText("Subgroup of");
+    await context.close();
   });
 
   test("defaults cluster labels to Topics and unifies Topic/Cluster cards into the main card/sheet with Back history", async ({

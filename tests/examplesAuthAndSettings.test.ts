@@ -10,14 +10,9 @@ import {
   resolvePostSignInViewAs,
 } from "../src/utils/auth";
 import {
-  DEFAULT_GRAPH_LAYOUT_ALGORITHM,
-  DEFAULT_GRAPH_MAX_CLUSTERS,
   DEFAULT_GRAPH_RELAYS,
   defaultGraphNodeLimit,
-  GRAPH_LAYOUT_ALGORITHM_OPTIONS,
-  GRAPH_MAX_CLUSTERS_OPTIONS,
   INFINITE_GRAPH_DISTANCE,
-  INFINITE_GRAPH_MAX_CLUSTERS,
   INFINITE_GRAPH_NODE_LIMIT,
   normalizeAppSettings,
   normalizeRelayUrl,
@@ -290,8 +285,6 @@ describe("examples settings store", () => {
     expect(settingsStore.getState().graphLabelMode).toBe("topics");
     expect(settingsStore.getState().graphMaxDistance).toBe(INFINITE_GRAPH_DISTANCE);
     expect(settingsStore.getState().graphNodeLimit).toBeNull();
-    expect(settingsStore.getState().graphMaxClusters).toBe(DEFAULT_GRAPH_MAX_CLUSTERS);
-    expect(settingsStore.getState().graphLayoutAlgorithm).toBe("natural");
     expect(settingsStore.getState().graphColorMode).toBe("clusters");
     expect(settingsStore.getState().graphIs3D).toBe(false);
     expect(settingsStore.getState().graph3DFlyMode).toBe(false);
@@ -306,7 +299,6 @@ describe("examples settings store", () => {
       graphLabelMode: "users",
       graphMaxDistance: 2,
       graphNodeLimit: 10000,
-      graphMaxClusters: 50,
       graphColorMode: "distance",
       graphIs3D: true,
       graph3DFlyMode: true,
@@ -321,7 +313,6 @@ describe("examples settings store", () => {
       graphLabelMode: "users",
       graphMaxDistance: 2,
       graphNodeLimit: 10000,
-      graphMaxClusters: 50,
       graphColorMode: "distance",
       graphIs3D: true,
       graph3DFlyMode: true,
@@ -332,14 +323,6 @@ describe("examples settings store", () => {
     // Compact node limit ladder (1k, 10k, 50k, 100k, 500k, ∞) & device-aware defaults
     for (const limit of [1000, 10000, 50000, 100000, 500000, INFINITE_GRAPH_NODE_LIMIT]) {
       expect(normalizeAppSettings({ graphNodeLimit: limit }).graphNodeLimit).toBe(limit);
-    }
-    for (const maxClusters of GRAPH_MAX_CLUSTERS_OPTIONS) {
-      expect(normalizeAppSettings({ graphMaxClusters: maxClusters }).graphMaxClusters).toBe(
-        maxClusters
-      );
-    }
-    for (const algo of GRAPH_LAYOUT_ALGORITHM_OPTIONS) {
-      expect(normalizeAppSettings({ graphLayoutAlgorithm: algo }).graphLayoutAlgorithm).toBe(algo);
     }
     expect(defaultGraphNodeLimit({ innerWidth: 390, hardwareConcurrency: 4, deviceMemory: 4 })).toBe(10000);
     expect(defaultGraphNodeLimit({ innerWidth: 390, hardwareConcurrency: 6 })).toBe(50000);
@@ -358,15 +341,15 @@ describe("examples settings store", () => {
       graphMaxDistance: 99,
       graphNodeLimit: 777,
       graphMaxClusters: 42,
-      graphLayoutAlgorithm: "invalid" as unknown as "spiral",
+      graphLayoutAlgorithm: "spiral",
       graphDirection: "mutual",
       graphColorMode: "invalid" as unknown as "clusters",
     } as Record<string, unknown>);
     expect(fallbackNorm.graphMaxDistance).toBe(INFINITE_GRAPH_DISTANCE);
     expect(fallbackNorm.graphNodeLimit).toBeNull();
-    expect(fallbackNorm.graphMaxClusters).toBe(DEFAULT_GRAPH_MAX_CLUSTERS);
-    expect(fallbackNorm.graphLayoutAlgorithm).toBe(DEFAULT_GRAPH_LAYOUT_ALGORITHM);
     expect(fallbackNorm.graphColorMode).toBe("clusters");
+    expect(fallbackNorm).not.toHaveProperty("graphMaxClusters");
+    expect(fallbackNorm).not.toHaveProperty("graphLayoutAlgorithm");
     expect("graphDirection" in fallbackNorm).toBe(false);
 
     settingsStore.addRelay("relay.custom.test");

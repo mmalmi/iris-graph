@@ -1100,15 +1100,14 @@ describe("spotlight background dimming & graph stability invariants", () => {
     expect(computeClusterTopicBadgeAlpha(clearSide, [front, occludedBack, clearSide], opts3D)).toBeGreaterThan(0.8);
   });
 
-  it("keeps Clusters selector visible regardless of Color mode and avoids non-root layoutVersion bumps in ProfileCard", () => {
+  it("uses automatic grouping and avoids non-root layoutVersion bumps in ProfileCard", () => {
     const examplesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "src");
     const networkGraphSrc = fs.readFileSync(path.join(examplesDir, "cards", "NetworkGraph.svelte"), "utf8");
     const profileCardSrc = fs.readFileSync(path.join(examplesDir, "cards", "ProfileCard.svelte"), "utf8");
     const layoutWorkerSrc = fs.readFileSync(path.join(examplesDir, "graph", "layoutWorker.ts"), "utf8");
 
-    // Clusters selector must not be hidden when switching Color to Distance
-    expect(networkGraphSrc).toContain('ariaLabel="Maximum clusters"');
-    expect(networkGraphSrc).not.toMatch(/\{#if\s+colorMode\s*===\s*"clusters"\}\s*<GlassSelect[^>]*ariaLabel="Maximum clusters"/s);
+    expect(networkGraphSrc).not.toContain('ariaLabel="Maximum clusters"');
+    expect(networkGraphSrc).not.toContain('ariaLabel="Layout algorithm"');
 
     // ProfileCard relay list refreshes must only pass refreshLayout when affecting the active root
     expect(profileCardSrc).not.toContain("applyEvents([event], true)");

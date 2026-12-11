@@ -9,6 +9,7 @@ import { formatDisplayName, hasRealDisplayName } from "../utils/coolName";
 import { deterministicShuffleUint32InPlace } from "../utils/seededShuffle";
 import { getSocialDistanceIndicator, type SocialDistanceIndicator } from "../ui/badge";
 import { AvatarCache, type CachedAvatarSprite } from "./avatarCache";
+import type { CommunityBridge } from "./bridges";
 import { computeRootClusterShares } from "./community";
 import { buildPainterDrawOrder, sortEdgesByImportance } from "./graphPrep";
 import {
@@ -89,6 +90,7 @@ export interface SpotlightSummary {
 }
 
 export interface ClusterSummary {
+  parentId?: number;
   id: number;
   size: number;
   label: string;
@@ -1311,7 +1313,15 @@ export interface LiveLabelEventRef {
   event?: unknown;
 }
 
+export interface BridgePreview {
+  link: CommunityBridge;
+  x: number;
+  y: number;
+  pinned: boolean;
+}
+
 export interface RendererCallbacks {
+  onBridge?: (preview: BridgePreview | null) => void;
   onHoverNode?: (
     index: number,
     screenX: number,
@@ -1331,7 +1341,7 @@ export interface RendererCallbacks {
   onDoubleClickNode?: (index: number) => void;
   onSelectionChange?: (index: number) => void;
   onSpotlightChange?: (summary: SpotlightSummary | null) => void;
-  onClustersChange?: (clusters: ClusterSummary[]) => void;
+  onClustersChange?: (clusters: ClusterSummary[], overviewCount: number) => void;
   onPointerLockChange?: (locked: boolean) => void;
   canLockPointerOnEmptyClick?: () => boolean;
   onRequestVisibleProfiles?: (pubKeys: string[]) => void;
@@ -1340,6 +1350,7 @@ export interface RendererCallbacks {
 }
 
 interface ClusterDisplayInfo {
+  parent?: ClusterDisplayInfo;
   id: number;
   size: number;
   label: string;
@@ -1408,6 +1419,8 @@ function selectTopHubs(
 const MAX_HALO_CLUSTERS = 14;
 const MAX_INFO_CLUSTERS = 1024;
 const MAX_VISIBLE_TOPIC_BADGES = 36;
+const MAX_GROUP_RADIUS = 240;
+const DETAIL_START = 0.15;
 const MAX_TOPIC_OCCLUDERS_3D = 48;
 const MAX_LIVE_TWINKLES = 200;
 const MAX_LIVE_COMETS = 140;
@@ -1563,6 +1576,12 @@ export class NetworkGraphRenderer {
   private clusterIds: Uint16Array = new Uint16Array(0);
   private clusterSizes: Uint32Array = new Uint32Array(0);
   private clusterCount = 0;
+  private subClusterIds: Uint32Array = new Uint32Array(0);
+  private detailIds = new Int32Array(0);
+  private overviewCount = 0;
+  private bridges: CommunityBridge[] = [];
+  private bridgeSegments: { link: CommunityBridge; x: number; y: number; dx: number; dy: number }[] = [];
+  private preview: BridgePreview | null = null;
   private clusterInfos: ClusterDisplayInfo[] = [];
   private clusterInfoById = new Map<number, ClusterDisplayInfo>();
   private rootClusterIds: Uint16Array = new Uint16Array(0);
@@ -1787,6 +1806,8 @@ export class NetworkGraphRenderer {
     w: number;
     h: number;
     clusterId: number;
+    labelText: string;
+    isFallback: boolean;
   }[] = [];
   private voidArrowAlpha = 0;
   private voidArrowAngle = 0;
@@ -2198,6 +2219,10 @@ export class NetworkGraphRenderer {
     this.clusterSizes = new Uint32Array(0);
     this.clusterCount = 0;
     this.clusterInfos = [];
+    this.overviewCount = 0;
+    this.subClusterIds = new Uint32Array(0);
+    this.detailIds = new Int32Array(0);
+    this.setBridges([]);
     this.clusterInfoById.clear();
     this.rootClusterIds = new Uint16Array(0);
     this.rootClusterShares = new Float32Array(0);
@@ -2347,7 +2372,7 @@ export class NetworkGraphRenderer {
    * (`pinnedMask` keeps unchanged nodes motionless while ONLY added/removed elements animate),
    * or `null` if a full fresh `setGraph` should run instead.
    */
-  patchGraph(nextData: VisualGraphPayload): IncrementalGraphPatchPlan | null {
+  patchGraph(nextData: VisualGraphPayload): (IncrementalGraphPatchPlan & { subClusterIds: Uint32Array }) | null {
     if (!this.data || !this.hasReadyLayout()) return null;
     const plan = planIncrementalGraphPatch(
       this.data,
@@ -2499,7 +2524,17 @@ export class NetworkGraphRenderer {
     this.hoveredLabelIndex = -1;
     this.pinnedLabelMeta = null;
 
-    this.setClusters(plan.clusterIds.slice(), plan.clusterCount, plan.clusterSizes.slice());
+    // Keep the child partition pinned along with its parent. New, unclassified
+    // stars get distinct singleton IDs until the next complete solve.
+    const subs = new Uint32Array(N);
+    let nextSub = 0;
+    for (const id of this.subClusterIds) nextSub = Math.max(nextSub, id + 1);
+    for (let i = 0; i < N; i++) {
+      const old = plan.oldIndexForNew[i];
+      subs[i] = old < 0 ? nextSub++ : this.subClusterIds[old];
+    }
+    this.setClusters(plan.clusterIds.slice(), plan.clusterCount, plan.clusterSizes.slice(), undefined, undefined, subs);
+    this.setBridges([]);
     if (prevSpotlightPk) {
       const nextSpot = this.pubKeyToIndex.get(prevSpotlightPk) ?? -1;
       this.setSpotlight(nextSpot, false);
@@ -2545,7 +2580,14 @@ export class NetworkGraphRenderer {
     this.gpuBuffersDirty = true;
     this.labelsDirty = true;
     this.resize();
-    return plan;
+    return { ...plan, subClusterIds: subs.slice() };
+  }
+
+  setBridges(bridges: CommunityBridge[]): void {
+    this.clearBridge();
+    this.bridgeSegments.length = 0;
+    this.bridges = bridges;
+    this.labelsDirty = true;
   }
 
   setClusters(
@@ -2553,12 +2595,14 @@ export class NetworkGraphRenderer {
     clusterCount: number,
     clusterSizes: Uint32Array,
     rootClusterIds?: Uint16Array,
-    rootClusterShares?: Float32Array
+    rootClusterShares?: Float32Array,
+    subClusterIds: Uint32Array = new Uint32Array(clusterIds)
   ): void {
     if (!this.data || clusterIds.length !== this.data.nodeCount) return;
     this.clusterIds = clusterIds;
     this.clusterCount = clusterCount;
     this.clusterSizes = clusterSizes;
+    this.subClusterIds = subClusterIds;
     this.hasClusterAssignment = clusterCount > 0;
 
     const data = this.data;
@@ -2651,6 +2695,42 @@ export class NetworkGraphRenderer {
       infos.push(info);
       this.clusterInfoById.set(c, info);
     }
+    this.overviewCount = infos.length;
+    this.detailIds = new Int32Array(N).fill(-1);
+    // Keep the area, color and membership of every parent unchanged at all
+    // scales. A child can be opened as its own card through the same ID index.
+    const children = new Map<number, { parent: ClusterDisplayInfo; size: number; rep: number }>();
+    for (let i = 0; i < N; i++) {
+      const parent = this.clusterInfoById.get(clusterIds[i]);
+      if (!parent || parent.size < 36) continue;
+      const id = clusterCount + subClusterIds[i];
+      const child = children.get(id);
+      if (!child) {
+        children.set(id, { parent, size: 1, rep: i });
+      } else {
+        child.size++;
+        if (followers[i] > followers[child.rep]) child.rep = i;
+      }
+    }
+    const ranked = Array.from(children.entries())
+      .filter(([, child]) => child.size >= 18 && child.size <= child.parent.size * 0.9)
+      .sort((a, b) => b[1].size - a[1].size);
+    for (const [id, { parent, size, rep }] of ranked.slice(0, MAX_INFO_CLUSTERS)) {
+      const accent = colorForClusterRgb(id);
+      const rgb = parent.colorRgb.map((v, k) => 0.56 * v + 0.44 * accent[k]) as [number, number, number];
+      const info: ClusterDisplayInfo = {
+        id, parent, size, cx: 0, cy: 0, cz: 0, radius: 32, colorRgb: rgb,
+        colorCss: rgbTupleToCss(rgb), representativeIndices: [rep],
+        isPlaceholder: !hasRealDisplayName(data.names[rep], data.nip05s[rep]),
+        label: truncateCodePoints(formatDisplayName(data.names[rep], data.pubKeys[rep], data.nip05s[rep]), 18),
+      };
+      this.clusterInfoById.set(id, info);
+      infos.push(info);
+    }
+    for (let i = 0; i < N; i++) {
+      const id = clusterCount + subClusterIds[i];
+      if (this.clusterInfoById.has(id)) this.detailIds[i] = id;
+    }
     this.clusterInfos = infos;
     this.clusterTopicLabels.clear();
     this.clusterTopicAnim.clear();
@@ -2674,7 +2754,7 @@ export class NetworkGraphRenderer {
     const seenRep = new Set<number>();
     let primaryCount = 0;
     for (let rank = 0; rank < 3; rank++) {
-      for (let i = 0; i < infos.length; i++) {
+      for (let i = 0; i < this.overviewCount; i++) {
         const idx = infos[i].representativeIndices[rank];
         if (idx !== undefined && !seenRep.has(idx)) {
           seenRep.add(idx);
@@ -2686,7 +2766,8 @@ export class NetworkGraphRenderer {
     this.clusterRepIndices = reps;
     this.primaryClusterRepCount = primaryCount;
     this.callbacks.onClustersChange?.(
-      infos.map((c) => ({ id: c.id, size: c.size, label: c.label, colorCss: c.colorCss }))
+      infos.map((c) => ({ id: c.id, parentId: c.parent?.id, size: c.size, label: c.label, colorCss: c.colorCss })),
+      this.overviewCount
     );
 
     this.paletteDirty = true;
@@ -2748,7 +2829,7 @@ export class NetworkGraphRenderer {
         } else {
           rgb = BRIDGE_EDGE_RGB;
           // Gossamer cross-cluster bridges keep dark cosmic space between galaxies velvety and clean
-          a = baseEdgeAlpha * 0.24;
+          a = baseEdgeAlpha * 0.12;
         }
       } else {
         rgb = colorForDistance(data.edgeDistances[e]);
@@ -2943,6 +3024,7 @@ export class NetworkGraphRenderer {
 
   updatePositions(positions: Float32Array): void {
     if (!this.data || positions.length !== this.data.nodeCount * 3) return;
+    const firstLayout = !this.hasLayoutPositions;
     this.positions = positions;
     this.hasLayoutPositions = hasValidLayoutPositions(
       positions,
@@ -2953,6 +3035,9 @@ export class NetworkGraphRenderer {
     this.recomputeGraphBounds();
     this.syncEdgeGeometry();
     this.rebuildHaloGeometry();
+    if (firstLayout && this.hasLayoutPositions && !this.animatingCamera) {
+      this.frameCommunities();
+    }
     this.spatialDirty = true;
     this.gpuBuffersDirty = true;
     this.webglDirty = true;
@@ -2963,6 +3048,32 @@ export class NetworkGraphRenderer {
       this.lastViewportCameraSig = "";
       this.lastViewportTopicCameraSig = "";
     }
+  }
+
+  // Frame the visible communities instead of letting a handful of outliers
+  // shrink the map on narrow screens. Fit graph still includes every star.
+  private frameCommunities(): void {
+    let distance = this.getCameraBounds().overviewDistance * 0.82;
+    let x = this.graphCenterX, y = this.graphCenterY;
+    if (!this.is3D && this.overviewCount > 1) {
+      let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
+      for (let i = 0; i < this.overviewCount; i++) {
+        const c = this.clusterInfos[i];
+        left = Math.min(left, c.cx - c.radius);
+        right = Math.max(right, c.cx + c.radius);
+        bottom = Math.min(bottom, c.cy - c.radius);
+        top = Math.max(top, c.cy + c.radius);
+      }
+      const aspect = this.width / Math.max(1, this.height);
+      distance = Math.max((right - left) * 1.07 / aspect, (top - bottom) * 1.20) / 1.04;
+      x = (left + right) * 0.5;
+      y = (bottom + top) * 0.5 + distance * 0.025;
+    }
+    this.distance = this.goalDistance = Math.max(this.defaultDistance, distance);
+    this.targetX = this.goalTargetX = x;
+    this.targetY = this.goalTargetY = y;
+    this.targetZ = this.goalTargetZ = this.graphCenterZ;
+    this.syncOrbitCamPosition();
   }
 
   private syncOrbitCamPosition(): void {
@@ -3236,6 +3347,7 @@ export class NetworkGraphRenderer {
 
   setColorMode(mode: GraphColorMode): void {
     if (this.colorMode === mode) return;
+    this.clearBridge();
     this.colorMode = mode;
     this.paletteDirty = true;
     this.rebuildHighlights();
@@ -3642,7 +3754,7 @@ export class NetworkGraphRenderer {
     const coreScore = new Float32Array(N);
     let maxCid = Math.max(0, this.clusterCount - 1);
     for (let i = 0; i < N; i++) {
-      if (cids[i] > maxCid) maxCid = cids[i];
+      maxCid = Math.max(maxCid, cids[i], this.detailIds[i]);
       const inD = inClusterDeg[i];
       const d = distances[i] ?? 4;
       const distBoost = d <= 2 ? 1.6 : d === 3 ? 1.0 : 0.55;
@@ -3662,6 +3774,7 @@ export class NetworkGraphRenderer {
     for (let i = 0; i < N; i++) {
       if (i === data.rootIndex) continue;
       counts[cids[i]]++;
+      if (this.detailIds[i] >= 0) counts[this.detailIds[i]]++;
     }
     const offsets = new Int32Array(numBuckets + 1);
     let acc = 0;
@@ -3676,6 +3789,7 @@ export class NetworkGraphRenderer {
       if (i === data.rootIndex) continue;
       const c = cids[i];
       members[cursor[c]++] = i;
+      if (this.detailIds[i] >= 0) members[cursor[this.detailIds[i]]++] = i;
     }
 
     this.cachedClusterCoreScore = coreScore;
@@ -3684,9 +3798,9 @@ export class NetworkGraphRenderer {
     return coreScore;
   }
 
-  getClusterSampleRequests(maxClusters = 30, authorsPerCluster = 16): ClusterSampleRequest[] {
+  getClusterSampleRequests(batchSize = 30, authorsPerCluster = 16): ClusterSampleRequest[] {
     if (this.clusterInfos.length === 0) return [];
-    const targetCount = Math.min(this.clusterInfos.length, Math.max(1, maxClusters));
+    const targetCount = Math.min(this.overviewCount, Math.max(1, batchSize));
     const ids: number[] = [];
     for (let s = 0; s < targetCount; s++) {
       ids.push(this.clusterInfos[s].id);
@@ -3805,7 +3919,7 @@ export class NetworkGraphRenderer {
       const includeRoot =
         data.rootIndex >= 0 &&
         data.rootIndex < this.clusterIds.length &&
-        this.clusterIds[data.rootIndex] === clusterId;
+        (this.clusterIds[data.rootIndex] === clusterId || this.detailIds[data.rootIndex] === clusterId);
       const count = end - start + (includeRoot ? 1 : 0);
       if (count <= 0) {
         return { items: [], total: 0, hasMore: false };
@@ -4245,24 +4359,30 @@ export class NetworkGraphRenderer {
     const N = this.data.nodeCount;
     const pos = this.positions;
     const count = this.clusterInfos.length;
-    const idToSlot = new Int32Array(Math.max(this.clusterCount, MAX_HALO_CLUSTERS)).fill(-1);
+    let maxId = this.clusterCount;
+    for (const info of this.clusterInfos) maxId = Math.max(maxId, info.id);
+    const idToSlot = new Int32Array(maxId + 1).fill(-1);
     for (let s = 0; s < count; s++) idToSlot[this.clusterInfos[s].id] = s;
 
     const sumX = new Float64Array(count);
     const sumY = new Float64Array(count);
     const sumZ = new Float64Array(count);
     const cnt = new Uint32Array(count);
-
+    const sumSquares = new Float64Array(count);
     for (let i = 0; i < N; i++) {
       if (i === this.data.rootIndex) continue;
-      const c: number = this.clusterIds[i];
-      if (c >= idToSlot.length) continue;
-      const slot = idToSlot[c];
-      if (slot < 0) continue;
-      sumX[slot] += pos[i * 3];
-      sumY[slot] += pos[i * 3 + 1];
-      sumZ[slot] += this.is3D ? pos[i * 3 + 2] : 0;
-      cnt[slot]++;
+      const child = this.detailIds[i];
+      const x = pos[i * 3], y = pos[i * 3 + 1], z = this.is3D ? pos[i * 3 + 2] : 0;
+      const r2 = x * x + y * y + z * z;
+      for (let slot = idToSlot[this.clusterIds[i]]; slot >= 0; ) {
+        sumX[slot] += x;
+        sumY[slot] += y;
+        sumZ[slot] += z;
+        sumSquares[slot] += r2;
+        cnt[slot]++;
+        if (child < 0 || slot >= this.overviewCount) break;
+        slot = idToSlot[child];
+      }
     }
 
     for (let s = 0; s < count; s++) {
@@ -4273,20 +4393,6 @@ export class NetworkGraphRenderer {
       }
     }
 
-    // Compute RMS spread per cluster so halos hug each cluster tightly
-    const sumD2 = new Float64Array(count);
-    for (let i = 0; i < N; i++) {
-      if (i === this.data.rootIndex) continue;
-      const c: number = this.clusterIds[i];
-      if (c >= idToSlot.length) continue;
-      const slot = idToSlot[c];
-      if (slot < 0) continue;
-      const dx = pos[i * 3] - this.clusterInfos[slot].cx;
-      const dy = pos[i * 3 + 1] - this.clusterInfos[slot].cy;
-      const dz = this.is3D ? pos[i * 3 + 2] - this.clusterInfos[slot].cz : 0;
-      sumD2[slot] += dx * dx + dy * dy + dz * dz;
-    }
-
     // Update RMS radius for every clusterInfo (used by focusCluster), and select up to
     // MAX_HALO_CLUSTERS largest clusters (always including root's primary cluster) for GPU nebula halos
     // to keep fragment fill-rate fast on mobile GPUs and software WebGL.
@@ -4295,9 +4401,11 @@ export class NetworkGraphRenderer {
     let rootSlot = -1;
     for (let s = 0; s < count; s++) {
       if (cnt[s] <= 0) continue;
-      const rms = Math.sqrt(sumD2[s] / cnt[s]);
-      this.clusterInfos[s].radius = Math.max(32, Math.min(240, rms * 1.38));
-      if (cnt[s] < 6) continue;
+      // E[|p|²] - |E[p]|² gives the spread without a second pass over the stars.
+      const { cx, cy, cz } = this.clusterInfos[s];
+      const rms = Math.sqrt(Math.max(0, sumSquares[s] / cnt[s] - cx * cx - cy * cy - cz * cz));
+      this.clusterInfos[s].radius = Math.max(32, Math.min(MAX_GROUP_RADIUS, rms * 1.38));
+      if (cnt[s] < 6 || s >= this.overviewCount) continue;
       if (this.clusterInfos[s].id === rootCid) {
         rootSlot = s;
       } else if (haloSlots.length < MAX_HALO_CLUSTERS) {
@@ -4326,8 +4434,8 @@ export class NetworkGraphRenderer {
         : this.isTopicHighlightActive()
           ? TOPIC_DIM.haloAlphaScale
           : 1.0;
-    const baseAlpha = 0.17 * haloDimScale * densityAtten;
-    const radiusMult = eligibleHalos > 16 ? 1.24 : 1.42;
+    const baseAlpha = 0.15 * haloDimScale * densityAtten;
+    const radiusMult = 2.25;
     let v = 0;
     for (let k = 0; k < eligibleHalos; k++) {
       const s = haloSlots[k];
@@ -5479,7 +5587,7 @@ export class NetworkGraphRenderer {
         densityAtten;
       let drawn = 0;
       for (const info of this.clusterInfos) {
-        if (info.size < 6) continue;
+        if (info.size < 6 || info.parent) continue;
         if (drawn >= MAX_HALO_CLUSTERS) break;
         drawn++;
         const p = this.projectPoint(info.cx, info.cy, info.cz);
@@ -5554,6 +5662,120 @@ export class NetworkGraphRenderer {
       ctx.fill();
     }
     ctx.restore();
+  }
+
+  clearBridge(): void {
+    if (!this.preview) return;
+    this.preview = null;
+    this.callbacks.onBridge?.(null);
+    this.labelsDirty = true;
+  }
+
+  private pickBridge(x: number, y: number, tolerance = 5): CommunityBridge | null {
+    let best = tolerance * tolerance;
+    let hit: CommunityBridge | null = null;
+    for (const s of this.bridgeSegments) {
+      const px = x - s.x, py = y - s.y;
+      const t = (px * s.dx + py * s.dy) / (s.dx * s.dx + s.dy * s.dy);
+      if (t < 0.18 || t > 0.82) continue;
+      const d2 = (px - t * s.dx) ** 2 + (py - t * s.dy) ** 2;
+      if (d2 < best) {
+        best = d2;
+        hit = s.link;
+      }
+    }
+    return hit;
+  }
+
+  private inspectBridge(link: CommunityBridge | null, x: number, y: number, pinned: boolean): void {
+    if (!link) return this.clearBridge();
+    if (this.preview?.link === link && this.preview.pinned === pinned) return;
+    this.preview = { link, x, y, pinned };
+    this.callbacks.onBridge?.(this.preview);
+    this.labelsDirty = true;
+  }
+
+  private drawCommunityLight(ctx: CanvasRenderingContext2D): void {
+    this.bridgeSegments.length = 0;
+    if (this.colorMode !== "clusters" || this.spotlightIndex >= 0 || this.isTopicHighlightActive()) return;
+    const px = this.projMat[5] * this.height * 0.5;
+    const peak = this.bridges[0]?.strength ?? 1;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    ctx.lineCap = "round";
+    for (const link of this.bridges) {
+      const a = this.clusterInfoById.get(link.a), b = this.clusterInfoById.get(link.b);
+      if (!a || !b) continue;
+      const pa = this.projectPoint(a.cx, a.cy, a.cz);
+      const pb = this.projectPoint(b.cx, b.cy, b.cz);
+      if (!pa || !pb || Math.abs(pa[2]) > 1 || Math.abs(pb[2]) > 1) continue;
+      const [x, y] = pa, [u, v] = pb;
+      if (Math.max(x, u) < 0 || Math.min(x, u) > this.width ||
+          Math.max(y, v) < 0 || Math.min(y, v) > this.height) continue;
+      const dx = u - x, dy = v - y;
+      const len = Math.hypot(dx, dy);
+      const radius = px * Math.max(a.radius / pa[3], b.radius / pb[3]);
+      const fade = 1 - smoothstepRange(115, 270, radius);
+      if (len < 32 || fade < 0.04) continue;
+      const hot = this.preview?.link === link || this.hoveredClusterId === a.id || this.hoveredClusterId === b.id;
+      const weight = Math.sqrt(link.strength / peak);
+      const alpha = fade * (hot ? 0.86 : 0.12 + 0.24 * weight);
+      const color = ctx.createLinearGradient(x, y, u, v);
+      color.addColorStop(0, a.colorCss);
+      color.addColorStop(1, b.colorCss);
+      ctx.strokeStyle = color;
+      const width = 0.6 + 1.15 * weight;
+      // A soft bundle with a fine core. The centerline is an aggregate, never a user link.
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(u, v);
+      ctx.globalAlpha = alpha * 0.10;
+      ctx.lineWidth = 9 * width;
+      ctx.stroke();
+      ctx.globalAlpha = alpha * 0.24;
+      ctx.lineWidth = 3 * width;
+      ctx.stroke();
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = width;
+      ctx.stroke();
+      if (fade > 0.32) this.bridgeSegments.push({ link, x, y, dx, dy });
+    }
+    // Local accents fade in at reading scale. Only the small descriptor list is
+    // projected here, with no cluster solve or per-star palette writes on zoom.
+    const count = this.projectableClusterCount();
+    for (let i = this.overviewCount; i < count; i++) {
+      const c = this.clusterInfos[i];
+      const p = this.projectPoint(c.cx, c.cy, c.cz);
+      if (!p || Math.abs(p[2]) > 1) continue;
+      const r = c.radius * px / p[3];
+      if (r < 10 || r > 330 || p[0] < -r || p[0] > this.width + r || p[1] < -r || p[1] > this.height + r) continue;
+      const alpha = this.detailOpacity(c, p[3]) * (1 - smoothstepRange(130, 330, r));
+      if (alpha < 0.01) continue;
+      const light = ctx.createRadialGradient(p[0], p[1], 0, p[0], p[1], r);
+      light.addColorStop(0, c.colorCss);
+      light.addColorStop(1, "transparent");
+      ctx.fillStyle = light;
+      ctx.globalAlpha = alpha * 0.12;
+      ctx.fillRect(p[0] - r, p[1] - r, 2 * r, 2 * r);
+    }
+    ctx.restore();
+  }
+
+  // In an orthographic overview all groups have the same projection scale.
+  // Skip the entire detail tier until at least one parent can be large enough.
+  private projectableClusterCount(): number {
+    const maxRadius = MAX_GROUP_RADIUS * this.projMat[5] * this.height * 0.5;
+    if (!this.is3D && maxRadius <= Math.min(this.width, this.height) * DETAIL_START) {
+      return this.overviewCount;
+    }
+    return this.clusterInfos.length;
+  }
+
+  private detailOpacity(info: ClusterDisplayInfo, cw: number): number {
+    if (!info.parent) return 0;
+    const px = info.parent.radius * this.projMat[5] * this.height * 0.5 / Math.max(cw, 1);
+    const extent = Math.min(this.width, this.height);
+    return smoothstepRange(extent * DETAIL_START, extent * 0.30, px);
   }
 
   private renderOverlay(dtSec = 0.016, nowMs = performance.now()): void {
@@ -5634,8 +5856,13 @@ export class NetworkGraphRenderer {
 
     ctx.save();
     ctx.scale(this.dpr, this.dpr);
+    this.drawCommunityLight(ctx);
     this.drawnAvatars.length = 0;
     this.drawnLabelBoxes.length = 0;
+    // Reserve the current hit target while topics stream in. Another subgroup
+    // must not take its place between a hover and a click.
+    const heldTopic = this.hoveredClusterId < 0 ? undefined
+      : this.drawnClusterTopicBoxes.find((b) => b.clusterId === this.hoveredClusterId);
     this.drawnClusterTopicBoxes.length = 0;
 
     // 1. Round 2D avatars: compute candidates first so dimmed background avatars can render
@@ -6467,15 +6694,17 @@ export class NetworkGraphRenderer {
       const topicLerpK = dtSec > 0 ? 1 - Math.exp(-Math.min(dtSec, 0.08) * 10) : 1;
 
       // Project clusters once; in 3D, keep only the closest on-screen foreground clusters as
-      // occluders (capped at MAX_TOPIC_OCCLUDERS_3D) to avoid O(C^2) scans in infinite-cluster mode.
+      // occluders (capped at MAX_TOPIC_OCCLUDERS_3D) to avoid O(C^2) scans for very fragmented graphs.
       const occluders: ProjectedClusterBadgeInput[] = [];
       const projectedById = new Map<number, ProjectedClusterBadgeInput>();
-      for (let i = 0; i < this.clusterInfos.length; i++) {
+      const infoCount = this.projectableClusterCount();
+      for (let i = 0; i < infoCount; i++) {
         const info = this.clusterInfos[i];
         const proj = this.projectPoint(info.cx, info.cy, info.cz);
         if (!proj || proj[2] < -1 || proj[2] > 1) continue;
         const [sx, sy, , cw] = proj;
         const screenRad = (info.radius * this.projMat[5] * this.height * 0.5) / Math.max(cw, 1);
+        if (info.parent && this.detailOpacity(info, cw) < 0.01) continue;
         const item: ProjectedClusterBadgeInput = {
           id: info.id,
           sx,
@@ -6521,24 +6750,38 @@ export class NetworkGraphRenderer {
       };
 
       const seenAnimatedIds = new Set<number>();
+      const detailLimit = Math.min(12, Math.max(3, Math.round(this.width * this.height / 115_000)));
+      let detailCount = 0;
+      if (heldTopic) {
+        const { x, y, w, h, clusterId, labelText, isFallback } = heldTopic;
+        const info = this.clusterInfoById.get(clusterId);
+        if (info) {
+          placedTopics.push([x, y, w, h]);
+          precomputedTopicBadges.push({ info, labelText, bx: x, by: y, boxW: w, boxH: h, alpha: 1, isFallback });
+          seenAnimatedIds.add(clusterId);
+          if (info.parent) detailCount++;
+        }
+      }
       ctx.save();
-      for (let i = 0; i < orderedInfos.length; i++) {
+      const orderedCount = Math.min(infoCount, orderedInfos.length);
+      for (let i = 0; i < orderedCount; i++) {
         const info = orderedInfos[i];
+        if (info.id === heldTopic?.clusterId || (info.parent && detailCount >= detailLimit)) continue;
+        const proj = projectedById.get(info.id);
+        if (!proj) continue;
         const topic = this.clusterTopicLabels.get(info.id);
         let rawLabel = topic?.label || "";
         let isFallback = false;
         if (!rawLabel) {
           // Once a cluster has finished sampling with no consensus topic/language, fall back to its
           // primary real-named hub so zoomed-in communities remain recognizable and clickable.
-          if (this.settledTopicClusterIds.has(info.id) && !info.isPlaceholder && info.label) {
+          if ((info.parent || this.settledTopicClusterIds.has(info.id)) && !info.isPlaceholder && info.label) {
             rawLabel = info.label.split(" · ")[0] ?? info.label;
             isFallback = true;
           } else {
             continue;
           }
         }
-        const proj = projectedById.get(info.id);
-        if (!proj) continue;
         const { sx, sy } = proj;
         if (sx < -80 || sx > this.width + 80 || sy < minY - 24 || sy > this.height + 24) continue;
 
@@ -6553,7 +6796,14 @@ export class NetworkGraphRenderer {
                 spotlightScale: isFallback ? spotlightScale * 0.84 : spotlightScale,
               });
 
-        const labelText = truncateCodePoints(rawLabel, 28);
+        if (info.parent) {
+          targetAlpha *= this.detailOpacity(info, proj.cw);
+          if (isFallback && detailCount >= Math.ceil(detailLimit * 0.6)) continue;
+        }
+        if (targetAlpha <= 0.04 && !this.clusterTopicAnim.has(info.id)) continue;
+        const labelText = info.parent
+          ? `${truncateCodePoints(rawLabel, 21)} · ${info.size.toLocaleString()}`
+          : truncateCodePoints(rawLabel, 28);
         const widthKey = `${isFallback ? "tf" : "t"}:${labelText}`;
         let textW = this.labelWidthCache.get(widthKey);
         if (textW === undefined) {
@@ -6607,6 +6857,7 @@ export class NetworkGraphRenderer {
         this.clusterTopicAnim.set(info.id, curAlpha);
         if (!fits || curAlpha < 0.12) continue;
 
+        if (info.parent) detailCount++;
         placedTopics.push([bx, by, boxW, boxH]);
         precomputedTopicBadges.push({ info, labelText, bx, by, boxW, boxH, alpha: curAlpha, isFallback });
       }
@@ -7296,7 +7547,7 @@ export class NetworkGraphRenderer {
         const { info, labelText, bx, by, boxW, boxH, alpha, isFallback } = precomputedTopicBadges[i];
         const pillRadius = boxH * 0.5;
         const padLeft = 18;
-        this.drawnClusterTopicBoxes.push({ x: bx, y: by, w: boxW, h: boxH, clusterId: info.id });
+        this.drawnClusterTopicBoxes.push({ x: bx, y: by, w: boxW, h: boxH, clusterId: info.id, labelText, isFallback });
 
         const isHovered = this.hoveredClusterId === info.id;
         const [cr, cg, cb] = info.colorRgb;
@@ -7304,7 +7555,7 @@ export class NetworkGraphRenderer {
         const g255 = Math.round(cg * 255);
         const b255 = Math.round(cb * 255);
 
-        ctx.globalAlpha = isHovered ? Math.min(1, alpha + 0.15) : alpha;
+        ctx.globalAlpha = isHovered ? 1 : alpha;
         // Crisp zero-blur drop backing avoids expensive per-pill Retina shadowBlur passes
         ctx.fillStyle = isHovered ? "rgba(2, 6, 16, 0.52)" : "rgba(2, 6, 16, 0.42)";
         ctx.beginPath();
@@ -7897,6 +8148,11 @@ export class NetworkGraphRenderer {
           this.spotlightIndex === -1);
 
       if (cameraMoving) {
+        if (this.hoveredClusterId >= 0 && (!this.dragging || this.dragMoved)) {
+          this.hoveredClusterId = -1;
+          this.callbacks.onHoverCluster?.(-1, 0, 0, 0);
+        }
+        this.clearBridge();
         this.webglDirty = true;
       }
 
@@ -7993,7 +8249,7 @@ export class NetworkGraphRenderer {
       // Match visual Z-order: priority user labels (top) > cluster topic pills > background/live labels > avatars > stars
       const priorityLabelBox = this.pickLabelBox(x, y, true);
       let hoveredTopicBox: { x: number; y: number; w: number; h: number; clusterId: number } | null =
-        priorityLabelBox ? null : this.pickClusterTopicBox(x, y);
+        priorityLabelBox || this.animatingCamera ? null : this.pickClusterTopicBox(x, y);
       const labelHitBox =
         priorityLabelBox ?? (hoveredTopicBox ? null : this.pickLabelBox(x, y, false));
       const labelHit = labelHitBox ? labelHitBox.idx : -1;
@@ -8038,7 +8294,11 @@ export class NetworkGraphRenderer {
         this.labelsDirty = true;
       }
 
-      if (hit < 0 && clusterHit < 0) {
+      const bridge = !this.animatingCamera && hit < 0 && clusterHit < 0 ? this.pickBridge(x, y) : null;
+      const wasBridge = this.preview !== null;
+      if (!this.preview?.pinned) this.inspectBridge(bridge, x, y, false);
+      if ((bridge || wasBridge) && allowCursorUpdate) el.style.cursor = bridge ? "pointer" : "grab";
+      if (!bridge && hit < 0 && clusterHit < 0) {
         if (this.data && this.data.nodeCount > 20_000) {
           const now = performance.now();
           if (now - this.lastHoverPickMs >= 32) {
@@ -8057,7 +8317,7 @@ export class NetworkGraphRenderer {
         this.hoveredIndex = hit;
         this.hoveredClusterId = clusterHit;
         if (allowCursorUpdate) {
-          el.style.cursor = hit >= 0 || clusterHit >= 0 ? "pointer" : "grab";
+          el.style.cursor = bridge || hit >= 0 || clusterHit >= 0 ? "pointer" : "grab";
         }
         this.labelsDirty = true;
         const cid = hit >= 0 ? (this.clusterIds[hit] ?? 0) : -1;
@@ -8134,6 +8394,7 @@ export class NetworkGraphRenderer {
     };
 
     const onPointerDown = (e: PointerEvent) => {
+      this.clearBridge();
       if (this.pointerLocked && this.is3D && this.flyMode3D) {
         if (e.button === 2) {
           this.exitPointerLock();
@@ -8473,7 +8734,7 @@ export class NetworkGraphRenderer {
           return;
         }
         const topicBox = this.pickClusterTopicBox(px, py);
-        const clickedClusterId = topicBox ? topicBox.clusterId : pressedClusterId;
+        const clickedClusterId = pressedClusterId >= 0 ? pressedClusterId : (topicBox?.clusterId ?? -1);
         if (clickedClusterId >= 0) {
           this.focusCluster(clickedClusterId);
           this.callbacks.onClickCluster?.(clickedClusterId);
@@ -8490,6 +8751,11 @@ export class NetworkGraphRenderer {
         const avatarEntry = this.pickAvatarEntry(px, py);
         if (avatarEntry) {
           handleNodeClick(avatarEntry.idx, avatarEntry.eventContext ?? pressedLiveEvent);
+          return;
+        }
+        const bridge = this.pickBridge(px, py, e.pointerType === "touch" ? 9 : 5);
+        if (bridge) {
+          this.inspectBridge(bridge, px, py, true);
           return;
         }
         if (pressedHit >= 0) {
@@ -8533,6 +8799,7 @@ export class NetworkGraphRenderer {
     };
 
     const onWheel = (e: WheelEvent) => {
+      this.clearBridge();
       e.preventDefault();
       this.animatingCamera = false;
       this.lastCameraInputMs = performance.now();
@@ -8615,6 +8882,7 @@ export class NetworkGraphRenderer {
 
     const onContextMenu = (e: MouseEvent) => e.preventDefault();
     const onPointerLeave = () => {
+      if (!this.preview?.pinned) this.clearBridge();
       if (this.pointerLocked) return;
       if (this.hoveredIndex !== -1 || this.hoveredLabelIndex !== -1 || this.hoveredClusterId !== -1) {
         this.hoveredIndex = -1;
@@ -9060,13 +9328,14 @@ export class NetworkGraphRenderer {
 
     const candidates: ProjectedClusterBadgeInput[] = [];
     const occluders: ProjectedClusterBadgeInput[] = [];
-    for (let i = 0; i < this.clusterInfos.length; i++) {
+    const infoCount = this.projectableClusterCount();
+    for (let i = 0; i < infoCount; i++) {
       const info = this.clusterInfos[i];
       const proj = this.projectPoint(info.cx, info.cy, info.cz);
       if (!proj || proj[2] < -1 || proj[2] > 1) continue;
       const [sx, sy, , cw] = proj;
       const screenRad = (info.radius * this.projMat[5] * this.height * 0.5) / Math.max(cw, 1);
-      if (screenRad < 18) continue;
+      if (screenRad < 18 || (info.parent && this.detailOpacity(info, cw) < 0.25)) continue;
       if (sx < -80 || sx > this.width + 80 || sy < -80 || sy > this.height + 80) continue;
       const item: ProjectedClusterBadgeInput = {
         id: info.id,

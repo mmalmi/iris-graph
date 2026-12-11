@@ -12,6 +12,8 @@
     EDGE_OUTGOING_CSS,
     NetworkGraphRenderer,
     type GraphColorMode,
+    type BridgePreview,
+    type ClusterSummary,
     type SpotlightSummary,
   } from "../graph/webglRenderer";
   import Avatar from "../ui/Avatar.svelte";
@@ -47,17 +49,13 @@
   import { LiveWhisperThrottle } from "../utils/liveWhisperThrottle";
   import {
     defaultGraphNodeLimit,
-    GRAPH_MAX_CLUSTERS_OPTIONS,
     GRAPH_NODE_LIMIT_OPTIONS,
     INFINITE_GRAPH_DISTANCE,
-    INFINITE_GRAPH_MAX_CLUSTERS,
     INFINITE_GRAPH_NODE_LIMIT,
     MAX_FINITE_GRAPH_DISTANCE,
     settingsStore,
     VALID_GRAPH_LABEL_MODES,
-    VALID_GRAPH_LAYOUT_ALGORITHMS,
     type GraphLabelMode,
-    type GraphLayoutAlgorithm,
   } from "../utils/settings";
   import { appSettings, exchangeRateState } from "../utils/stores";
   import { graphClient } from "../worker/graphClient";
@@ -81,26 +79,11 @@
     { value: "distance", label: "Distance" },
   ];
 
-  const LAYOUT_ALGORITHM_OPTIONS: readonly { value: GraphLayoutAlgorithm; label: string }[] = [
-    { value: "natural", label: "Natural" },
-    { value: "nebula", label: "Nebulae" },
-    { value: "spiral", label: "Spiral" },
-  ];
-
   const LABEL_MODE_OPTIONS: readonly { value: GraphLabelMode; label: string }[] = [
     { value: "off", label: "Off" },
     { value: "topics", label: "Topics" },
     { value: "users", label: "Top users" },
   ];
-
-  function readLayoutQueryParam(): GraphLayoutAlgorithm | null {
-    if (typeof window === "undefined") return null;
-    const raw = new URLSearchParams(window.location.search).get("layout");
-    if (raw && VALID_GRAPH_LAYOUT_ALGORITHMS.has(raw as GraphLayoutAlgorithm)) {
-      return raw as GraphLayoutAlgorithm;
-    }
-    return null;
-  }
 
   function readTopicsQueryParam(): boolean {
     if (typeof window === "undefined") return false;
@@ -117,12 +100,8 @@
     return readTopicsQueryParam() ? "topics" : null;
   }
 
-  const initialQueryLayout = readLayoutQueryParam();
   const initialQueryLabelMode = readLabelModeQueryParam();
   const isDev = import.meta.env.DEV;
-  if (initialQueryLayout) {
-    settingsStore.update({ graphLayoutAlgorithm: initialQueryLayout });
-  }
   if (initialQueryLabelMode) {
     settingsStore.update({ graphLabelMode: initialQueryLabelMode });
   }
@@ -275,6 +254,18 @@
   let spotlightRequestGen = 0;
   let lastSpotlightFetchPubKey = "";
   let clusterCount = $state(0);
+  function getBridgePreview(preview: BridgePreview | null) {
+    if (!preview || !graphData || !renderer) return null;
+    const data = graphData;
+    const view = renderer;
+    const people = [preview.link.source, preview.link.target].map((idx) => {
+      const cid = view.getClusterIdForNode(idx);
+      const group = clusterSummaryById.get(cid);
+      return { cid, group, pubKey: data.pubKeys[idx], name: data.names[idx] };
+    });
+    return { ...preview, people };
+  }
+  let bridge = $state.raw<ReturnType<typeof getBridgePreview>>(null);
   let clustersRevision = $state(0);
   let graphDataRevision = $state(0);
   let clusterTopicLabelsMap = $state<Map<number, ClusterTopicLabel>>(new Map());
@@ -285,24 +276,22 @@
     anchorH: number;
   } | null>(null);
   let topicSearch = $state<TopicSearchState | null>(null);
-  let clusterSummaryById = new Map<number, { label: string; size: number; colorCss: string }>();
+  let clusterSummaryById = new Map<number, ClusterSummary>();
   let layoutSettleMs = $state(0);
   let meta = $state<{
     nodeCount: number;
-    edgeCount: number;
+    pairCount: number;
     userCountByDistance: number[];
     extractMs: number;
   }>({
     nodeCount: 0,
-    edgeCount: 0,
+    pairCount: 0,
     userCountByDistance: [],
     extractMs: 0,
   });
 
   const showDistance = $derived($appSettings.graphMaxDistance);
   const nodeLimit = $derived($appSettings.graphNodeLimit ?? defaultGraphNodeLimit());
-  const maxClusters = $derived($appSettings.graphMaxClusters);
-  const layoutAlgorithm = $derived($appSettings.graphLayoutAlgorithm);
   const colorMode = $derived($appSettings.graphColorMode);
   const showAvatars = $derived($appSettings.showAvatars);
   const labelMode = $derived($appSettings.graphLabelMode);
@@ -363,6 +352,10 @@
           });
         }
       },
+      onBridge: (preview) => {
+        if (preview) dismissClusterHover();
+        bridge = getBridgePreview(preview);
+      },
       onHoverCluster: (clusterId, anchorX, anchorY, anchorH) => {
         if (clusterId < 0) {
           scheduleClusterHoverHide(180);
@@ -420,11 +413,9 @@
           })
           .catch(() => {});
       },
-      onClustersChange: (clusters) => {
-        clusterCount = clusters.length;
-        clusterSummaryById = new Map(
-          clusters.map((c) => [c.id, { label: c.label, size: c.size, colorCss: c.colorCss }])
-        );
+      onClustersChange: (clusters, overviewCount) => {
+        clusterCount = overviewCount;
+        clusterSummaryById = new Map(clusters.map((c) => [c.id, c]));
         hoveredCluster = null;
         clustersRevision++;
       },
@@ -493,8 +484,12 @@
           msg.clusterCount,
           msg.clusterSizes,
           msg.rootClusterIds,
-          msg.rootClusterShares
+          msg.rootClusterShares,
+          msg.subClusterIds
         );
+        r.setBridges(msg.bridges);
+      } else if (msg.type === "bridges") {
+        r.setBridges(msg.bridges);
       } else if (msg.type === "positions") {
         r.updatePositions(msg.positions);
         if (typeof msg.settleMs === "number") {
@@ -640,16 +635,6 @@
     const mode3D = is3D;
     renderer?.setMode(mode3D);
     layoutWorker?.postMessage({ type: "setMode", is3D: mode3D });
-  });
-
-  $effect(() => {
-    const cap = maxClusters;
-    layoutWorker?.postMessage({ type: "setMaxClusters", maxClusters: cap });
-  });
-
-  $effect(() => {
-    const algo = layoutAlgorithm;
-    layoutWorker?.postMessage({ type: "setLayoutAlgorithm", layoutAlgorithm: algo });
   });
 
   $effect(() => {
@@ -1198,6 +1183,7 @@
 
   // Extract visual subgraph from graphWorker and patch or start fresh layout.
   let lastExtractKey = "";
+  let renderedScope = "";
   $effect(() => {
     const isReady = ready;
     const root = rootPubKey;
@@ -1205,12 +1191,16 @@
     const maxDist = showDistance;
     const limit = nodeLimit;
     if (!isReady) return;
-    const extractKey = `${root}:${lv}:${maxDist}:${limit}`;
+    const scope = `${root}:${maxDist}:${limit}`;
+    const extractKey = `${scope}:${lv}`;
     if (extractKey === lastExtractKey) return;
     lastExtractKey = extractKey;
     let cancelled = false;
     const myRunId = ++runId;
+    // Live updates preserve positions. An explicit change of distance or user
+    // limit defines a different graph and needs its own community detection.
     const canTryPatch =
+      scope === renderedScope &&
       graphData !== null &&
       graphData.pubKeys[graphData.rootIndex]?.toLowerCase() === root.toLowerCase() &&
       Boolean(renderer?.hasReadyLayout());
@@ -1240,6 +1230,7 @@
       .then((payload) => {
         if (cancelled || myRunId !== runId) return;
         const extractMs = +(performance.now() - t0).toFixed(1);
+        renderedScope = scope;
         graphData = payload;
         if (payload.pubKeyToIndex) {
           pubKeyIndexMap = payload.pubKeyToIndex;
@@ -1255,12 +1246,15 @@
         liveStream?.setGraphIndex(payload.pubKeys, payload.overmutedPubKeys, pubKeyIndexMap);
         meta = {
           nodeCount: payload.nodeCount,
-          edgeCount: payload.edgeCount,
+          pairCount: payload.topology.edgeFlags.length,
           userCountByDistance: payload.userCountByDistance,
           extractMs,
         };
 
         const curIs3D = untrack(() => is3D);
+        // Transfer directly to the layout worker. The renderer only retains the sparse line layer.
+        const topology = payload.topology;
+        const topologyBuffers = [topology.edges.buffer, topology.edgeFlags.buffer];
         const patchPlan =
           canTryPatch && renderer?.hasReadyLayout()
             ? (renderer.patchGraph(payload) ?? null)
@@ -1275,6 +1269,7 @@
           const clusterIdsCopy = patchPlan.clusterIds.slice();
           const clusterSizesCopy = patchPlan.clusterSizes.slice();
           const pinnedCopy = patchPlan.pinnedMask.slice();
+          const subIds = patchPlan.subClusterIds;
 
           layoutWorker?.postMessage(
             {
@@ -1283,26 +1278,29 @@
               nodeCount: payload.nodeCount,
               rootIndex: payload.rootIndex,
               is3D: curIs3D,
-              layoutAlgorithm: untrack(() => layoutAlgorithm),
               distances: distancesCopy,
               followerCounts: followersCopy,
+              topology,
               edges: edgesCopy,
               edgeFlags: flagsCopy,
               seedPositions: seedPosCopy,
               clusterIds: clusterIdsCopy,
               clusterCount: patchPlan.clusterCount,
               clusterSizes: clusterSizesCopy,
+              subClusterIds: subIds,
               pinnedMask: pinnedCopy,
               hasChanges: patchPlan.hasChanges,
             },
             [
               distancesCopy.buffer,
               followersCopy.buffer,
+              ...topologyBuffers,
               edgesCopy.buffer,
               flagsCopy.buffer,
               seedPosCopy.buffer,
               clusterIdsCopy.buffer,
               clusterSizesCopy.buffer,
+              subIds.buffer,
               pinnedCopy.buffer,
             ]
           );
@@ -1334,14 +1332,13 @@
               nodeCount: payload.nodeCount,
               rootIndex: payload.rootIndex,
               is3D: curIs3D,
-              maxClusters: untrack(() => maxClusters),
-              layoutAlgorithm: untrack(() => layoutAlgorithm),
               distances: distancesCopy,
               followerCounts: followersCopy,
+              topology,
               edges: edgesCopy,
               edgeFlags: flagsCopy,
             },
-            [distancesCopy.buffer, followersCopy.buffer, edgesCopy.buffer, flagsCopy.buffer]
+            [...topologyBuffers, distancesCopy.buffer, followersCopy.buffer, edgesCopy.buffer, flagsCopy.buffer]
           );
         } else {
           extracting = false;
@@ -1425,22 +1422,11 @@
             : formatCompact(opt),
   }));
 
-  const maxClustersOptions = GRAPH_MAX_CLUSTERS_OPTIONS.map((opt) => ({
-    value: opt,
-    label: opt === INFINITE_GRAPH_MAX_CLUSTERS ? "∞" : String(opt),
-  }));
-
   function setShowDistance(next: number) {
     settingsStore.update({ graphMaxDistance: next });
   }
   function handleNodeLimitChange(nextLimit: number) {
     settingsStore.update({ graphNodeLimit: nextLimit });
-  }
-  function handleMaxClustersChange(nextCap: number) {
-    settingsStore.update({ graphMaxClusters: nextCap });
-  }
-  function handleLayoutAlgorithmChange(nextAlgo: GraphLayoutAlgorithm) {
-    settingsStore.update({ graphLayoutAlgorithm: nextAlgo });
   }
   function setColorMode(next: GraphColorMode) {
     settingsStore.update({ graphColorMode: next });
@@ -1672,6 +1658,12 @@
     return out;
   }
 
+  function parentLabel(summary: ClusterSummary | undefined): string | undefined {
+    const id = summary?.parentId;
+    if (id === undefined) return;
+    return clusterTopicLabelsMap.get(id)?.label || clusterSummaryById.get(id)?.label;
+  }
+
   const hoveredClusterPreview = $derived.by(() => {
     const hc = hoveredCluster;
     if (!hc || isTouchDevice || activeClusterId === hc.id) return null;
@@ -1692,6 +1684,7 @@
       id: hc.id,
       title: topic?.label || summary?.label || `Cluster ${hc.id + 1}`,
       size: summary?.size ?? 0,
+      parentLabel: parentLabel(summary),
       colorCss: summary?.colorCss ?? "#a78bfa",
       topic,
       users,
@@ -1748,6 +1741,7 @@
       id: cid,
       title: topic?.label || summary?.label || `Cluster ${cid + 1}`,
       size: summary?.size ?? 0,
+      parentLabel: parentLabel(summary),
       colorCss: summary?.colorCss ?? "#a78bfa",
       topic,
       users: resolveClusterUsers(cid, 12),
@@ -1921,26 +1915,6 @@
         />
 
         <GlassSelect
-          ariaLabel="Maximum clusters"
-          label="Clusters"
-          title="Maximum number of community clusters"
-          value={maxClusters}
-          options={maxClustersOptions}
-          onChange={handleMaxClustersChange}
-          minMenuWidth={92}
-        />
-
-        <GlassSelect
-          ariaLabel="Layout algorithm"
-          label="Layout"
-          title="Graph layout algorithm"
-          value={layoutAlgorithm}
-          options={LAYOUT_ALGORITHM_OPTIONS}
-          onChange={handleLayoutAlgorithmChange}
-          minMenuWidth={112}
-        />
-
-        <GlassSelect
           ariaLabel="Cluster labels"
           label="Labels"
           title="Show cluster topics or top representative users"
@@ -1965,6 +1939,46 @@
       </div>
     </div>
   </div>
+
+  {#if bridge}
+    {@const link = bridge.link}
+    <div
+      role="group"
+      aria-label="Community bridge"
+      data-testid="community-bridge"
+      class="absolute z-40 w-[260px] max-w-[94vw] rounded-2xl border glass-popover p-3 text-xs shadow-2xl"
+      class:pointer-events-none={!bridge.pinned}
+      style:left={`clamp(8px, ${bridge.x - 130}px, 100% - 268px)`}
+      style:top={`clamp(64px, ${bridge.y < 184 ? bridge.y + 16 : bridge.y - 126}px, 100% - 140px)`}
+    >
+      <div class="flex items-center justify-between gap-1">
+        <span class="font-semibold tabular-nums">{link.pairs.toLocaleString()} linked pairs</span>
+        <span class="text-slate-300">{link.mutual.toLocaleString()} mutual</span>
+        {#if bridge.pinned}
+          <button type="button" class="px-1 text-slate-300 hover:text-white" aria-label="Close bridge" onclick={() => renderer?.clearBridge()}>✕</button>
+        {/if}
+      </div>
+      <div class="mt-2 grid grid-cols-[1fr_auto_1fr] items-center gap-1">
+        {#each bridge.people as { cid, group, pubKey, name }, side}
+          {#if side === 1}<span class="text-slate-300">{link.mutual ? "↔" : "→"}</span>{/if}
+          <button
+            type="button"
+            class="min-w-0 text-left hover:underline"
+            tabindex={bridge.pinned ? 0 : -1}
+            onclick={() => { renderer?.clearBridge(); onSelectUser(pubKey); }}
+          >
+            <span class="block truncate text-[11px]" style:color={group?.colorCss}>
+              {clusterTopicLabelsMap.get(cid)?.label || group?.label || `Cluster ${cid + 1}`}
+            </span>
+            <UserName {pubKey} {name} className="block truncate" />
+          </button>
+        {/each}
+      </div>
+      <div class="mt-2 text-[10px] text-slate-400">
+        {bridge.pinned ? "Select either person to explore" : "Click the bridge to explore this pair"}
+      </div>
+    </div>
+  {/if}
 
   <!-- Desktop hover preview tooltip for cluster topic pills (zero-gap hover bridge, clickable topics & card) -->
   {#if hoveredClusterPreview}
@@ -2009,6 +2023,14 @@
           {/if}
         </div>
 
+        {#if hoveredClusterPreview.parentLabel}
+          <div class="mt-1 truncate text-[11px] text-slate-300">Subgroup of {hoveredClusterPreview.parentLabel}</div>
+        {/if}
+        {#if hoveredClusterPreview.topic?.sampledAuthors}
+          <div class="mt-1 text-[10px] text-slate-400">
+            Sample of {hoveredClusterPreview.topic.sampledAuthors} authors · {hoveredClusterPreview.topic.sampledPosts} posts
+          </div>
+        {/if}
         {#if hoveredClusterPreview.topic?.languageBreakdown?.length}
           <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
             {#each hoveredClusterPreview.topic.languageBreakdown.slice(0, 3) as lang}
@@ -2342,7 +2364,7 @@
     class={`${hideOnMobileSheet} pointer-events-none absolute bottom-2.5 left-3 md:left-4 right-3 md:right-4 z-10 items-center justify-between gap-2 text-[11px] text-slate-400`}
   >
     <div class="glass-control border border-slate-700/55 px-2.5 py-1 rounded-full truncate tabular-nums [contain:layout_style]">
-      {meta.nodeCount.toLocaleString()} stars · {formatCompact(meta.edgeCount)} links{#if clusterCount > 1}{" · "}{clusterCount} clusters{/if}{#if liveActive && liveStats}{#if liveStats.connectedRelays > 0}{" · "}{liveStats.connectedRelays} relays{/if}{#if liveStats.peerCount > 0}{" · "}{liveStats.peerCount} P2P{/if}{#if liveStats.totalMatched > 0}{" · "}{liveStats.totalMatched} live{/if}{/if}{#if isDev && layoutSettleMs > 0}{" · "}{Math.round(layoutSettleMs)}ms{/if}{#if fps > 0}{" · "}{fps} fps{/if}
+      {meta.nodeCount.toLocaleString()} stars · {formatCompact(meta.pairCount)} linked {meta.pairCount === 1 ? "pair" : "pairs"}{#if clusterCount > 1}{" · "}{clusterCount} clusters{/if}{#if liveActive && liveStats}{#if liveStats.connectedRelays > 0}{" · "}{liveStats.connectedRelays} relays{/if}{#if liveStats.peerCount > 0}{" · "}{liveStats.peerCount} P2P{/if}{#if liveStats.totalMatched > 0}{" · "}{liveStats.totalMatched} live{/if}{/if}{#if isDev && layoutSettleMs > 0}{" · "}{Math.round(layoutSettleMs)}ms{/if}{#if fps > 0}{" · "}{fps} fps{/if}
     </div>
     {#if is3D && flyMode3D && pointerLocked}
       <div

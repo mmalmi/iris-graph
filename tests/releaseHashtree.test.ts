@@ -188,11 +188,11 @@ describe("Hashtree web app release", () => {
       },
       runtime: {
         glRenderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M1)",
-        boot: { longTaskTotalMs: 70 },
+        boot: { longTaskTotalMs: 70, communityRuns: 1 },
         idle: { jsAvgMs: 0.05, shadowBlurPerFrame: 0 },
         drags: {
           overview2D: { fps: 60, dtP95Ms: 16.8, jsP95Ms: 0.6, shadowBlurPerFrame: 0, longTasks: [], wsReqs: 0 },
-          infiniteClusters3D: { fps: 59.8, dtP95Ms: 16.9, jsP95Ms: 0.9, shadowBlurPerFrame: 0, longTasks: [], wsReqs: 0 },
+          orbit3D: { fps: 59.8, dtP95Ms: 16.9, jsP95Ms: 0.9, shadowBlurPerFrame: 0, longTasks: [], wsReqs: 0 },
         },
         memory: { peakJsHeapMB: 42, postGcJsHeapMB: 30, liveDomNodes: 140, domLeakDelta: 2 },
         bandwidth: { httpTransferBytes: 9_000_000, totalWsReqs: 55, unproxiedExternalImageUrls: [] },
@@ -202,6 +202,7 @@ describe("Hashtree web app release", () => {
 
     // Regressions across FPS, shadowBlur, longTasks, mid-drag WS REQs, heap, and unproxied images must fail
     const regressed = structuredClone(healthyReport);
+    regressed.runtime.boot.communityRuns = 2;
     regressed.runtime.drags.overview2D.fps = 14;
     regressed.runtime.drags.overview2D.shadowBlurPerFrame = 18;
     regressed.runtime.drags.overview2D.longTasks = [85];
@@ -210,7 +211,8 @@ describe("Hashtree web app release", () => {
     regressed.runtime.bandwidth.unproxiedExternalImageUrls = ["https://evil.example/a.png"];
     const bad = evaluatePerfReport(regressed, DEFAULT_PERF_BUDGETS);
     expect(bad.ok).toBe(false);
-    expect(bad.failures.length).toBeGreaterThanOrEqual(6);
+    expect(bad.failures.length).toBeGreaterThanOrEqual(7);
+    expect(bad.failures.some((f) => f.includes("communityRuns"))).toBe(true);
 
     // Software WebGL skips hardware FPS threshold while still enforcing JS/blur/longTask/WS budgets
     const swReport = structuredClone(healthyReport);

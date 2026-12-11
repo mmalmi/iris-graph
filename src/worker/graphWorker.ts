@@ -912,6 +912,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
             payload.followerCounts.buffer,
             payload.followingCounts.buffer,
             payload.mutualFriendCounts.buffer,
+            payload.topology.edges.buffer,
+            payload.topology.edgeFlags.buffer,
             payload.edges.buffer,
             payload.edgeDistances.buffer,
             payload.edgeFlags.buffer,
