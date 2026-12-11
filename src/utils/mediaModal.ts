@@ -1,4 +1,28 @@
 import type { NostrEvent } from "nostr-pubsub";
+import { writable } from "svelte/store";
+
+let openModalCount = 0;
+const mediaModalOpenStore = writable(false);
+
+export const mediaModalOpen = {
+  subscribe: mediaModalOpenStore.subscribe,
+};
+
+export function acquireMediaModalOpen(): () => void {
+  openModalCount += 1;
+  if (openModalCount === 1) {
+    mediaModalOpenStore.set(true);
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    openModalCount = Math.max(0, openModalCount - 1);
+    if (openModalCount === 0) {
+      mediaModalOpenStore.set(false);
+    }
+  };
+}
 
 export interface MediaModalItem {
   kind: "image" | "video" | "youtube" | "audio";

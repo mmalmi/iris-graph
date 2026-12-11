@@ -2,6 +2,7 @@
   import type { NostrEvent } from "nostr-pubsub";
   import { portal } from "../utils/infiniteScroll";
   import {
+    acquireMediaModalOpen,
     buildMediaModalSlides,
     isCarouselControlTarget,
     wrapMediaIndex,
@@ -118,6 +119,11 @@
 
   $effect(() => {
     return () => clearSettleTimer();
+  });
+
+  $effect(() => {
+    if (!open) return;
+    return acquireMediaModalOpen();
   });
 
   $effect(() => {

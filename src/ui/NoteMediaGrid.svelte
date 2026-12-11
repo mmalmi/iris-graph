@@ -7,8 +7,10 @@
     loadHashtreeObjectUrl,
     sanitizeDownloadFilename,
   } from "../utils/hashtreeMedia";
-  import type { MediaModalItem } from "../utils/mediaModal";
+  import { mediaModalOpen, type MediaModalItem } from "../utils/mediaModal";
   import type { NoteMedia } from "../utils/noteParser";
+  import { appSettings } from "../utils/stores";
+  import { videoAutoplay } from "../utils/videoAutoplay";
 
   interface Props {
     media: readonly NoteMedia[];
@@ -38,6 +40,7 @@
 
   const maxHeightClass = $derived(compact ? "max-h-36" : large ? "max-h-72" : "max-h-52");
   const thumbWidth = $derived(compact ? 240 : large ? 480 : 320);
+  const videoActive = $derived(active && !$mediaModalOpen);
 
   let revealedKey = $state<string | null>(null);
   let resolvedHashtree = $state<Record<string, string>>({});
@@ -285,8 +288,14 @@
                     src={videoSrc}
                     {poster}
                     controls
+                    loop
                     playsinline
-                    preload="metadata"
+                    preload="none"
+                    use:videoAutoplay={{
+                      enabled: $appSettings.autoplayVideos,
+                      active: videoActive,
+                      muted: true,
+                    }}
                     class="w-full h-full object-cover"
                   ></video>
                   {#if onOpenMedia}

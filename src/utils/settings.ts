@@ -82,6 +82,7 @@ export interface GraphAppSettings {
   showMutes: boolean;
   showOvermuted: boolean;
   showAvatars: boolean;
+  autoplayVideos: boolean;
   showClusterLabels: boolean;
   graphLabelMode: GraphLabelMode;
   graphMaxDistance: number;
@@ -106,6 +107,7 @@ export const DEFAULT_APP_SETTINGS: GraphAppSettings = {
   showMutes: false,
   showOvermuted: false,
   showAvatars: true,
+  autoplayVideos: true,
   showClusterLabels: false,
   graphLabelMode: DEFAULT_GRAPH_LABEL_MODE,
   graphMaxDistance: INFINITE_GRAPH_DISTANCE,
@@ -200,6 +202,7 @@ export function normalizeAppSettings(raw: unknown): GraphAppSettings {
     showMutes: obj.showMutes === true,
     showOvermuted: obj.showOvermuted === true,
     showAvatars: obj.showAvatars !== false,
+    autoplayVideos: obj.autoplayVideos !== false,
     showClusterLabels: graphLabelMode === "users",
     graphLabelMode,
     graphMaxDistance,
@@ -226,6 +229,7 @@ function cloneSettings(s: GraphAppSettings): GraphAppSettings {
     showMutes: s.showMutes,
     showOvermuted: s.showOvermuted,
     showAvatars: s.showAvatars,
+    autoplayVideos: s.autoplayVideos,
     showClusterLabels: s.showClusterLabels,
     graphLabelMode: s.graphLabelMode,
     graphMaxDistance: s.graphMaxDistance,

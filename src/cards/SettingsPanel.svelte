@@ -582,6 +582,25 @@
 
         <label class="px-3 py-2.5 flex items-start justify-between gap-3 cursor-pointer">
           <span class="min-w-0">
+            <span class="block text-xs font-medium text-slate-100">Autoplay videos</span>
+            <span class="block mt-0.5 text-[11px] text-slate-400">
+              Automatically play muted videos while visible in the viewport.
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            data-testid="settings-autoplay-videos-toggle"
+            checked={$appSettings.autoplayVideos}
+            onchange={(e) =>
+              settingsStore.update({
+                autoplayVideos: (e.currentTarget as HTMLInputElement).checked,
+              })}
+            class="mt-0.5 h-4 w-4 accent-violet-500 cursor-pointer shrink-0"
+          />
+        </label>
+
+        <label class="px-3 py-2.5 flex items-start justify-between gap-3 cursor-pointer">
+          <span class="min-w-0">
             <span class="block text-xs font-medium text-slate-100">3D fly mode</span>
             <span class="block mt-0.5 text-[11px] text-slate-400">
               First-person WASD flight and FPS mouse look in 3D view (click empty space or lock mouse, Esc to release).

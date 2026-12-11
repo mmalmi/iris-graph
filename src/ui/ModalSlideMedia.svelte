@@ -5,6 +5,8 @@
     loadHashtreeObjectUrl,
   } from "../utils/hashtreeMedia";
   import type { MediaModalItem } from "../utils/mediaModal";
+  import { appSettings } from "../utils/stores";
+  import { videoAutoplay } from "../utils/videoAutoplay";
   import ProxyImg from "./ProxyImg.svelte";
 
   interface Props {
@@ -163,9 +165,14 @@
       src={effectiveUrl}
       poster={videoPoster}
       controls
+      loop
       playsinline
-      autoplay={active}
-      preload={active ? "auto" : "metadata"}
+      preload="none"
+      use:videoAutoplay={{
+        enabled: $appSettings.autoplayVideos,
+        active,
+        muted: false,
+      }}
       class="block max-h-[86vh] max-w-full object-contain rounded-lg bg-black"
     ></video>
   {/if}
