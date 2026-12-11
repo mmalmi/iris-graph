@@ -385,6 +385,64 @@ describe("computeClusterTopicLabels", () => {
     expect(c0?.label).toBe("#offgridmesh");
   });
 
+  it("suppresses network-wide ambient Bitcoin repetition across multi-cluster graphs while keeping pure Bitcoin clusters honest", () => {
+    const specialties: Array<{
+      id: number;
+      lang?: string;
+      text: string;
+      tag?: string;
+      expected: string;
+    }> = [
+      { id: 0, text: "Stacking bitcoin sats and watching the blocks today", tag: "bitcoin", expected: "Bitcoin" },
+      { id: 1, text: "Recording our podcast episode on fountain and value4value today", tag: "podcasts", expected: "Podcasts" },
+      { id: 2, text: "Sharing landscape photography from my camera lens hike", tag: "photography", expected: "Photography" },
+      { id: 3, text: "Harvesting tomatoes from the homestead garden permaculture bed", tag: "gardening", expected: "Gardening" },
+      { id: 4, text: "Shipping rust and linux kernel tooling on github today", tag: "rust", expected: "Rust" },
+      { id: 5, text: "Não sei você mas hoje tudo está muito bom mesmo por aqui", expected: "Portuguese" },
+      { id: 6, text: "おはようございます！今日もゲーム配信しています", expected: "Japanese · Gaming" },
+    ];
+
+    const clusters: ClusterSampleRequest[] = specialties.map((s) => ({
+      clusterId: s.id,
+      size: 2000,
+      authors: Array.from({ length: 8 }, (_, idx) => `c${s.id}a${idx}`),
+    }));
+
+    const postsByAuthor = new Map<string, SampledAuthorPost[]>();
+    for (const s of specialties) {
+      for (let i = 0; i < 8; i++) {
+        const pk = `c${s.id}a${i}`;
+        const posts: SampledAuthorPost[] = [];
+        // Half of every cluster casually mentions Bitcoin (ambient Nostr background)
+        if (i < 5) {
+          posts.push(post(pk, "Also stacked some bitcoin sats on nostr today", ["bitcoin"]));
+        }
+        // Only 3-4 authors discuss the cluster's distinctive specialty (or all 8 for language clusters)
+        if (s.id === 5 || s.id === 6 || i < 4) {
+          posts.push(post(pk, s.text, s.tag ? [s.tag] : []));
+        } else {
+          posts.push(post(pk, "Good morning everyone, hope your week is going well"));
+        }
+        postsByAuthor.set(pk, posts);
+      }
+    }
+
+    const labels = computeClusterTopicLabels(clusters, postsByAuthor);
+    expect(labels.get(0)?.label).toBe("Bitcoin");
+    expect(labels.get(1)?.label).toBe("Podcasts");
+    expect(labels.get(1)?.label).not.toContain("Bitcoin");
+    expect(labels.get(2)?.label).toBe("Photography");
+    expect(labels.get(2)?.label).not.toContain("Bitcoin");
+    expect(labels.get(3)?.label).toBe("Gardening");
+    expect(labels.get(3)?.label).not.toContain("Bitcoin");
+    expect(labels.get(4)?.label).toContain("Rust");
+    expect(labels.get(4)?.label).not.toContain("Bitcoin");
+    expect(labels.get(5)?.label).toBe("Portuguese");
+    expect(labels.get(6)?.label).toBe("Japanese · Gaming");
+    // Ambient Bitcoin remains visible in topTerms for inspection even when suppressed from the badge
+    expect(labels.get(1)?.topTerms.some((t) => t.term === "bitcoin")).toBe(true);
+  });
+
   it("normalizes and expands hashtag search queries cleanly", () => {
     expect(normalizeTopicTag("  #Photography! ")).toBe("photography");
     expect(expandTopicSearchTags("#coffee")).toEqual(["coffee", "coffeestr", "coffeechain"]);

@@ -409,11 +409,16 @@ const TOPIC_CANONICAL: Record<string, { key: string; label: string }> = {
   stacking: { key: "bitcoin", label: "Bitcoin" },
   plebchain: { key: "bitcoin", label: "Bitcoin" },
   bitcoinstandard: { key: "bitcoin", label: "Bitcoin" },
-  mempool: { key: "bitcoin", label: "Bitcoin" },
-  utxo: { key: "bitcoin", label: "Bitcoin" },
-  selfcustody: { key: "bitcoin", label: "Bitcoin" },
-  coldcard: { key: "bitcoin", label: "Bitcoin" },
-  multisig: { key: "bitcoin", label: "Bitcoin" },
+  mempool: { key: "self-custody", label: "Self-Custody" },
+  utxo: { key: "self-custody", label: "Self-Custody" },
+  selfcustody: { key: "self-custody", label: "Self-Custody" },
+  coldcard: { key: "self-custody", label: "Self-Custody" },
+  multisig: { key: "self-custody", label: "Self-Custody" },
+  seedphrase: { key: "self-custody", label: "Self-Custody" },
+  coinjoin: { key: "self-custody", label: "Self-Custody" },
+  hardwarewallet: { key: "self-custody", label: "Self-Custody" },
+  sparrow: { key: "self-custody", label: "Self-Custody" },
+  bitbox: { key: "self-custody", label: "Self-Custody" },
   lightning: { key: "lightning", label: "Lightning" },
   lightningnetwork: { key: "lightning", label: "Lightning" },
   bolt11: { key: "lightning", label: "Lightning" },
@@ -715,7 +720,6 @@ const TOPIC_CANONICAL: Record<string, { key: string; label: string }> = {
   parenting: { key: "family", label: "Family" },
 
   // Japanese & regional high-signal topics
-  siamstr: { key: "thailand", label: "Thailand" },
   ビットコイン: { key: "bitcoin", label: "Bitcoin" },
   ライトニング: { key: "lightning", label: "Lightning" },
   イラスト: { key: "art", label: "Art" },
@@ -980,6 +984,7 @@ export function computeClusterTopicLabels(
 
   const works: ClusterWork[] = [];
   const clusterDf = new Map<string, number>();
+  const clusterShareSum = new Map<string, number>();
 
   for (let i = 0; i < clusters.length; i++) {
     const req = clusters[i];
@@ -1047,10 +1052,17 @@ export function computeClusterTopicLabels(
       }
     }
 
-    // Track cluster document frequency for terms present across >= 2 distinct authors
+    // Track cluster document frequency and cross-cluster mean share for terms present across >= 2 distinct authors
+    const clusterSampledCount = sampledAuthors.size;
     for (const [key, acc] of terms) {
       if (acc.authors.size >= 2) {
         clusterDf.set(key, (clusterDf.get(key) ?? 0) + 1);
+      }
+      if (clusterSampledCount >= 2) {
+        clusterShareSum.set(
+          key,
+          (clusterShareSum.get(key) ?? 0) + acc.authors.size / clusterSampledCount
+        );
       }
     }
 
@@ -1135,8 +1147,15 @@ export function computeClusterTopicLabels(
 
     // 2. Three-tier precision TF-IDF ranking across clusters:
     //    `topTerms` keeps up to 8 terms (>= 2 authors) for hover/click detail cards,
-    //    while the map headline `label` requires honest consensus so 2-author flukes never mislead.
-    const scored: Array<ClusterTopicTerm & { hashtagAuthors: number }> = [];
+    //    while the map headline `label` suppresses network-wide ambient topics (like ubiquitous
+    //    Bitcoin on Nostr) unless a cluster has no stronger distinctive specialty.
+    type ScoredTerm = ClusterTopicTerm & {
+      hashtagAuthors: number;
+      isAmbient: boolean;
+      lift: number;
+      localShare: number;
+    };
+    const scored: ScoredTerm[] = [];
     const sampledCount = w.sampledAuthors.size;
     const minDetailCanonicalAuthors = sampledCount >= 3 ? 2 : 1;
     const minUnlistedAuthors = Math.max(5, Math.ceil(sampledCount * 0.48));
@@ -1146,6 +1165,11 @@ export function computeClusterTopicLabels(
       const authorCount = acc.authors.size;
       const hashtagAuthorCount = acc.hashtagAuthors.size;
       const df = clusterDf.get(key) ?? 1;
+      const dfRatio = df / activeClusterCount;
+      const globalMeanShare = (clusterShareSum.get(key) ?? 0) / activeClusterCount;
+      const localShare = authorCount / Math.max(1, sampledCount);
+      const lift = globalMeanShare > 0 ? localShare / Math.max(0.05, globalMeanShare) : 1;
+      const isAmbient = activeClusterCount >= 5 && dfRatio >= 0.5;
 
       let tierMultiplier = 0;
       if (acc.isCanonical) {
@@ -1162,9 +1186,13 @@ export function computeClusterTopicLabels(
         tierMultiplier = 0.65;
       }
 
-      // Moderate sublinear IDF (5x range across 25 clusters) lets strong distinctive specialties
-      // win over ambient Bitcoin without letting a 2-author fluke beat 9 Bitcoin authors.
-      const idf = 0.42 + 0.65 * Math.log((activeClusterCount + 1) / (df + 0.7));
+      // Steeper IDF with ambient-background damping lets distinctive cluster specialties
+      // outrank network-wide baseline topics (such as ambient Bitcoin across Nostr clusters).
+      let idf = 0.22 + 0.85 * Math.log((activeClusterCount + 1) / (df + 0.7));
+      if (isAmbient) {
+        const liftFactor = Math.min(1.0, Math.max(0.24, (lift - 0.65) * 0.5));
+        idf *= liftFactor;
+      }
       const authorShareBonus = 1 + Math.min(0.65, authorCount / Math.max(4, sampledCount));
       const tf = authorCount + 0.14 * Math.log1p(acc.posts);
       const score = tf * idf * tierMultiplier * authorShareBonus;
@@ -1179,13 +1207,16 @@ export function computeClusterTopicLabels(
         fromHashtag: hashtagAuthorCount > 0,
         isCanonical: acc.isCanonical,
         hashtagAuthors: hashtagAuthorCount,
+        isAmbient,
+        lift,
+        localShare,
       });
     }
 
     scored.sort((a, b) => b.score - a.score || b.authors - a.authors || a.term.localeCompare(b.term));
 
     const topTerms: ClusterTopicTerm[] = [];
-    const topTermsWithMeta: Array<ClusterTopicTerm & { hashtagAuthors: number }> = [];
+    const topTermsWithMeta: ScoredTerm[] = [];
     const seenLabels = new Set<string>();
     const langDisplay = dominantLang && dominantLang !== "en" ? LANG_DISPLAY_NAME[dominantLang] : null;
     if (langDisplay) seenLabels.add(langDisplay.toLowerCase());
@@ -1195,19 +1226,24 @@ export function computeClusterTopicLabels(
       const lblKey = item.label.replace(/^#/, "").toLowerCase();
       if (seenLabels.has(lblKey)) continue;
       seenLabels.add(lblKey);
-      const { hashtagAuthors: _ha, ...cleanTerm } = item;
+      const {
+        hashtagAuthors: _ha,
+        isAmbient: _ia,
+        lift: _lf,
+        localShare: _ls,
+        ...cleanTerm
+      } = item;
       topTerms.push(cleanTerm);
       topTermsWithMeta.push(item);
     }
 
     // Honest headline consensus gate for map badges:
-    // Require >= 3 distinct authors (on 8+ sampled clusters) for pre-made categories or organic hashtags.
-    // If no pre-made category (or only ubiquitous Bitcoin) meets consensus, fall back cleanly to
-    // the cluster's most prominent explicit `#hashtag` used by >= 2 distinct authors.
-    const headlineMinAuthors = sampledCount >= 8 ? 3 : sampledCount >= 4 ? 2 : 1;
-    const headlineMinHashtagAuthors = sampledCount >= 8 ? 3 : sampledCount >= 4 ? 2 : 1;
+    // Require >= 3 distinct authors on 12+ sampled clusters (and >= 2 on 4..11 sampled clusters)
+    // so genuine distinctive specialties surface while 2-author flukes on large samples stay in topTerms.
+    const headlineMinAuthors = sampledCount >= 12 ? 3 : sampledCount >= 4 ? 2 : 1;
+    const headlineMinHashtagAuthors = sampledCount >= 12 ? 3 : sampledCount >= 2 ? 2 : 1;
 
-    const qualifiesForHeadline = (item: ClusterTopicTerm & { hashtagAuthors: number }): boolean => {
+    const qualifiesForHeadline = (item: ScoredTerm): boolean => {
       if (item.hashtagAuthors >= headlineMinHashtagAuthors) return true;
       if (item.isCanonical && item.authors >= headlineMinAuthors && item.posts >= headlineMinAuthors) {
         return true;
@@ -1216,48 +1252,80 @@ export function computeClusterTopicLabels(
       return false;
     };
 
+    const overlapsExistingPart = (candidateLabel: string, existingParts: readonly string[]): boolean => {
+      const cand = candidateLabel.replace(/^#/, "").toLowerCase();
+      if (cand.length < 4) return false;
+      for (let p = 0; p < existingParts.length; p++) {
+        const prev = existingParts[p].replace(/^#/, "").toLowerCase();
+        if (prev.length < 4) continue;
+        if (cand === prev || cand.includes(prev) || prev.includes(cand)) return true;
+      }
+      return false;
+    };
+
     const headlineCandidates = topTermsWithMeta.filter(qualifiesForHeadline);
+    const nonAmbientHeadline = headlineCandidates.filter((item) => !item.isAmbient);
     const parts: string[] = [];
     const topics: string[] = [];
     const chosenTerms = new Set<string>();
     if (langDisplay) {
       parts.push(langDisplay);
-      for (let k = 0; k < headlineCandidates.length && topics.length < 1; k++) {
-        const candidate = headlineCandidates[k];
+      // Pair a non-English language only with a distinctive non-ambient topic (never ambient filler).
+      const langPool = nonAmbientHeadline.length > 0 ? nonAmbientHeadline : headlineCandidates;
+      for (let k = 0; k < langPool.length && topics.length < 1; k++) {
+        const candidate = langPool[k];
+        if (candidate.isAmbient) continue;
+        if (overlapsExistingPart(candidate.label, parts)) continue;
         if (candidate.score < 4.0 && candidate.hashtagAuthors < headlineMinHashtagAuthors) continue;
         topics.push(candidate.label);
         parts.push(candidate.label);
         chosenTerms.add(candidate.term);
       }
     } else {
-      for (let k = 0; k < headlineCandidates.length && topics.length < 2; k++) {
-        const candidate = headlineCandidates[k];
+      // Prefer distinctive non-ambient specialties over network-wide background topics.
+      const primaryPool = nonAmbientHeadline.length > 0 ? nonAmbientHeadline : headlineCandidates;
+      for (let k = 0; k < primaryPool.length && topics.length < 2; k++) {
+        const candidate = primaryPool[k];
+        if (overlapsExistingPart(candidate.label, parts)) continue;
         if (topics.length === 1) {
-          if (candidate.score < headlineCandidates[0].score * 0.52) break;
+          if (candidate.isAmbient) continue;
+          if (candidate.score < primaryPool[0].score * 0.52) break;
         }
         topics.push(candidate.label);
         parts.push(candidate.label);
         chosenTerms.add(candidate.term);
       }
 
-      // Prominent explicit `#hashtag` fallback when no pre-made category met consensus
-      // (or when only ubiquitous `bitcoin` met consensus so clusters still show their distinctive tag).
+      // Prominent explicit `#hashtag` fallback when no distinctive topic met consensus
+      // (or when only an ambient baseline topic qualified).
+      const onlyAmbient =
+        topics.length === 1 &&
+        chosenTerms.size === 1 &&
+        headlineCandidates.some((c) => chosenTerms.has(c.term) && c.isAmbient);
       const onlyGenericBitcoin =
         topics.length === 1 && chosenTerms.size === 1 && chosenTerms.has("bitcoin");
-      if (topics.length === 0 || onlyGenericBitcoin) {
-        const minFallbackHashtagAuthors = sampledCount >= 3 ? 2 : 1;
+      if (topics.length === 0 || onlyAmbient || onlyGenericBitcoin) {
+        const minFallbackHashtagAuthors = sampledCount >= 2 ? 2 : 1;
         const hashtagFallbacks = topTermsWithMeta.filter(
           (item) =>
             !chosenTerms.has(item.term) &&
-            item.hashtagAuthors >= minFallbackHashtagAuthors
+            !item.isAmbient &&
+            item.hashtagAuthors >= minFallbackHashtagAuthors &&
+            !overlapsExistingPart(item.label, parts)
         );
         const maxFallback = topics.length === 0 ? 2 : 1;
         for (let k = 0; k < hashtagFallbacks.length && k < maxFallback; k++) {
           const fb = hashtagFallbacks[k];
           if (k === 1 && fb.score < hashtagFallbacks[0].score * 0.6) break;
           const display = fb.label.startsWith("#") ? fb.label : `#${fb.label}`;
-          topics.push(display);
-          parts.push(display);
+          if (onlyAmbient && topics.length === 1) {
+            // Replace bare ambient fallback with the cluster's distinctive `#hashtag`
+            topics[0] = display;
+            parts[0] = display;
+          } else {
+            topics.push(display);
+            parts.push(display);
+          }
           chosenTerms.add(fb.term);
         }
       }
@@ -1285,6 +1353,8 @@ export function computeClusterTopicLabels(
 
 const TOPIC_SEARCH_ALIASES: Record<string, readonly string[]> = {
   bitcoin: ["bitcoin", "btc"],
+  "self-custody": ["selfcustody", "coldcard", "multisig", "utxo"],
+  selfcustody: ["selfcustody", "coldcard", "multisig", "utxo"],
   lightning: ["lightning", "lightningnetwork"],
   ecash: ["ecash", "cashu", "fedimint"],
   mining: ["mining", "bitaxe"],

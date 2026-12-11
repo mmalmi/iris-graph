@@ -29,6 +29,7 @@ import {
 import { CompactSocialGraph, DEFAULT_OVERMUTE_THRESHOLD } from "../src/worker/compactGraph";
 import {
   SPOTLIGHT_DIM,
+  TOPIC_DIM,
   computeVoidReturnDirection,
   type CameraBasis3D,
 } from "../src/graph/webglRenderer";
@@ -1043,6 +1044,13 @@ describe("spotlight background dimming & graph stability invariants", () => {
     expect(SPOTLIGHT_DIM.nodeColorScale * SPOTLIGHT_DIM.nodeAlphaScale).toBeGreaterThan(0.2);
     // Background edges remain visibly dimmed (never 0)
     expect(SPOTLIGHT_DIM.edgeColorScale * SPOTLIGHT_DIM.edgeAlphaScale).toBeGreaterThan(0.18);
+
+    // Topic View dimming keeps overall galaxy silhouette & cluster halos clearly readable
+    expect(TOPIC_DIM.haloAlphaScale).toBeGreaterThanOrEqual(0.35);
+    expect(TOPIC_DIM.nodeColorScale * TOPIC_DIM.nodeAlphaScale).toBeGreaterThan(0.24);
+    expect(TOPIC_DIM.edgeColorScale * TOPIC_DIM.edgeAlphaScale).toBeGreaterThan(0.18);
+    expect(TOPIC_DIM.nodeDesaturate).toBeLessThanOrEqual(0.65);
+    expect(TOPIC_DIM.topicBadgeAlphaScale).toBeGreaterThanOrEqual(0.5);
   });
 
   it("keeps Clusters selector visible regardless of Color mode and avoids non-root layoutVersion bumps in ProfileCard", () => {

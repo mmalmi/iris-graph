@@ -15,7 +15,7 @@ export type GraphDisplayColorMode = "clusters" | "distance";
 export type GraphLayoutAlgorithm = "natural" | "nebula" | "spiral";
 export type GraphLabelMode = "off" | "users" | "topics";
 
-export const DEFAULT_GRAPH_LABEL_MODE: GraphLabelMode = "off";
+export const DEFAULT_GRAPH_LABEL_MODE: GraphLabelMode = "topics";
 export const VALID_GRAPH_LABEL_MODES = new Set<GraphLabelMode>(["off", "users", "topics"]);
 
 export const DEFAULT_GRAPH_LAYOUT_ALGORITHM: GraphLayoutAlgorithm = "natural";

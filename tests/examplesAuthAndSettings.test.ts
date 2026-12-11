@@ -287,7 +287,7 @@ describe("examples settings store", () => {
     expect(settingsStore.getState().showOvermuted).toBe(false);
     expect(settingsStore.getState().showAvatars).toBe(true);
     expect(settingsStore.getState().showClusterLabels).toBe(false);
-    expect(settingsStore.getState().graphLabelMode).toBe("off");
+    expect(settingsStore.getState().graphLabelMode).toBe("topics");
     expect(settingsStore.getState().graphMaxDistance).toBe(INFINITE_GRAPH_DISTANCE);
     expect(settingsStore.getState().graphNodeLimit).toBeNull();
     expect(settingsStore.getState().graphMaxClusters).toBe(DEFAULT_GRAPH_MAX_CLUSTERS);

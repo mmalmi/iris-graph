@@ -745,22 +745,22 @@ export const SPOTLIGHT_DIM = {
 } as const;
 
 /**
- * High-contrast dimming & desaturation multipliers applied to non-matching graph layers
- * when a `#hashtag` Topic View is active, turning the rest of the galaxy into a calm
- * midnight-slate silhouette while matched authors blaze in radiant amber-gold.
+ * Balanced dimming & cool-slate desaturation multipliers applied to non-matching graph layers
+ * when a `#hashtag` Topic View is active, keeping the galaxy shape and cluster structure clearly
+ * legible while matched authors stand out in radiant amber-gold.
  */
 export const TOPIC_DIM = {
-  haloAlphaScale: 0.16,
-  edgeColorScale: 0.26,
-  edgeAlphaScale: 0.15,
-  nodeColorScale: 0.34,
-  nodeAlphaScale: 0.22,
-  nodeDesaturate: 0.84,
-  nodeFallbackAlphaScale: 0.18,
-  avatarAlphaScale: 0.20,
-  particleAlphaScale: 0.10,
-  cometAlphaScale: 0.28,
-  topicBadgeAlphaScale: 0.36,
+  haloAlphaScale: 0.40,
+  edgeColorScale: 0.60,
+  edgeAlphaScale: 0.34,
+  nodeColorScale: 0.62,
+  nodeAlphaScale: 0.48,
+  nodeDesaturate: 0.52,
+  nodeFallbackAlphaScale: 0.38,
+  avatarAlphaScale: 0.34,
+  particleAlphaScale: 0.22,
+  cometAlphaScale: 0.45,
+  topicBadgeAlphaScale: 0.58,
 } as const;
 
 const HALO_VERT = `
@@ -3523,7 +3523,7 @@ export class NetworkGraphRenderer {
     };
   }
 
-  getClusterSampleRequests(maxClusters = 30, authorsPerCluster = 12): ClusterSampleRequest[] {
+  getClusterSampleRequests(maxClusters = 30, authorsPerCluster = 16): ClusterSampleRequest[] {
     if (!this.data || this.clusterInfos.length === 0 || this.clusterIds.length !== this.data.nodeCount) {
       return [];
     }
@@ -3539,8 +3539,8 @@ export class NetworkGraphRenderer {
       }
     }
 
-    // Score each node by cluster-internal hubness & purity (inClusterDeg * purity^2) rather than
-    // global follower count so global mega-celebrities don't mask local language/topic communities.
+    // Score each node by cluster purity, local hubness, follower prominence, and hop proximity so
+    // we sample active local community anchors rather than stale deep-hop accounts or global bridges.
     const inClusterDeg = new Uint32Array(N);
     const totalDeg = new Uint32Array(N);
     const edges = data.edges;
@@ -3558,16 +3558,18 @@ export class NetworkGraphRenderer {
 
     const followers = data.followerCounts;
     const followings = data.followingCounts;
+    const distances = data.distances;
     const coreScore = new Float32Array(N);
     for (let i = 0; i < N; i++) {
       const inD = inClusterDeg[i];
+      const d = distances[i] ?? 4;
+      const distBoost = d <= 2 ? 1.6 : d === 3 ? 1.0 : 0.55;
       if (inD > 0) {
         const purity = inD / Math.max(1, totalDeg[i]);
-        // Balance cluster purity with prominence so we sample active local community hubs
-        // (the people users actually see when zooming in) without letting global bridges dominate.
-        coreScore[i] = inD * purity * (1 + 0.35 * Math.sqrt(Math.log1p(followers[i])));
+        coreScore[i] =
+          Math.sqrt(inD) * purity * purity * (1 + 0.75 * Math.log1p(followers[i])) * distBoost;
       } else {
-        coreScore[i] = 0.0001 * Math.log1p(followers[i]);
+        coreScore[i] = 0.0001 * Math.log1p(followers[i]) * distBoost;
       }
     }
 
@@ -3594,9 +3596,11 @@ export class NetworkGraphRenderer {
       const slot = idToSlot[c];
       if (slot < 0) continue;
       const active = followings[i] > 0;
-      if (active && hasRealDisplayName(data.names[i], data.nip05s[i])) {
+      const rawName = data.names[i]?.trim() ?? "";
+      const isDeletedName = /^deleted\b/i.test(rawName);
+      if (active && !isDeletedName && hasRealDisplayName(data.names[i], data.nip05s[i])) {
         insertTopK(primaryBySlot[slot], i);
-      } else if (active) {
+      } else if (active && !isDeletedName) {
         insertTopK(activeBySlot[slot], i);
       } else {
         insertTopK(anyBySlot[slot], i);

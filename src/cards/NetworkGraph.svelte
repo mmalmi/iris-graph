@@ -91,6 +91,12 @@
     { value: "spiral", label: "Spiral" },
   ];
 
+  const LABEL_MODE_OPTIONS: readonly { value: GraphLabelMode; label: string }[] = [
+    { value: "off", label: "Off" },
+    { value: "topics", label: "Topics" },
+    { value: "users", label: "Top users" },
+  ];
+
   function readLayoutQueryParam(): GraphLayoutAlgorithm | null {
     if (typeof window === "undefined") return null;
     const raw = new URLSearchParams(window.location.search).get("layout");
@@ -168,6 +174,7 @@
     onViewAsUser: (pubKey: string) => void;
     onResetToDefault: () => void;
     onClickBackground?: () => void;
+    onBackTopic?: () => void;
     onLiveCardExpandedChange?: (expanded: boolean) => void;
   }
 
@@ -189,6 +196,7 @@
     onViewAsUser,
     onResetToDefault,
     onClickBackground = undefined,
+    onBackTopic = undefined,
     onLiveCardExpandedChange = undefined,
   }: Props = $props();
 
@@ -242,8 +250,6 @@
   let clusterCount = $state(0);
   let clustersRevision = $state(0);
   let graphDataRevision = $state(0);
-  let topicsLoading = $state(false);
-  let topicsProgress = $state<{ done: number; total: number } | null>(null);
   let clusterTopicLabelsMap = $state<Map<number, ClusterTopicLabel>>(new Map());
   let hoveredCluster = $state<{
     id: number;
@@ -721,32 +727,23 @@
     const rev = clustersRevision;
     const r = renderer;
     if (!enabled || rev <= 0 || !r) {
-      topicsLoading = false;
-      topicsProgress = null;
       clusterTopicLabelsMap = new Map();
       hoveredCluster = null;
       selectedClusterId = null;
       return;
     }
-    const reqs = r.getClusterSampleRequests(28, 12);
+    const reqs = r.getClusterSampleRequests(28, 16);
     if (reqs.length === 0) {
-      topicsLoading = false;
-      topicsProgress = null;
       return;
     }
-    topicsLoading = true;
-    topicsProgress = { done: 0, total: Math.max(1, Math.ceil(reqs.length / 2)) };
     const cancel = startClusterTopicLabeling(reqs, {
-      onUpdate: (labels, progress) => {
+      onUpdate: (labels) => {
         r.setClusterTopicLabels(labels);
         clusterTopicLabelsMap = new Map(labels);
-        topicsProgress = progress;
       },
       onDone: (labels) => {
         r.setClusterTopicLabels(labels);
         clusterTopicLabelsMap = new Map(labels);
-        topicsLoading = false;
-        topicsProgress = null;
       },
     });
     return () => {
@@ -1462,12 +1459,6 @@
     label: opt === INFINITE_GRAPH_MAX_CLUSTERS ? "∞" : String(opt),
   }));
 
-  const labelModeOptions = $derived<readonly { value: GraphLabelMode; label: string }[]>([
-    { value: "off", label: "Off" },
-    { value: "topics", label: topicsLoading ? "Topics…" : "Topics" },
-    { value: "users", label: "Top users" },
-  ]);
-
   function setShowDistance(next: number) {
     settingsStore.update({ graphMaxDistance: next });
   }
@@ -1924,11 +1915,9 @@
         <GlassSelect
           ariaLabel="Cluster labels"
           label="Labels"
-          title={topicsLoading && topicsProgress
-            ? `Sampling posts for cluster topics (${topicsProgress.done}/${topicsProgress.total})`
-            : "Show cluster topics or top representative users"}
+          title="Show cluster topics or top representative users"
           value={labelMode}
-          options={labelModeOptions}
+          options={LABEL_MODE_OPTIONS}
           onChange={handleLabelModeChange}
           minMenuWidth={128}
         />
@@ -1987,7 +1976,7 @@
         <div class="mt-2 flex flex-wrap gap-1">
           {#each hoveredClusterPreview.topic.topTerms.slice(0, 6) as term}
             <span class="px-2 py-0.5 rounded-full bg-violet-500/15 border border-violet-300/25 text-[11px] text-violet-100">
-              {term.label.startsWith("#") ? term.label : `#${term.label}`} <span class="text-violet-300/75">{term.authors}</span>
+              {term.label.startsWith("#") ? term.label : `#${term.label}`}
             </span>
           {/each}
         </div>
@@ -2020,9 +2009,6 @@
             <div class="text-sm font-semibold text-white truncate">{selectedClusterCard.title}</div>
             <div class="text-[11px] text-slate-400">
               {formatCompact(selectedClusterCard.size)} users
-              {#if selectedClusterCard.topic}
-                · {selectedClusterCard.topic.sampledAuthors} sampled
-              {/if}
             </div>
           </div>
         </div>
@@ -2066,9 +2052,6 @@
                   title={`Highlight #${term.searchTag} authors across the graph`}
                 >
                   <span>{term.label.startsWith("#") ? term.label : `#${term.label}`}</span>
-                  <span class="text-[10px] text-slate-300/75 tabular-nums">
-                    {term.authors}/{selectedClusterCard.topic.sampledAuthors}
-                  </span>
                 </button>
               {/each}
             </div>
@@ -2168,6 +2151,24 @@
       >
         <div class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10">
           <div class="flex items-center gap-2 min-w-0">
+            {#if $router.paramTopicTag}
+              <button
+                type="button"
+                data-testid="topic-back-btn"
+                onclick={() => (onBackTopic ? onBackTopic() : clearTopicView())}
+                aria-label="Go back"
+                title="Back"
+                class="inline-flex items-center justify-center w-7 h-7 -ml-1 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/90 transition-colors cursor-pointer shrink-0"
+              >
+                <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
+                  <path
+                    fill-rule="evenodd"
+                    d="M17 10a.75.75 0 0 1-.75.75H5.612l4.158 3.96a.75.75 0 1 1-1.04 1.08l-5.5-5.25a.75.75 0 0 1 0-1.08l5.5-5.25a.75.75 0 1 1 1.04 1.08L5.612 9.25H16.25A.75.75 0 0 1 17 10Z"
+                    clip-rule="evenodd"
+                  />
+                </svg>
+              </button>
+            {/if}
             <span class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-amber-400/20 text-amber-300 shrink-0">
               <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
                 <path d="M10.868 2.884c-.321-.772-1.415-.772-1.736 0l-1.83 4.401-4.753.381c-.833.067-1.171 1.107-.536 1.651l3.62 3.102-1.106 4.637c-.194.813.691 1.456 1.405 1.02L10 15.591l4.069 2.485c.713.436 1.598-.207 1.404-1.02l-1.106-4.637 3.62-3.102c.635-.544.297-1.584-.536-1.65l-4.752-.382-1.831-4.401z" />

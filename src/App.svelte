@@ -50,7 +50,7 @@
     buildRepostEventDraft,
   } from "./utils/noteParser";
   import { encodeTopicRoutePath, getRouteState, navigate, router } from "./utils/router";
-  import { getActiveTopicView } from "./utils/topicFocus";
+  import { clearTopicView, getActiveTopicView } from "./utils/topicFocus";
   import { settingsStore } from "./utils/settings";
   import {
     appSettings,
@@ -142,6 +142,7 @@
   const isHomeRoot = $derived(normalizedViewAs === homeRoot);
 
   const paramSelectedUser = $derived($router.paramSelectedUser);
+  const paramTopicTag = $derived($router.paramTopicTag);
   const activeCardRoute = $derived(decodeCardRoute(paramSelectedUser));
   const selectedUser = $derived(
     activeCardRoute?.kind === "profile" ? activeCardRoute.pubKey : null
@@ -179,9 +180,13 @@
   });
   let panelMode = $state<PanelMode>(initialCardRoute ? "card" : "none");
   let canGoBackInCard = $state(false);
+  let canGoBackInHistory = $state(false);
 
+  const initialRouteKey =
+    initialCardRoute?.key ??
+    (initialRoute.paramTopicTag ? `topic:${initialRoute.paramTopicTag}` : null);
   const historyTrail: { locationKey: string; routeKey: string | null }[] = [
-    { locationKey: initialRoute.key, routeKey: initialCardRoute?.key ?? null },
+    { locationKey: initialRoute.key, routeKey: initialRouteKey },
   ];
   let historyCursor = 0;
 
@@ -320,11 +325,12 @@
     }
   });
 
-  // Track in-app navigation trail so the card Back button reliably returns to the previous card.
+  // Track in-app navigation trail so card and hashtag Back buttons reliably return to the previous route.
   $effect(() => {
     const locKey = routerKey;
     const navType = routerNavType;
-    const routeKey = activeCardRoute?.key ?? null;
+    const routeKey =
+      activeCardRoute?.key ?? (paramTopicTag ? `topic:${paramTopicTag}` : null);
     let cursor = historyCursor;
     const currentEntry = historyTrail[cursor];
 
@@ -348,6 +354,7 @@
     }
 
     historyCursor = cursor;
+    canGoBackInHistory = cursor > 0;
     canGoBackInCard = cursor > 0 && historyTrail[cursor - 1]?.routeKey !== null;
   });
 
@@ -733,6 +740,14 @@
       }
     }
     navigate("/");
+  }
+
+  function handleTopicBack() {
+    if (canGoBackInHistory) {
+      navigate(-1);
+      return;
+    }
+    clearTopicView();
   }
 
   function handleThreadAuthorResolved(eventId: string, pubKey: string) {
@@ -1477,6 +1492,7 @@
       onViewAsUser={handleViewAs}
       onResetToDefault={resetToDefault}
       onClickBackground={closePanel}
+      onBackTopic={handleTopicBack}
       onLiveCardExpandedChange={(expanded) => {
         liveCardExpanded = expanded;
       }}

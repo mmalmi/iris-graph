@@ -1283,4 +1283,64 @@ test.describe("iris-graph web app E2E", () => {
     await context.close();
     expect(pageErrors).toEqual([]);
   });
+
+  test("defaults cluster labels to Topics and supports Back navigation on /t/<tag> hashtag routes", async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    // 1. Fresh load defaults Labels to Topics
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(
+      () => /[1-9][0-9,]*\s+stars/.test(document.body.innerText || ""),
+      null,
+      { timeout: 25_000 }
+    );
+    const labelBtn = page.getByRole("button", { name: "Cluster labels" });
+    await expect(labelBtn).toBeVisible();
+    await expect(labelBtn).toContainText(/Topics/);
+
+    // 2. Navigating / -> /t/coffee -> /t/photography -> Back -> /t/coffee -> Back -> /
+    const searchInput = page.locator('input[placeholder*="Search"]');
+    await searchInput.fill("#coffee");
+    await searchInput.press("Enter");
+    await expect(page).toHaveURL(/\/t\/coffee$/);
+    await expect(page.getByTestId("topic-view-card")).toBeVisible();
+    await expect(page.getByTestId("topic-back-btn")).toBeVisible();
+
+    await searchInput.fill("#photography");
+    await searchInput.press("Enter");
+    await expect(page).toHaveURL(/\/t\/photography$/);
+    await expect(page.getByTestId("topic-view-card")).toContainText("#photography");
+
+    await page.getByTestId("topic-back-btn").click();
+    await expect(page).toHaveURL(/\/t\/coffee$/);
+    await expect(page.getByTestId("topic-view-card")).toContainText("#coffee");
+
+    // 3. Opening a profile from /t/coffee enables ProfileCard Back to return to /t/coffee
+    await page.getByTestId("topbar-viewing-as-toggle").click();
+    await expect(page.locator('[data-card-active="true"] [data-testid="card-back-btn"]')).toBeVisible();
+    await page.locator('[data-card-active="true"] [data-testid="card-back-btn"]').click();
+    await expect(page).toHaveURL(/\/t\/coffee$/);
+    await expect(page.getByTestId("topic-back-btn")).toBeVisible();
+
+    // 4. Back from /t/coffee returns to /
+    await page.getByTestId("topic-back-btn").click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByTestId("topic-view-card")).toBeHidden();
+
+    // 5. Direct landing on /t/bitcoin still shows Back and returns to /
+    await page.goto(`${baseUrl}/t/bitcoin`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("topic-view-card")).toBeVisible();
+    await expect(page.getByTestId("topic-back-btn")).toBeVisible();
+    await page.getByTestId("topic-back-btn").click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByTestId("topic-view-card")).toBeHidden();
+
+    await context.close();
+    expect(pageErrors).toEqual([]);
+  });
 });
