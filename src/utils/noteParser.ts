@@ -208,9 +208,28 @@ export function mergeNoteMedia(primary: NoteMedia[], extra: NoteMedia[]): NoteMe
   return out;
 }
 
+const eventMediaCache = new WeakMap<object, readonly NoteMedia[]>();
+
+/**
+ * Extract and cache deduplicated image/video media items for a Nostr event
+ * (combining lifted content URLs and NIP-92 `imeta` metadata).
+ */
+export function getEventMedia(event: {
+  content: string;
+  tags?: readonly string[][];
+}): readonly NoteMedia[] {
+  const cached = eventMediaCache.get(event);
+  if (cached !== undefined) return cached;
+  const media = mergeNoteMedia(
+    parseNoteContent(event.content, event.tags).media,
+    extractImetaMedia(event.tags)
+  );
+  eventMediaCache.set(event, media);
+  return media;
+}
+
 export function eventHasMedia(event: { content: string; tags?: readonly string[][] }): boolean {
-  if (parseNoteContent(event.content).media.length > 0) return true;
-  return extractImetaMedia(event.tags).length > 0;
+  return getEventMedia(event).length > 0;
 }
 
 /**

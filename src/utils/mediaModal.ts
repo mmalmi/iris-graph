@@ -1,3 +1,5 @@
+import type { NostrEvent } from "nostr-pubsub";
+
 export interface MediaModalItem {
   kind: "image" | "video";
   url: string;
@@ -5,6 +7,8 @@ export interface MediaModalItem {
   blurhash?: string;
   width?: number;
   height?: number;
+  /** Optional source post event so lightbox viewers (e.g. from Media Grid) can open the thread. */
+  event?: NostrEvent;
 }
 
 export type CarouselSlide = {

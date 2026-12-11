@@ -1,5 +1,6 @@
 <script lang="ts" module>
   import type { ClusterTopicLabel } from "../utils/clusterTopicLabeler";
+  import type { PostAuthorMeta } from "../utils/noteEngagementCache";
 
   export interface ClusterUserPreview {
     pubKey: string;
@@ -16,6 +17,8 @@
     colorCss: string;
     topic?: ClusterTopicLabel;
     users: ClusterUserPreview[];
+    feedAuthors?: string[];
+    authorHints?: ReadonlyMap<string, PostAuthorMeta>;
   }
 
   export interface ProfileClusterBadge {
@@ -26,10 +29,17 @@
 </script>
 
 <script lang="ts">
+  import type { NostrEvent } from "nostr-pubsub";
   import Avatar from "../ui/Avatar.svelte";
   import CardHeader from "../ui/CardHeader.svelte";
+  import HorizontalScrollArrows from "../ui/HorizontalScrollArrows.svelte";
+  import MediaModal from "../ui/MediaModal.svelte";
   import UserName from "../ui/UserName.svelte";
+  import UserPostsFeed from "../ui/UserPostsFeed.svelte";
+  import ZapModal, { type ZapModalTarget } from "../ui/ZapModal.svelte";
   import { clearHoveredGraphUser, setHoveredGraphUser } from "../utils/hoverHighlight";
+  import { horizontalWheelScroll } from "../utils/infiniteScroll";
+  import type { MediaModalItem } from "../utils/mediaModal";
   import { openTopicView } from "../utils/topicFocus";
   import { graphClient } from "../worker/graphClient";
 
@@ -37,6 +47,22 @@
     clusterId: number;
     summary: ClusterCardSummary | null;
     active?: boolean;
+    currentUser?: string;
+    signedInPubKey?: string | null;
+    canWrite?: boolean;
+    viewerFollowedSet?: ReadonlySet<string>;
+    viewerMutedSet?: ReadonlySet<string>;
+    onToggleFollow?: (targetPubKey: string, shouldFollow: boolean) => void;
+    onToggleMute?: (targetPubKey: string, shouldMute: boolean) => void;
+    onLikePost?: (
+      target: NostrEvent,
+      content?: string,
+      emojiTag?: string[]
+    ) => Promise<NostrEvent | null>;
+    onRepostPost?: (target: NostrEvent) => Promise<NostrEvent | null>;
+    onReplyPost?: (target: NostrEvent, content: string) => Promise<NostrEvent | null>;
+    onOpenThread?: (event: NostrEvent) => void;
+    onRequireSignIn?: () => void;
     onScrollEl?: (el: HTMLDivElement | null) => void;
     onBack?: () => void;
     onClose?: () => void;
@@ -47,6 +73,18 @@
     clusterId,
     summary = null,
     active = true,
+    currentUser = "",
+    signedInPubKey = null,
+    canWrite = false,
+    viewerFollowedSet = undefined,
+    viewerMutedSet = undefined,
+    onToggleFollow = undefined,
+    onToggleMute = undefined,
+    onLikePost = undefined,
+    onRepostPost = undefined,
+    onReplyPost = undefined,
+    onOpenThread = undefined,
+    onRequireSignIn = undefined,
     onScrollEl = undefined,
     onBack = undefined,
     onClose = undefined,
@@ -54,6 +92,10 @@
   }: Props = $props();
 
   let localScrollEl = $state<HTMLDivElement | null>(null);
+  let coreStripEl = $state<HTMLDivElement | null>(null);
+  let mediaModal = $state<{ items: MediaModalItem[]; index: number } | null>(null);
+  let zapTarget = $state<ZapModalTarget | null>(null);
+  let lastPaidZap = $state<{ noteId: string; amountSats: number; seq: number } | null>(null);
 
   const displaySummary = $derived<ClusterCardSummary>(
     summary && summary.id === clusterId
@@ -64,7 +106,27 @@
           size: 0,
           colorCss: "#a78bfa",
           users: [],
+          feedAuthors: [],
         }
+  );
+
+  const feedAuthors = $derived.by(() => {
+    if (displaySummary.feedAuthors && displaySummary.feedAuthors.length > 0) {
+      return displaySummary.feedAuthors;
+    }
+    return displaySummary.users.map((u) => u.pubKey);
+  });
+
+  const clusterFeedKey = $derived(
+    feedAuthors.length > 0
+      ? `cluster:${clusterId}:${feedAuthors.length}:${feedAuthors[0]}:${feedAuthors[feedAuthors.length - 1]}`
+      : `cluster:${clusterId}:empty`
+  );
+
+  const feedScopeLabel = $derived(
+    feedAuthors.length > 0 && displaySummary.size > feedAuthors.length
+      ? `top ${feedAuthors.length} in feed`
+      : null
   );
 
   function formatCompact(n: number): string {
@@ -72,6 +134,44 @@
     if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1)}k`;
     return String(n);
   }
+
+  function handleOpenMedia(items: MediaModalItem[], index: number) {
+    if (items.length === 0) return;
+    mediaModal = { items, index };
+  }
+
+  function handleCloseMedia() {
+    mediaModal = null;
+  }
+
+  function handleMediaIndexChange(index: number) {
+    if (mediaModal) mediaModal = { ...mediaModal, index };
+  }
+
+  function handleOpenZap(target: ZapModalTarget) {
+    zapTarget = target;
+  }
+
+  function handleCloseZap() {
+    zapTarget = null;
+  }
+
+  function handleZapPaid(amountSats: number, paidTarget: ZapModalTarget) {
+    if (paidTarget.targetEvent?.id) {
+      const noteId = paidTarget.targetEvent.id.toLowerCase();
+      lastPaidZap = {
+        noteId,
+        amountSats,
+        seq: (lastPaidZap?.seq ?? 0) + 1,
+      };
+    }
+  }
+
+  $effect(() => {
+    void clusterId;
+    mediaModal = null;
+    zapTarget = null;
+  });
 
   $effect(() => {
     onScrollEl?.(localScrollEl);
@@ -104,8 +204,8 @@
           {displaySummary.title}
         </div>
         {#if displaySummary.size > 0}
-          <div class="text-[11px] text-slate-400 leading-tight tabular-nums">
-            {formatCompact(displaySummary.size)} users
+          <div class="text-[11px] text-slate-400 leading-tight tabular-nums truncate">
+            {formatCompact(displaySummary.size)} users{#if feedScopeLabel} · {feedScopeLabel}{/if}
           </div>
         {/if}
       </div>
@@ -115,7 +215,7 @@
   <div
     bind:this={localScrollEl}
     data-testid="cluster-scroll-body"
-    class="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 py-2.5 space-y-3"
+    class="flex-1 min-h-0 overflow-y-auto overscroll-contain [overflow-anchor:auto] px-3.5 py-2.5 space-y-3"
   >
     {#if displaySummary.topic?.languageBreakdown?.length}
       <div class="flex flex-wrap gap-1.5">
@@ -149,39 +249,48 @@
     {/if}
 
     {#if displaySummary.users.length > 0}
-      <div>
-        <div class="text-[11px] font-medium text-slate-400 mb-1.5">Core people</div>
-        <div class="flex flex-col gap-0.5">
-          {#each displaySummary.users as u (u.pubKey)}
-            <button
-              type="button"
-              onmouseenter={() => {
-                setHoveredGraphUser(u.pubKey);
-                graphClient.prefetchProfileCard(u.pubKey);
-              }}
-              onmouseleave={() => clearHoveredGraphUser(u.pubKey)}
-              onclick={() => {
-                clearHoveredGraphUser(u.pubKey);
-                onSelectUser(u.pubKey);
-              }}
-              class="flex items-center gap-2.5 px-2 py-1.5 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
-            >
-              <Avatar
-                width={28}
-                showBadge={false}
-                pubKey={u.pubKey}
-                name={u.name}
-                nip05={u.nip05}
-                picture={u.picture}
-              />
-              <UserName
-                pubKey={u.pubKey}
-                name={u.name}
-                nip05={u.nip05}
-                className="text-xs font-medium text-slate-100 truncate"
-              />
-            </button>
-          {/each}
+      <div class="flex flex-col gap-1">
+        <div class="text-[11px] font-medium text-slate-400">Core people</div>
+        <div class="hscroll-wrap relative min-w-0">
+          <div
+            bind:this={coreStripEl}
+            use:horizontalWheelScroll={true}
+            data-testid="cluster-core-people-strip"
+            class="flex items-start gap-2 overflow-x-auto overscroll-x-contain no-scrollbar py-1 px-0.5 select-none"
+          >
+            {#each displaySummary.users as u (u.pubKey)}
+              <button
+                type="button"
+                onmouseenter={() => {
+                  setHoveredGraphUser(u.pubKey);
+                  graphClient.prefetchProfileCard(u.pubKey);
+                }}
+                onmouseleave={() => clearHoveredGraphUser(u.pubKey)}
+                onclick={() => {
+                  clearHoveredGraphUser(u.pubKey);
+                  onSelectUser(u.pubKey);
+                }}
+                class="group shrink-0 w-[56px] flex flex-col items-center gap-1 rounded-xl p-1 hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <Avatar
+                  width={34}
+                  showBadge={false}
+                  showTooltip={false}
+                  pubKey={u.pubKey}
+                  name={u.name}
+                  nip05={u.nip05}
+                  picture={u.picture}
+                />
+                <UserName
+                  pubKey={u.pubKey}
+                  name={u.name}
+                  nip05={u.nip05}
+                  className="w-full text-center text-[10px] font-medium text-slate-200 group-hover:text-white truncate leading-tight"
+                />
+              </button>
+            {/each}
+          </div>
+          <HorizontalScrollArrows target={coreStripEl} compact={true} />
         </div>
       </div>
     {:else if displaySummary.size === 0}
@@ -189,5 +298,46 @@
         Loading community details…
       </div>
     {/if}
+
+    {#if feedAuthors.length > 0}
+      <UserPostsFeed
+        mode="cluster"
+        authors={feedAuthors}
+        feedKey={clusterFeedKey}
+        authorHints={displaySummary.authorHints}
+        {active}
+        viewerPubKey={signedInPubKey ?? currentUser}
+        {signedInPubKey}
+        {canWrite}
+        {viewerFollowedSet}
+        {viewerMutedSet}
+        {onToggleFollow}
+        {onToggleMute}
+        {onLikePost}
+        {onRepostPost}
+        {onReplyPost}
+        onOpenMedia={handleOpenMedia}
+        onOpenZap={handleOpenZap}
+        {onOpenThread}
+        {lastPaidZap}
+        {onRequireSignIn}
+      />
+    {/if}
   </div>
+
+  <MediaModal
+    open={mediaModal !== null}
+    items={mediaModal?.items ?? []}
+    index={mediaModal?.index ?? 0}
+    onClose={handleCloseMedia}
+    onIndexChange={handleMediaIndexChange}
+    {onOpenThread}
+  />
+
+  <ZapModal
+    open={zapTarget !== null}
+    target={zapTarget}
+    onClose={handleCloseZap}
+    onPaid={handleZapPaid}
+  />
 </div>

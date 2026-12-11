@@ -1355,6 +1355,7 @@
     index={mediaModal?.index ?? 0}
     onClose={handleCloseMedia}
     onIndexChange={handleMediaIndexChange}
+    {onOpenThread}
   />
 
   <ZapModal

@@ -39,9 +39,11 @@
     LiveStreamMode,
   } from "../utils/liveActivityStream";
   import {
+    MAX_FEED_AUTHORS_PER_REQ,
     requestMissingProfiles,
     subscribeLocalListActions,
   } from "../utils/liveNostr";
+  import type { PostAuthorMeta } from "../utils/noteEngagementCache";
   import { LiveWhisperThrottle } from "../utils/liveWhisperThrottle";
   import {
     defaultGraphNodeLimit,
@@ -1694,6 +1696,38 @@
     };
   });
 
+  // Keep cluster feed authors & author hints decoupled from async topic label updates
+  // so ClusterCard's feed starts loading immediately and never resets when labels settle.
+  const activeClusterFeedSource = $derived.by<{
+    cid: number;
+    feedAuthors: string[];
+    authorHints: Map<string, PostAuthorMeta>;
+  } | null>(() => {
+    void graphDataRevision;
+    void clustersRevision;
+    const cid = activeClusterId;
+    const r = renderer;
+    const d = graphData;
+    if (cid === null || !r) return null;
+    const feedAuthors = r.getClusterFeedAuthors(cid, MAX_FEED_AUTHORS_PER_REQ);
+    const authorHints = new Map<string, PostAuthorMeta>();
+    if (d) {
+      for (let i = 0; i < feedAuthors.length; i++) {
+        const pk = feedAuthors[i]!;
+        const idx = pubKeyIndexMap.get(pk);
+        if (idx === undefined) continue;
+        authorHints.set(pk, {
+          name: d.names[idx] ?? "",
+          nip05: d.nip05s[idx] || undefined,
+          picture: d.pictures[idx],
+          distance: d.distances[idx] ?? 1000,
+          mutualCount: d.mutualFriendCounts[idx] ?? 0,
+        });
+      }
+    }
+    return { cid, feedAuthors, authorHints };
+  });
+
   const activeClusterCardSummary = $derived.by<ClusterCardSummary | null>(() => {
     void graphDataRevision;
     void clustersRevision;
@@ -1702,13 +1736,16 @@
     const topic = clusterTopicLabelsMap.get(cid);
     const summary = clusterSummaryById.get(cid);
     if (!topic && !summary) return null;
+    const feedSource = activeClusterFeedSource?.cid === cid ? activeClusterFeedSource : null;
     return {
       id: cid,
       title: topic?.label || summary?.label || `Cluster ${cid + 1}`,
       size: summary?.size ?? 0,
       colorCss: summary?.colorCss ?? "#a78bfa",
       topic,
-      users: resolveClusterUsers(cid, 8),
+      users: resolveClusterUsers(cid, 12),
+      feedAuthors: feedSource?.feedAuthors ?? [],
+      authorHints: feedSource?.authorHints,
     };
   });
 

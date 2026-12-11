@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { NostrEvent } from "nostr-pubsub";
   import { portal } from "../utils/infiniteScroll";
   import {
     buildMediaModalSlides,
@@ -20,9 +21,17 @@
     index: number;
     onClose: () => void;
     onIndexChange?: (index: number) => void;
+    onOpenThread?: (event: NostrEvent) => void;
   }
 
-  let { open, items, index, onClose, onIndexChange = undefined }: Props = $props();
+  let {
+    open,
+    items,
+    index,
+    onClose,
+    onIndexChange = undefined,
+    onOpenThread = undefined,
+  }: Props = $props();
 
   const itemsKey = $derived(items.map((item) => `${item.kind}:${item.url}`).join("\n"));
 
@@ -379,6 +388,30 @@
           <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z" />
         </svg>
       </button>
+
+      {#if onOpenThread && activeSlide.item.event}
+        {@const sourceEvent = activeSlide.item.event}
+        <button
+          type="button"
+          data-carousel-control
+          data-testid="media-modal-open-post"
+          onclick={() => {
+            onClose();
+            onOpenThread(sourceEvent);
+          }}
+          class="absolute right-3 top-3 z-30 inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-black/55 hover:bg-black/80 border border-white/15 text-xs font-semibold text-white transition cursor-pointer"
+          title="Open original post"
+        >
+          <span>View post</span>
+          <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
+            <path
+              fill-rule="evenodd"
+              d="M5.22 14.78a.75.75 0 001.06 0l7.22-7.22v5.69a.75.75 0 001.5 0v-7.5a.75.75 0 00-.75-.75h-7.5a.75.75 0 000 1.5h5.69l-7.22 7.22a.75.75 0 000 1.06z"
+              clip-rule="evenodd"
+            />
+          </svg>
+        </button>
+      {/if}
 
       <div class="pointer-events-none absolute inset-0 z-10 flex items-center justify-center px-4 py-14 sm:px-10 sm:py-16">
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->

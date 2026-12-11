@@ -928,6 +928,26 @@ export function subscribeLocalListActions(fn: LocalListActionListener): () => vo
   return () => localListActionListeners.delete(fn);
 }
 
+export const MAX_FEED_AUTHORS_PER_REQ = 160;
+const HARD_MAX_FEED_AUTHORS = 256;
+const MULTI_AUTHOR_FAST_SETTLE_GRACE_MS = 450;
+
+export function normalizeFeedAuthors(
+  pubKeys: readonly string[],
+  maxAuthors = HARD_MAX_FEED_AUTHORS
+): string[] {
+  const cap = Math.max(1, Math.min(HARD_MAX_FEED_AUTHORS, Math.floor(maxAuthors)));
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < pubKeys.length && unique.length < cap; i++) {
+    const pk = pubKeys[i]?.trim().toLowerCase();
+    if (!pk || !HEX_64.test(pk) || seen.has(pk)) continue;
+    seen.add(pk);
+    unique.push(pk);
+  }
+  return unique;
+}
+
 export interface FetchUserPostsPageOptions {
   kinds?: readonly number[];
   until?: number;
@@ -939,19 +959,24 @@ export interface FetchUserPostsPageOptions {
 }
 
 /**
- * Fetch a page of events by `pubKey` for the given Nostr `kinds` (defaults to `[1]`)
- * from active relays (non-blocking, streams incremental updates via `onUpdate` and resolves
- * on EOSE/timeout).
+ * Fetch a page of events authored by one or more `pubKeys` for the given Nostr `kinds`
+ * (defaults to `[1]`) in a single relay REQ (bounded to <= 256 authors so filter JSON stays
+ * well under relay and 32 KiB transport limits). Streams incremental updates via `onUpdate`
+ * and settles early once fast relays deliver enough multi-author events.
  */
-export function fetchUserPostsPage(
-  pubKey: string,
+export function fetchAuthorsPostsPage(
+  pubKeys: readonly string[],
   options?: FetchUserPostsPageOptions
 ): { promise: Promise<NostrEvent[]>; cancel: () => void } {
-  const pk = pubKey.trim().toLowerCase();
-  if (!HEX_64.test(pk) || (typeof WebSocket === "undefined" && !options?.websocketImplementation)) {
+  const uniqueAuthors = normalizeFeedAuthors(pubKeys, HARD_MAX_FEED_AUTHORS);
+  if (
+    uniqueAuthors.length === 0 ||
+    (typeof WebSocket === "undefined" && !options?.websocketImplementation)
+  ) {
     return { promise: Promise.resolve([]), cancel: () => {} };
   }
 
+  const authorSet = new Set(uniqueAuthors);
   const kinds =
     options?.kinds && options.kinds.length > 0 ? Array.from(new Set(options.kinds)) : [1];
   const allowedKinds = new Set(kinds);
@@ -960,6 +985,7 @@ export function fetchUserPostsPage(
   let sub: RuntimeSubscription | null = null;
   let releaseRuntime: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
   let emitTimer: ReturnType<typeof setTimeout> | null = null;
   const byId = new Map<string, NostrEvent>();
 
@@ -976,6 +1002,10 @@ export function fetchUserPostsPage(
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
+    }
+    if (graceTimer !== null) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
     }
     if (emitTimer !== null) {
       clearTimeout(emitTimer);
@@ -997,6 +1027,7 @@ export function fetchUserPostsPage(
       try {
         const timeoutMs = options?.timeoutMs ?? 3_500;
         const limit = Math.max(1, Math.min(80, options?.limit ?? 12));
+        const fastSettleMin = uniqueAuthors.length > 1 ? Math.min(limit, 24) : 0;
         const { runtime, release } = await acquireLiveRuntime({
           relays: options?.relays,
           timeoutMs,
@@ -1011,7 +1042,7 @@ export function fetchUserPostsPage(
 
         const filter: { kinds: number[]; authors: string[]; limit: number; until?: number } = {
           kinds,
-          authors: [pk],
+          authors: uniqueAuthors,
           limit,
         };
         if (typeof options?.until === "number" && Number.isFinite(options.until)) {
@@ -1022,16 +1053,21 @@ export function fetchUserPostsPage(
           [filter],
           {
             onEvent: (ev: NostrEvent) => {
-              if (settled || !allowedKinds.has(ev.kind) || ev.pubkey.toLowerCase() !== pk) return;
+              if (settled || !allowedKinds.has(ev.kind)) return;
+              const authorPk = ev.pubkey?.toLowerCase();
+              if (!authorPk || !authorSet.has(authorPk)) return;
               if (typeof filter.until === "number" && ev.created_at > filter.until) return;
               const eid = ev.id.toLowerCase();
               if (byId.has(eid)) return;
               byId.set(eid, {
                 ...ev,
                 id: eid,
-                pubkey: pk,
+                pubkey: authorPk,
                 tags: Array.isArray(ev.tags) ? ev.tags.map((t) => [...t]) : [],
               });
+              if (fastSettleMin > 0 && graceTimer === null && byId.size >= fastSettleMin) {
+                graceTimer = setTimeout(finish, MULTI_AUTHOR_FAST_SETTLE_GRACE_MS);
+              }
               if (options?.onUpdate && emitTimer === null) {
                 emitTimer = setTimeout(() => {
                   emitTimer = null;
@@ -1056,6 +1092,18 @@ export function fetchUserPostsPage(
   });
 
   return { promise, cancel: finish };
+}
+
+/**
+ * Fetch a page of events by `pubKey` for the given Nostr `kinds` (defaults to `[1]`)
+ * from active relays (non-blocking, streams incremental updates via `onUpdate` and resolves
+ * on EOSE/timeout).
+ */
+export function fetchUserPostsPage(
+  pubKey: string,
+  options?: FetchUserPostsPageOptions
+): { promise: Promise<NostrEvent[]>; cancel: () => void } {
+  return fetchAuthorsPostsPage([pubKey], options);
 }
 
 const MAX_BATCH_EVENT_IDS = 60;

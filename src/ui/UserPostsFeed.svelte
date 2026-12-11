@@ -61,6 +61,7 @@
 </script>
 
 <script lang="ts">
+  import FeedMediaGrid from "./FeedMediaGrid.svelte";
   import FeedPageChunk from "./FeedPageChunk.svelte";
   import HorizontalScrollArrows from "./HorizontalScrollArrows.svelte";
   import UserPostItem, { type PostContextBadge } from "./UserPostItem.svelte";
@@ -71,14 +72,22 @@
     mergeFeedEventsWithoutViewportShift,
   } from "../utils/feedStability";
   import {
+    MAX_FEED_AUTHORS_PER_REQ,
+    fetchAuthorsPostsPage,
     fetchEventById,
     fetchEventsByIds,
     fetchNoteEngagementEvents,
     fetchProfileInteractionsPage,
     fetchUserPostsPage,
+    normalizeFeedAuthors,
     subscribeLocalPostedNotes,
   } from "../utils/liveNostr";
   import { untrack } from "svelte";
+  import {
+    readStoredFeedViewMode,
+    saveStoredFeedViewMode,
+    type FeedViewMode,
+  } from "../utils/mediaGrid";
   import type { MediaModalItem } from "../utils/mediaModal";
   import {
     MAX_QUERIED_ENGAGEMENTS,
@@ -110,12 +119,18 @@
 
   const INITIAL_NOTES_PAGE_SIZE = 20;
   const NEXT_NOTES_PAGE_SIZE = 24;
+  const INITIAL_CLUSTER_NOTES_PAGE_SIZE = 32;
+  const NEXT_CLUSTER_NOTES_PAGE_SIZE = 36;
+  const INITIAL_MEDIA_NOTES_PAGE_SIZE = 56;
+  const NEXT_MEDIA_NOTES_PAGE_SIZE = 64;
   const INITIAL_INTERACTION_PAGE_SIZE = 16;
   const NEXT_INTERACTION_PAGE_SIZE = 20;
   const ENGAGEMENT_BATCH_SIZE = 20;
   const MAX_CONSECUTIVE_EMPTY_FILTER_PAGES = 3;
+  const MAX_CONSECUTIVE_EMPTY_MEDIA_PAGES = 4;
   const FEED_PAGE_CHUNK_SIZE = 16;
   const INITIAL_FEED_COALESCE_MS = 140;
+  const MEDIA_GRID_SKELETON_TILES = Array.from({ length: 9 }, (_, i) => i);
 
   const NOTES_KINDS = [1, 20, 21, 22] as const;
   const REPOST_KINDS = [6, 16] as const;
@@ -127,6 +142,12 @@
     { id: "reposts", label: "Reposts" },
     { id: "media", label: "Media" },
     { id: "likes", label: "Likes" },
+  ];
+
+  const CLUSTER_FEED_TABS: readonly { id: "posts" | "replies" | "media"; label: string }[] = [
+    { id: "posts", label: "Posts" },
+    { id: "replies", label: "Replies" },
+    { id: "media", label: "Media" },
   ];
 
   function tabToStream(tab: ProfileFeedTab): FeedStreamKey {
@@ -142,18 +163,30 @@
     return NOTES_KINDS;
   }
 
-  function countTabMatches(tab: ProfileFeedTab, events: NostrEvent[]): number {
+  function countTabMatches(
+    tab: ProfileFeedTab,
+    events: NostrEvent[],
+    requireMedia = false
+  ): number {
     if (tab === "posts") {
       let c = 0;
-      for (const ev of events) if (ev.kind !== 1111 && !isReplyEvent(ev.tags)) c++;
+      for (const ev of events) {
+        if (ev.kind === 1111 || isReplyEvent(ev.tags)) continue;
+        if (requireMedia && !eventHasMedia(ev)) continue;
+        c++;
+      }
       return c;
     }
     if (tab === "replies") {
       let c = 0;
-      for (const ev of events) if (ev.kind === 1111 || isReplyEvent(ev.tags)) c++;
+      for (const ev of events) {
+        if (ev.kind !== 1111 && !isReplyEvent(ev.tags)) continue;
+        if (requireMedia && !eventHasMedia(ev)) continue;
+        c++;
+      }
       return c;
     }
-    if (tab === "media") {
+    if (tab === "media" || requireMedia) {
       let c = 0;
       for (const ev of events) if (eventHasMedia(ev)) c++;
       return c;
@@ -168,7 +201,11 @@
   }
 
   interface Props {
-    pubKey: string;
+    pubKey?: string;
+    authors?: readonly string[];
+    feedKey?: string;
+    mode?: "profile" | "cluster";
+    authorHints?: ReadonlyMap<string, PostAuthorMeta>;
     active?: boolean;
     author?: PostAuthorMeta;
     focusedPost?: FocusedPostRequest | null;
@@ -194,7 +231,11 @@
   }
 
   let {
-    pubKey,
+    pubKey = "",
+    authors = undefined,
+    feedKey = undefined,
+    mode = "profile",
+    authorHints = undefined,
     active = true,
     author = undefined,
     focusedPost = null,
@@ -215,15 +256,34 @@
     onRequireSignIn = undefined,
   }: Props = $props();
 
-  const normalizedPubKey = $derived(pubKey.toLowerCase());
+  const isClusterMode = $derived(mode === "cluster");
+  const normalizedPubKey = $derived(pubKey.trim().toLowerCase());
+  const normalizedAuthors = $derived(
+    isClusterMode ? normalizeFeedAuthors(authors ?? [], MAX_FEED_AUTHORS_PER_REQ) : []
+  );
+  const clusterAuthorSet = $derived(isClusterMode ? new Set(normalizedAuthors) : null);
+  const cacheScopeKey = $derived(
+    isClusterMode
+      ? feedKey?.trim() ||
+          `cluster:${normalizedAuthors.length}:${normalizedAuthors[0] ?? ""}:${normalizedAuthors[normalizedAuthors.length - 1] ?? ""}`
+      : normalizedPubKey
+  );
+  const canQueryFeed = $derived(
+    isClusterMode ? normalizedAuthors.length > 0 : Boolean(normalizedPubKey)
+  );
   const normalizedViewer = $derived(signedInPubKey?.toLowerCase() ?? null);
   const youPubKey = $derived((viewerPubKey ?? signedInPubKey)?.toLowerCase() ?? null);
-  const showYouTab = $derived(Boolean(youPubKey && youPubKey !== normalizedPubKey));
+  const showYouTab = $derived(!isClusterMode && Boolean(youPubKey && youPubKey !== normalizedPubKey));
   const visibleTabs = $derived<readonly { id: ProfileFeedTab; label: string }[]>(
-    showYouTab ? [...BASE_PROFILE_FEED_TABS, { id: "you", label: "You" }] : BASE_PROFILE_FEED_TABS
+    isClusterMode
+      ? CLUSTER_FEED_TABS
+      : showYouTab
+        ? [...BASE_PROFILE_FEED_TABS, { id: "you", label: "You" }]
+        : BASE_PROFILE_FEED_TABS
   );
 
   let activeTab = $state<ProfileFeedTab>("posts");
+  let feedView = $state<FeedViewMode>("feed");
   let buckets = $state<ProfileBuckets>(createEmptyProfileBuckets());
   let loadingStreams = $state<Record<FeedStreamKey, boolean>>({
     notes: false,
@@ -287,8 +347,30 @@
     return (sectionEl.closest(".overflow-y-auto") as HTMLElement | null) ?? null;
   }
 
+  function getFeedViewStorageScope(currentMode: "profile" | "cluster", tab: ProfileFeedTab): string | null {
+    if (currentMode === "cluster") return `cluster:${tab}`;
+    if (tab === "media") return "profile:media";
+    return null;
+  }
+
+  function handleSelectFeedView(nextView: FeedViewMode) {
+    if (feedView === nextView) return;
+    feedView = nextView;
+    const scope = getFeedViewStorageScope(mode, activeTab);
+    if (scope) saveStoredFeedViewMode(scope, nextView);
+    emptyFilterStreak = 0;
+    autoFetchPaused = false;
+  }
+
+  function handleSelectTab(nextTab: ProfileFeedTab) {
+    if (activeTab === nextTab) return;
+    activeTab = nextTab;
+    const scope = getFeedViewStorageScope(mode, nextTab);
+    feedView = scope ? readStoredFeedViewMode(scope) : "feed";
+  }
+
   function isFeedViewportFrozen(stream: FeedStreamKey): boolean {
-    const store = getOrCreateProfileBuckets(normalizedPubKey);
+    const store = getOrCreateProfileBuckets(cacheScopeKey);
     if (store[stream].events.length === 0) return false;
     const scroller = getScrollContainer();
     if (!scroller) return store[stream].loaded;
@@ -296,9 +378,11 @@
     return scroller.scrollTop > Math.max(20, sectionTop - 24) || store[stream].loaded;
   }
 
-  // Sync bucket state when switching profiles
+  // Sync bucket state when switching profiles or clusters
   $effect(() => {
+    const scopeKey = cacheScopeKey;
     const pk = normalizedPubKey;
+    const cluster = isClusterMode;
     profileGen++;
     for (const key of ["notes", "reposts", "likes", "you"] as const) {
       activeFetches[key]?.cancel();
@@ -324,20 +408,22 @@
     openReplyIds = new Set();
     loadingStreams = { notes: false, reposts: false, likes: false, you: false };
 
-    const cached = getOrCreateProfileBuckets(pk);
-    if (cached.youViewerPubKey !== youPubKey) {
+    const cached = getOrCreateProfileBuckets(scopeKey);
+    if (!cluster && cached.youViewerPubKey !== youPubKey) {
       cached.you = createEmptyBucket();
       cached.youViewerPubKey = youPubKey;
     }
-    const fp = focusedPost;
+    const fp = !cluster ? focusedPost : null;
+    let initialTab: ProfileFeedTab = "posts";
     if (fp && fp.pubKey.toLowerCase() === pk && fp.event) {
-      activeTab = fp.event.kind === 1111 || isReplyEvent(fp.event.tags) ? "replies" : "posts";
+      initialTab = fp.event.kind === 1111 || isReplyEvent(fp.event.tags) ? "replies" : "posts";
       if (fp.event.pubkey.toLowerCase() === pk) {
         cached.notes.events = mergeSortedEvents(cached.notes.events, [fp.event]);
       }
-    } else {
-      activeTab = "posts";
     }
+    activeTab = initialTab;
+    const viewScope = getFeedViewStorageScope(cluster ? "cluster" : "profile", initialTab);
+    feedView = viewScope ? readStoredFeedViewMode(viewScope) : "feed";
     buckets = {
       notes: { ...cached.notes },
       reposts: { ...cached.reposts },
@@ -368,9 +454,10 @@
 
   // Reset only the "You" bucket when viewer changes on same profile
   $effect(() => {
+    if (isClusterMode) return;
     const pk = normalizedPubKey;
     const yp = youPubKey;
-    const cached = getOrCreateProfileBuckets(pk);
+    const cached = getOrCreateProfileBuckets(cacheScopeKey);
     if (cached.youViewerPubKey === yp) return;
     activeFetches.you?.cancel();
     activeFetches.you = undefined;
@@ -388,8 +475,12 @@
   });
 
   function loadStreamPage(stream: FeedStreamKey, initial: boolean) {
+    if (!canQueryFeed) return;
+    const scopeKey = cacheScopeKey;
     const pk = normalizedPubKey;
-    const store = getOrCreateProfileBuckets(pk);
+    const cluster = isClusterMode;
+    const clusterAuthors = normalizedAuthors;
+    const store = getOrCreateProfileBuckets(scopeKey);
     const bucket = store[stream];
     if (inFlightStreams[stream]) return;
     if (!initial && !bucket.hasMore) return;
@@ -398,16 +489,27 @@
     inFlightStreams[stream] = true;
     loadingStreams = { ...loadingStreams, [stream]: true };
 
+    const isMediaFocus = feedView === "media-grid" || activeTab === "media";
     const beforeIds = new Set(bucket.events.map((e) => e.id.toLowerCase()));
     const beforeTabCount =
-      tabToStream(activeTab) === stream ? countTabMatches(activeTab, bucket.events) : 0;
+      tabToStream(activeTab) === stream
+        ? countTabMatches(activeTab, bucket.events, feedView === "media-grid")
+        : 0;
 
     const until = !initial && bucket.oldestTs !== null ? bucket.oldestTs - 1 : undefined;
     const limit =
       stream === "notes"
-        ? initial
-          ? INITIAL_NOTES_PAGE_SIZE
-          : NEXT_NOTES_PAGE_SIZE
+        ? isMediaFocus
+          ? initial
+            ? INITIAL_MEDIA_NOTES_PAGE_SIZE
+            : NEXT_MEDIA_NOTES_PAGE_SIZE
+          : cluster
+            ? initial
+              ? INITIAL_CLUSTER_NOTES_PAGE_SIZE
+              : NEXT_CLUSTER_NOTES_PAGE_SIZE
+            : initial
+              ? INITIAL_NOTES_PAGE_SIZE
+              : NEXT_NOTES_PAGE_SIZE
         : initial
           ? INITIAL_INTERACTION_PAGE_SIZE
           : NEXT_INTERACTION_PAGE_SIZE;
@@ -455,23 +557,35 @@
       buckets = { ...buckets, [stream]: { ...store[stream] } };
     };
 
+    // Stream incremental batches on initial paint for fast time-to-first-post; for older
+    // infinite-scroll pages, commit once all fast relays settle so slower relays' mid-page
+    // timestamps sort cleanly into the bottom append instead of spilling into `deferredNewer`.
+    const streamOnUpdate = initial ? (batch: NostrEvent[]) => applyIncomingBatch(batch, false) : undefined;
     const req =
-      stream === "you"
-        ? youPubKey && youPubKey !== pk
-          ? fetchProfileInteractionsPage(pk, youPubKey, {
-              until,
-              limit,
-              timeoutMs: 3_500,
-              onUpdate: (batch) => applyIncomingBatch(batch, false),
-            })
-          : { promise: Promise.resolve<NostrEvent[]>([]), cancel: () => {} }
-        : fetchUserPostsPage(pk, {
+      cluster
+        ? fetchAuthorsPostsPage(clusterAuthors, {
             kinds: streamKinds(stream),
             until,
             limit,
             timeoutMs: 3_500,
-            onUpdate: (batch) => applyIncomingBatch(batch, false),
-          });
+            onUpdate: streamOnUpdate,
+          })
+        : stream === "you"
+          ? youPubKey && youPubKey !== pk
+            ? fetchProfileInteractionsPage(pk, youPubKey, {
+                until,
+                limit,
+                timeoutMs: 3_500,
+                onUpdate: streamOnUpdate,
+              })
+            : { promise: Promise.resolve<NostrEvent[]>([]), cancel: () => {} }
+          : fetchUserPostsPage(pk, {
+              kinds: streamKinds(stream),
+              until,
+              limit,
+              timeoutMs: 3_500,
+              onUpdate: streamOnUpdate,
+            });
     activeFetches[stream] = req;
 
     void req.promise.then((pageEvents) => {
@@ -511,10 +625,15 @@
       store[stream].hasMore = newCount > 0 && combined.length >= Math.min(3, limit);
 
       if (tabToStream(activeTab) === stream) {
-        const afterTabCount = countTabMatches(activeTab, store[stream].events);
+        const requireMedia = feedView === "media-grid";
+        const afterTabCount = countTabMatches(activeTab, store[stream].events, requireMedia);
+        const maxEmptyStreak =
+          requireMedia || activeTab === "media"
+            ? MAX_CONSECUTIVE_EMPTY_MEDIA_PAGES
+            : MAX_CONSECUTIVE_EMPTY_FILTER_PAGES;
         if (!initial && afterTabCount <= beforeTabCount && store[stream].hasMore) {
           emptyFilterStreak += 1;
-          if (emptyFilterStreak >= MAX_CONSECUTIVE_EMPTY_FILTER_PAGES) {
+          if (emptyFilterStreak >= maxEmptyStreak) {
             autoFetchPaused = true;
           }
         } else {
@@ -534,25 +653,30 @@
 
   // Trigger initial lazy load for the currently selected tab's backing stream
   $effect(() => {
-    const pk = normalizedPubKey;
+    const scopeKey = cacheScopeKey;
     const stream = activeStream;
     const _tab = activeTab;
     void _tab;
+    if (!canQueryFeed) return;
     emptyFilterStreak = 0;
     autoFetchPaused = false;
     fullPageStarts = new Set();
-    const store = getOrCreateProfileBuckets(pk);
+    const store = getOrCreateProfileBuckets(scopeKey);
     if (!store[stream].loaded && !inFlightStreams[stream]) {
       untrack(() => loadStreamPage(stream, true));
     }
   });
 
-  // Prepend optimistic local notes posted by this user
+  // Prepend optimistic local notes posted by this user (or a member of this cluster)
   $effect(() => {
+    const scopeKey = cacheScopeKey;
     const pk = normalizedPubKey;
+    const clusterSet = clusterAuthorSet;
     return subscribeLocalPostedNotes((event) => {
-      if (event.kind !== 1 || event.pubkey.toLowerCase() !== pk) return;
-      const store = getOrCreateProfileBuckets(pk);
+      if (event.kind !== 1) return;
+      const authorPk = event.pubkey.toLowerCase();
+      if (clusterSet ? !clusterSet.has(authorPk) : authorPk !== pk) return;
+      const store = getOrCreateProfileBuckets(scopeKey);
       const scroller = getScrollContainer();
       const atTop = !scroller || scroller.scrollTop <= 24;
       if (atTop) {
@@ -574,6 +698,7 @@
 
   // Inject and focus a specific live post clicked from the Live widget
   $effect(() => {
+    if (isClusterMode) return;
     const fp = focusedPost;
     const pk = normalizedPubKey;
     if (!fp || fp.pubKey.toLowerCase() !== pk) {
@@ -588,7 +713,7 @@
       activeTab = ev.kind === 1111 || isReplyEvent(ev.tags) ? "replies" : "posts";
       if (ev.pubkey.toLowerCase() === pk) {
         pinnedForeignEvent = null;
-        const store = getOrCreateProfileBuckets(pk);
+        const store = getOrCreateProfileBuckets(cacheScopeKey);
         store.notes.events = mergeSortedEvents(store.notes.events, [ev]);
         buckets = { ...buckets, notes: { ...store.notes } };
       } else {
@@ -602,7 +727,7 @@
     }
 
     if (targetId) {
-      const store = getOrCreateProfileBuckets(pk);
+      const store = getOrCreateProfileBuckets(cacheScopeKey);
       const localMatch =
         store.notes.events.find((e) => e.id.toLowerCase() === targetId) ??
         targetEventCache.get(targetId);
@@ -829,9 +954,41 @@
     return items;
   });
 
-  // Batch-fetch social-graph-filtered engagement stats for visible posts
+  const isMediaGridView = $derived(feedView === "media-grid");
+
+  const mediaGridItems = $derived.by<FeedDisplayItem[]>(() => {
+    if (!isMediaGridView) return [];
+    if (activeTab === "media") return visibleItems;
+    const out: FeedDisplayItem[] = [];
+    for (let i = 0; i < visibleItems.length; i++) {
+      const item = visibleItems[i]!;
+      if (eventHasMedia(item.event)) out.push(item);
+    }
+    return out;
+  });
+
+  // When switching into Media Grid or Media tab on a feed that only loaded a small text-only
+  // batch so far, automatically scan one larger media-sized page before declaring empty.
   $effect(() => {
-    if (!graphReady) return;
+    if (!active || !canQueryFeed) return;
+    const mediaFocused = isMediaGridView || activeTab === "media";
+    if (!mediaFocused) return;
+    const count = isMediaGridView ? mediaGridItems.length : visibleItems.length;
+    if (
+      count === 0 &&
+      currentBucket.loaded &&
+      currentBucket.hasMore &&
+      !loadingStreams[activeStream] &&
+      !autoFetchPaused &&
+      emptyFilterStreak < 2
+    ) {
+      untrack(() => loadStreamPage(activeStream, false));
+    }
+  });
+
+  // Batch-fetch social-graph-filtered engagement stats for visible posts (skipped in Media Grid!)
+  $effect(() => {
+    if (!graphReady || !active || isMediaGridView) return;
     const scope = engagementScopeKey;
     resetEngagementCachesForScope(scope);
     const unqueried: string[] = [];
@@ -873,15 +1030,19 @@
   });
 
   // Resolve social-graph distance & profile metadata for non-owner post & open-reply authors
+  // (skipped in Media Grid; cluster members already resolve synchronously via authorHints).
   $effect(() => {
+    if (!active || isMediaGridView) return;
     void engagementVersion;
-    const pkOwner = normalizedPubKey;
+    const pkOwner = isClusterMode ? "" : normalizedPubKey;
+    const hints = authorHints;
     const missingAuthors: string[] = [];
     const syncHits: Record<string, PostAuthorMeta> = {};
 
     const collectAuthor = (rawPk: string) => {
       const pk = rawPk.toLowerCase();
       if (pk === pkOwner) return;
+      if (hints?.has(pk)) return;
       if (resolvedAuthorKeys.has(pk) || requestedAuthorPks.has(pk)) return;
       const cached = graphClient.getCachedProfileSummary(pk);
       if (cached) {
@@ -1126,14 +1287,21 @@
     engagementVersion += 1;
   }
 
-  function resolveReplyAuthor(pk: string): PostAuthorMeta | undefined {
-    return pk === normalizedPubKey ? author : resolvedAuthors[pk];
+  function resolveFeedAuthor(pk: string): PostAuthorMeta | undefined {
+    if (!isClusterMode && pk === normalizedPubKey) return author;
+    return resolvedAuthors[pk] ?? authorHints?.get(pk);
   }
 
-  const deferredNewCount = $derived(countTabMatches(activeTab, currentBucket.deferredNewer));
+  function resolveReplyAuthor(pk: string): PostAuthorMeta | undefined {
+    return resolveFeedAuthor(pk);
+  }
+
+  const deferredNewCount = $derived(
+    countTabMatches(activeTab, currentBucket.deferredNewer, isMediaGridView)
+  );
 
   function handleFlushDeferredNewer() {
-    const store = getOrCreateProfileBuckets(normalizedPubKey);
+    const store = getOrCreateProfileBuckets(cacheScopeKey);
     const bucket = store[activeStream];
     if (bucket.deferredNewer.length === 0) return;
     bucket.events = mergeSortedEvents(bucket.events, bucket.deferredNewer);
@@ -1148,7 +1316,10 @@
     }
   }
 
+  const displayedCount = $derived(isMediaGridView ? mediaGridItems.length : visibleItems.length);
+
   const feedPages = $derived.by(() => {
+    if (isMediaGridView) return [];
     const grouped = groupStableFeedPages(visibleItems, FEED_PAGE_CHUNK_SIZE, fullPageStarts);
     fullPageStarts = grouped.nextFullPageStarts;
     return grouped.pages;
@@ -1156,19 +1327,21 @@
 
   const isStreamLoading = $derived(loadingStreams[activeStream]);
   const initialLoading = $derived(
-    (!currentBucket.loaded && isStreamLoading && visibleItems.length === 0) ||
+    !canQueryFeed ||
+      (!currentBucket.loaded && isStreamLoading && displayedCount === 0) ||
+      ((isMediaGridView || activeTab === "media") && isStreamLoading && displayedCount === 0) ||
       ((activeTab === "reposts" || activeTab === "likes" || activeTab === "you") &&
         resolvingTargets &&
-        visibleItems.length === 0)
+        displayedCount === 0)
   );
 
   const emptyMessage = $derived(
-    activeTab === "replies"
-      ? "No recent replies found."
-      : activeTab === "reposts"
-        ? "No recent reposts found."
-        : activeTab === "media"
-          ? "No recent media posts found."
+    isMediaGridView || activeTab === "media"
+      ? "No recent media posts found."
+      : activeTab === "replies"
+        ? "No recent replies found."
+        : activeTab === "reposts"
+          ? "No recent reposts found."
           : activeTab === "likes"
             ? "No recent likes found."
             : activeTab === "you"
@@ -1184,55 +1357,109 @@
 
 <section
   bind:this={sectionEl}
-  data-testid="profile-posts-section"
-  aria-label="Profile feeds"
+  data-testid={isClusterMode ? "cluster-posts-section" : "profile-posts-section"}
+  aria-label={isClusterMode ? "Cluster feeds" : "Profile feeds"}
   class="flex flex-col gap-2 pt-2.5 border-t border-slate-800/75"
 >
-  <div class="hscroll-wrap relative min-w-0">
-    <div
-      bind:this={tabsScrollEl}
-      use:horizontalWheelScroll={true}
-      role="tablist"
-      aria-label="Profile feeds"
-      data-testid="profile-feed-tabs"
-      class="flex items-center gap-1 overflow-x-auto overscroll-x-contain no-scrollbar py-0.5 select-none"
-    >
-      {#each visibleTabs as tab (tab.id)}
-        {@const active = activeTab === tab.id}
-        <button
-          type="button"
-          role="tab"
-          aria-selected={active}
-          data-testid={`profile-tab-${tab.id}`}
-          onclick={() => {
-            activeTab = tab.id;
-          }}
-          class={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap ${
-            active
-              ? "bg-violet-500/25 border-violet-400/55 text-white"
-              : "bg-slate-800/45 border-slate-700/50 text-slate-400 hover:text-slate-200 hover:bg-slate-800/75"
-          }`}
-        >
-          {tab.label}
-        </button>
-      {/each}
+  <div class="flex items-center gap-1.5 min-w-0">
+    <div class="hscroll-wrap relative flex-1 min-w-0">
+      <div
+        bind:this={tabsScrollEl}
+        use:horizontalWheelScroll={true}
+        role="tablist"
+        aria-label={isClusterMode ? "Cluster feeds" : "Profile feeds"}
+        data-testid={isClusterMode ? "cluster-feed-tabs" : "profile-feed-tabs"}
+        class="flex items-center gap-1 overflow-x-auto overscroll-x-contain no-scrollbar py-0.5 select-none"
+      >
+        {#each visibleTabs as tab (tab.id)}
+          {@const tabActive = activeTab === tab.id}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tabActive}
+            data-testid={isClusterMode ? `cluster-tab-${tab.id}` : `profile-tab-${tab.id}`}
+            onclick={() => handleSelectTab(tab.id)}
+            class={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap ${
+              tabActive
+                ? "bg-violet-500/25 border-violet-400/55 text-white"
+                : "bg-slate-800/45 border-slate-700/50 text-slate-400 hover:text-slate-200 hover:bg-slate-800/75"
+            }`}
+          >
+            {tab.label}
+          </button>
+        {/each}
+      </div>
+      <HorizontalScrollArrows target={tabsScrollEl} compact={true} />
     </div>
-    <HorizontalScrollArrows target={tabsScrollEl} compact={true} />
+
+    <div
+      role="group"
+      aria-label="Feed view"
+      data-testid="feed-view-switcher"
+      class="shrink-0 inline-flex items-center gap-0.5 p-0.5 rounded-full bg-slate-800/55 border border-slate-700/55 select-none"
+    >
+      <button
+        type="button"
+        data-testid="feed-view-feed"
+        aria-label="Feed view"
+        aria-pressed={!isMediaGridView}
+        title="Feed view"
+        onclick={() => handleSelectFeedView("feed")}
+        class={`grid h-6 w-6 place-items-center rounded-full transition-colors cursor-pointer ${
+          !isMediaGridView
+            ? "bg-violet-500/35 text-violet-100"
+            : "text-slate-400 hover:text-slate-100 hover:bg-slate-700/60"
+        }`}
+      >
+        <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
+          <path d="M3 4.5A1.5 1.5 0 0 1 4.5 3h11A1.5 1.5 0 0 1 17 4.5v2A1.5 1.5 0 0 1 15.5 8h-11A1.5 1.5 0 0 1 3 6.5v-2ZM3 11.5A1.5 1.5 0 0 1 4.5 10h11a1.5 1.5 0 0 1 1.5 1.5v4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 15.5v-4Z" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        data-testid="feed-view-media-grid"
+        aria-label="Media grid"
+        aria-pressed={isMediaGridView}
+        title="Media grid"
+        onclick={() => handleSelectFeedView("media-grid")}
+        class={`grid h-6 w-6 place-items-center rounded-full transition-colors cursor-pointer ${
+          isMediaGridView
+            ? "bg-violet-500/35 text-violet-100"
+            : "text-slate-400 hover:text-slate-100 hover:bg-slate-700/60"
+        }`}
+      >
+        <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
+          <path d="M2.5 3.75A1.25 1.25 0 0 1 3.75 2.5h3a1.25 1.25 0 0 1 1.25 1.25v3A1.25 1.25 0 0 1 6.75 8h-3A1.25 1.25 0 0 1 2.5 6.75v-3ZM10.5 3.75a1.25 1.25 0 0 1 1.25-1.25h4.5a1.25 1.25 0 0 1 1.25 1.25v3A1.25 1.25 0 0 1 16.25 8h-4.5a1.25 1.25 0 0 1-1.25-1.25v-3ZM2.5 11.75a1.25 1.25 0 0 1 1.25-1.25h3A1.25 1.25 0 0 1 8 11.75v4.5a1.25 1.25 0 0 1-1.25 1.25h-3a1.25 1.25 0 0 1-1.25-1.25v-4.5ZM10.5 11.75a1.25 1.25 0 0 1 1.25-1.25h4.5a1.25 1.25 0 0 1 1.25 1.25v4.5a1.25 1.25 0 0 1-1.25 1.25h-4.5a1.25 1.25 0 0 1-1.25-1.25v-4.5Z" />
+        </svg>
+      </button>
+    </div>
   </div>
 
   {#if initialLoading}
-    <div data-testid="profile-posts-loading" class="delayed-loading flex flex-col gap-2 min-h-[160px]" role="status">
-      <div class="rounded-xl glass-card p-3 flex flex-col gap-2">
-        <div class="h-2.5 w-24 rounded bg-slate-700/50 animate-pulse"></div>
-        <div class="h-3 w-full rounded bg-slate-700/40 animate-pulse"></div>
-        <div class="h-3 w-3/4 rounded bg-slate-700/40 animate-pulse"></div>
+    {#if isMediaGridView}
+      <div
+        data-testid="media-grid-loading"
+        class="delayed-loading grid grid-cols-3 gap-[2px] rounded-xl overflow-hidden"
+        role="status"
+      >
+        {#each MEDIA_GRID_SKELETON_TILES as tile (tile)}
+          <div class="aspect-square bg-slate-800/60 animate-pulse"></div>
+        {/each}
       </div>
-      <div class="rounded-xl glass-card p-3 flex flex-col gap-2">
-        <div class="h-2.5 w-20 rounded bg-slate-700/50 animate-pulse"></div>
-        <div class="h-3 w-5/6 rounded bg-slate-700/40 animate-pulse"></div>
+    {:else}
+      <div data-testid="profile-posts-loading" class="delayed-loading flex flex-col gap-2 min-h-[160px]" role="status">
+        <div class="rounded-xl glass-card p-3 flex flex-col gap-2">
+          <div class="h-2.5 w-24 rounded bg-slate-700/50 animate-pulse"></div>
+          <div class="h-3 w-full rounded bg-slate-700/40 animate-pulse"></div>
+          <div class="h-3 w-3/4 rounded bg-slate-700/40 animate-pulse"></div>
+        </div>
+        <div class="rounded-xl glass-card p-3 flex flex-col gap-2">
+          <div class="h-2.5 w-20 rounded bg-slate-700/50 animate-pulse"></div>
+          <div class="h-3 w-5/6 rounded bg-slate-700/40 animate-pulse"></div>
+        </div>
       </div>
-    </div>
-  {:else if visibleItems.length === 0}
+    {/if}
+  {:else if displayedCount === 0}
     <div class="flex items-center justify-between gap-2 text-xs text-slate-500 py-1 select-none">
       <span>{emptyMessage}</span>
       {#if currentBucket.hasMore}
@@ -1262,57 +1489,68 @@
         </button>
       {/if}
 
-      {#each feedPages as pageItems, pageIndex (pageItems[0]?.key ?? `page-${pageIndex}`)}
-        {@const sig = pageItems.map((it) => it.key).join("|")}
-        {@const complete =
-          pageIndex < feedPages.length - 1 || pageItems.length === FEED_PAGE_CHUNK_SIZE}
-        <FeedPageChunk {complete} itemKeysSignature={sig}>
-          {#each pageItems as item (item.key)}
-            {@const pk = item.event.pubkey.toLowerCase()}
-            {@const noteId = item.event.id.toLowerCase()}
-            {@const itemAuthor = pk === normalizedPubKey ? author : resolvedAuthors[pk]}
-            {@const repliesOpen = openReplyIds.has(noteId)}
-            <UserPostItem
-              event={item.event}
-              author={itemAuthor}
-              contextBadge={item.contextBadge}
-              engagement={getItemEngagement(noteId)}
-              {repliesOpen}
-              {canWrite}
-              {active}
-              viewerPubKey={normalizedViewer}
-              following={viewerFollowedSet?.has(pk) ?? false}
-              muted={viewerMutedSet?.has(pk) ?? false}
-              {onToggleFollow}
-              {onToggleMute}
-              resolveReplyAuthor={repliesOpen ? resolveReplyAuthor : undefined}
-              onToggleReplies={handleToggleReplies}
-              onLike={handleLikeAction}
-              onRepost={handleRepostAction}
-              onZap={handleZapAction}
-              onSubmitReply={handleSubmitReply}
-              {onOpenMedia}
-              {onOpenThread}
-              {onRequireSignIn}
-              highlighted={highlightedId !== null && noteId === highlightedId}
-            />
-          {/each}
-        </FeedPageChunk>
-      {/each}
+      {#if isMediaGridView}
+        <FeedMediaGrid
+          items={mediaGridItems}
+          {active}
+          resetKey={`${cacheScopeKey}:${activeTab}`}
+          {onOpenMedia}
+          {onOpenThread}
+        />
+      {:else}
+        {#each feedPages as pageItems, pageIndex (pageItems[0]?.key ?? `page-${pageIndex}`)}
+          {@const sig = pageItems.map((it) => it.key).join("|")}
+          {@const complete =
+            pageIndex < feedPages.length - 1 || pageItems.length === FEED_PAGE_CHUNK_SIZE}
+          <FeedPageChunk {complete} itemKeysSignature={sig}>
+            {#each pageItems as item (item.key)}
+              {@const pk = item.event.pubkey.toLowerCase()}
+              {@const noteId = item.event.id.toLowerCase()}
+              {@const itemAuthor = resolveFeedAuthor(pk)}
+              {@const repliesOpen = openReplyIds.has(noteId)}
+              <UserPostItem
+                event={item.event}
+                author={itemAuthor}
+                contextBadge={item.contextBadge}
+                engagement={getItemEngagement(noteId)}
+                {repliesOpen}
+                {canWrite}
+                {active}
+                viewerPubKey={normalizedViewer}
+                following={viewerFollowedSet?.has(pk) ?? false}
+                muted={viewerMutedSet?.has(pk) ?? false}
+                {onToggleFollow}
+                {onToggleMute}
+                resolveReplyAuthor={repliesOpen ? resolveReplyAuthor : undefined}
+                onToggleReplies={handleToggleReplies}
+                onLike={handleLikeAction}
+                onRepost={handleRepostAction}
+                onZap={handleZapAction}
+                onSubmitReply={handleSubmitReply}
+                {onOpenMedia}
+                {onOpenThread}
+                {onRequireSignIn}
+                highlighted={highlightedId !== null && noteId === highlightedId}
+              />
+            {/each}
+          </FeedPageChunk>
+        {/each}
+      {/if}
 
       {#if currentBucket.hasMore}
         <div
           use:infiniteScrollSentinel={{
             enabled:
               active &&
+              canQueryFeed &&
               currentBucket.hasMore &&
               currentBucket.loaded &&
               !initialLoading &&
               !isStreamLoading &&
               !autoFetchPaused,
             axis: "vertical",
-            prefetchPx: 240,
-            recheckKey: `${active ? 1 : 0}:${normalizedPubKey}:${activeTab}:${visibleItems.length}:${currentBucket.events.length}:${isStreamLoading ? 1 : 0}`,
+            prefetchPx: isMediaGridView ? 520 : 240,
+            recheckKey: `${active ? 1 : 0}:${cacheScopeKey}:${activeTab}:${feedView}:${displayedCount}:${currentBucket.events.length}:${isStreamLoading ? 1 : 0}`,
             onLoadMore: () => loadStreamPage(activeStream, false),
           }}
           class="py-1.5 text-center text-[11px] text-slate-500"

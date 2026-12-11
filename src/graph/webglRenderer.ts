@@ -3758,6 +3758,16 @@ export class NetworkGraphRenderer {
     return out;
   }
 
+  /**
+   * Return up to `maxAuthors` top core-scored pubkeys in `clusterId` for ClusterCard feeds
+   * (covers all members for small clusters and the highest-signal core authors for large ones
+   * while keeping relay filter size well under transport/relay limits).
+   */
+  getClusterFeedAuthors(clusterId: number, maxAuthors = 160): string[] {
+    const reqs = this.getClusterSampleRequestsForIds([clusterId], maxAuthors);
+    return reqs[0]?.authors ?? [];
+  }
+
   setExternalHoverPubKey(pubKey: string | null): void {
     const norm = pubKey ? pubKey.trim().toLowerCase() : null;
     this.externalHoverPubKey = norm;
