@@ -20,6 +20,7 @@
     "test:watch": "vitest",
     "e2e": "pnpm run build && playwright test",
     "e2e:built": "playwright test",
+    "perf:gate": "node ./scripts/perf-release-gate.mjs",
     "snapshot:refresh": "tsx ./scripts/refreshExpandedGraph.ts",
     "release:hashtree": "node ./scripts/release-hashtree.mjs",
     "release:site": "node ./scripts/release-hashtree.mjs --cloudflare"

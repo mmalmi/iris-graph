@@ -12,6 +12,7 @@ const defaultPagesProject = 'iris-graph';
 const defaultPagesBranch = 'master';
 const defaultDriveAppBin = '/Applications/Iris Drive.app/Contents/MacOS/idrive';
 const distDir = path.join(repoRoot, 'dist');
+const perfGateScript = path.join(repoRoot, 'scripts', 'perf-release-gate.mjs');
 const treeLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 function isExistingFile(filePath) {
@@ -49,6 +50,7 @@ export function parseArgs(argv) {
   const args = [...argv].filter((arg, index) => !(arg === '--' && index === 0));
   let tree = defaultTreeName;
   let dryRun = false;
+  let skipPerfGate = false;
   let cloudflare = false;
   let pagesProject = defaultPagesProject;
   let pagesBranch = defaultPagesBranch;
@@ -63,6 +65,10 @@ export function parseArgs(argv) {
     }
     if (arg === '--dry-run') {
       dryRun = true;
+      continue;
+    }
+    if (arg === '--skip-perf-gate') {
+      skipPerfGate = true;
       continue;
     }
     if (arg === '--cloudflare') {
@@ -100,7 +106,7 @@ export function parseArgs(argv) {
     throw new Error(`Invalid Hashtree tree label: ${tree}`);
   }
 
-  return { help: false, dryRun, tree, cloudflare, pagesProject, pagesBranch };
+  return { help: false, dryRun, skipPerfGate, tree, cloudflare, pagesProject, pagesBranch };
 }
 
 export function resolveNativeReleaseGate(env = process.env, { dryRun = false } = {}) {
@@ -137,22 +143,32 @@ export function createReleasePlan(options, env = process.env) {
       cwd: repoRoot,
       env: { VITE_BASE_PATH: '/' },
     },
-    {
-      id: 'publish',
-      label: 'Verify and promote Social Graph through native Iris Drive',
-      command: [
-        process.execPath,
-        gate,
-        '--dist',
-        distDir,
-        '--tree',
-        options.tree,
-        '--htree',
-        htree,
-      ],
-      cwd: repoRoot,
-    },
   ];
+
+  if (!options.skipPerfGate) {
+    steps.push({
+      id: 'perf',
+      label: 'Run performance, memory, and bandwidth release gate',
+      command: [process.execPath, perfGateScript, '--dist', distDir],
+      cwd: repoRoot,
+    });
+  }
+
+  steps.push({
+    id: 'publish',
+    label: 'Verify and promote Social Graph through native Iris Drive',
+    command: [
+      process.execPath,
+      gate,
+      '--dist',
+      distDir,
+      '--tree',
+      options.tree,
+      '--htree',
+      htree,
+    ],
+    cwd: repoRoot,
+  });
 
   if (options.cloudflare) {
     steps.push({
@@ -192,6 +208,7 @@ Options:
   --cloudflare             Also deploy dist/ to Cloudflare Pages (${defaultPagesProject})
   --pages-project <name>   Cloudflare Pages project name (default: ${defaultPagesProject})
   --pages-branch <branch>  Cloudflare Pages branch (default: ${defaultPagesBranch})
+  --skip-perf-gate         Skip browser performance, memory, and bandwidth gate
   --dry-run                Print planned release steps without executing them
 
 Environment (auto-discovered from sibling iris-apps / Iris Drive.app / ~/.cargo/bin when unset):
