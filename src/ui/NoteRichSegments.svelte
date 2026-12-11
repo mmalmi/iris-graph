@@ -4,7 +4,7 @@
   import UserName from "./UserName.svelte";
   import { clearHoveredGraphUser, setHoveredGraphUser } from "../utils/hoverHighlight";
   import type { NoteSegment } from "../utils/noteParser";
-  import { routeLink, routerHref } from "../utils/router";
+  import { encodeTopicRoutePath, routeLink, routerHref } from "../utils/router";
   import { openTopicView } from "../utils/topicFocus";
 
   interface Props {
@@ -55,15 +55,27 @@
       </a>
     {/if}
   {:else if seg.type === "hashtag"}
-    <button
-      type="button"
+    {@const topicPath = encodeTopicRoutePath(seg.tag)}
+    <a
+      href={routerHref(topicPath)}
       onclick={(e) => {
+        if (
+          e.defaultPrevented ||
+          e.button !== 0 ||
+          e.metaKey ||
+          e.ctrlKey ||
+          e.shiftKey ||
+          e.altKey
+        ) {
+          return;
+        }
+        e.preventDefault();
         e.stopPropagation();
         openTopicView(seg.tag);
       }}
-      class="inline p-0 m-0 border-0 bg-transparent text-violet-300 hover:text-amber-300 hover:underline font-medium cursor-pointer"
+      class="text-violet-300 hover:text-amber-300 hover:underline font-medium cursor-pointer"
       title={`Explore #${seg.tag} on graph`}
-    >#{seg.tag}</button>
+    >#{seg.tag}</a>
   {:else if seg.type === "custom-emoji"}
     <CustomEmoji
       shortcode={seg.shortcode}

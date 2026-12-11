@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { copyToClipboard } from "@iris/svelte-ui/clipboard";
   import type { NostrEvent } from "nostr-pubsub";
   import { untrack, type Snippet } from "svelte";
   import type { LayoutWorkerOut } from "../graph/layoutWorker";
@@ -32,6 +33,7 @@
     subscribeHoveredGraphUser,
   } from "../utils/hoverHighlight";
   import { horizontalWheelScroll } from "../utils/infiniteScroll";
+  import { encodeTopicRoutePath, router } from "../utils/router";
   import {
     clearTopicView,
     getActiveTopicView,
@@ -252,6 +254,8 @@
   let selectedClusterId = $state<number | null>(null);
   let activeTopicTag = $state<string | null>(getActiveTopicView());
   let topicSearch = $state<TopicSearchState | null>(null);
+  let topicLinkCopied = $state(false);
+  let topicLinkCopiedTimer: ReturnType<typeof setTimeout> | null = null;
   let clusterSummaryById = new Map<number, { label: string; size: number; colorCss: string }>();
   let layoutSettleMs = $state(0);
   let meta = $state<{
@@ -525,12 +529,94 @@
   $effect(() => {
     return subscribeTopicView((nextTag) => {
       activeTopicTag = nextTag;
+      topicLinkCopied = false;
+      if (topicLinkCopiedTimer) {
+        clearTimeout(topicLinkCopiedTimer);
+        topicLinkCopiedTimer = null;
+      }
       if (nextTag) {
         selectedClusterId = null;
         hoveredCluster = null;
       }
     });
   });
+
+  // Sync `/t/<tag>` URL route <-> Topic View (including direct loads and browser Back/Forward),
+  // without clearing Topic View when a profile/thread card is opened side-by-side.
+  $effect(() => {
+    const routeTag = $router.paramTopicTag;
+    const routeUser = $router.paramSelectedUser;
+    if (routeTag) {
+      openTopicView(routeTag, { syncRoute: false });
+    } else if (!routeUser) {
+      clearTopicView({ syncRoute: false });
+    }
+  });
+
+  // Keep page title in sync with active Topic View when no profile/thread card owns the title.
+  $effect(() => {
+    const tag = activeTopicTag;
+    const panelOpen = hasOpenPanel;
+    if (panelOpen || typeof document === "undefined") return;
+    document.title = tag ? `#${tag} — Nostr Social Graph` : "Nostr Social Graph";
+  });
+
+  // Cleanup topic link copied timer on unmount.
+  $effect(() => {
+    return () => {
+      if (topicLinkCopiedTimer) {
+        clearTimeout(topicLinkCopiedTimer);
+        topicLinkCopiedTimer = null;
+      }
+    };
+  });
+
+  function buildTopicShareUrl(tag: string): string {
+    const routePath = encodeTopicRoutePath(tag);
+    if (typeof window === "undefined") return `https://graph.iris.to${routePath}`;
+    const base = import.meta.env.BASE_URL || "/";
+    return new URL(`${base.replace(/\/?$/, "/")}${routePath.replace(/^\//, "")}`, window.location.origin).toString();
+  }
+
+  async function copyTopicLink(tag: string) {
+    const url = buildTopicShareUrl(tag);
+    if ((await copyToClipboard(url)) === "copied") {
+      topicLinkCopied = true;
+      if (topicLinkCopiedTimer) clearTimeout(topicLinkCopiedTimer);
+      topicLinkCopiedTimer = setTimeout(() => {
+        topicLinkCopied = false;
+        topicLinkCopiedTimer = null;
+      }, 1800);
+    }
+  }
+
+  async function handleShareTopic(tag: string) {
+    const url = buildTopicShareUrl(tag);
+    const canNativeShare =
+      isTouchDevice &&
+      typeof navigator !== "undefined" &&
+      typeof navigator.share === "function" &&
+      (!navigator.canShare ||
+        (() => {
+          try {
+            return navigator.canShare({ url });
+          } catch {
+            return false;
+          }
+        })());
+    if (canNativeShare) {
+      try {
+        await navigator.share({
+          title: `#${tag} — Nostr Social Graph`,
+          url,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+      }
+    }
+    await copyTopicLink(tag);
+  }
 
   // Run bandwidth-optimized single-REQ `#hashtag` Topic View search and sparkle matching authors.
   $effect(() => {
@@ -2041,7 +2127,28 @@
         <span class="text-slate-300 tabular-nums">{topicViewSummary.totalAuthors}</span>
         <button
           type="button"
-          onclick={clearTopicView}
+          onclick={() => void handleShareTopic(topicViewSummary.tag)}
+          class="ml-0.5 text-slate-300 hover:text-white cursor-pointer"
+          aria-label={`Share #${topicViewSummary.tag}`}
+          title={`Share #${topicViewSummary.tag}`}
+        >
+          {#if topicLinkCopied}
+            <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5 text-emerald-400" aria-hidden="true">
+              <path
+                fill-rule="evenodd"
+                d="M16.704 5.29a1 1 0 010 1.42l-7.5 7.5a1 1 0 01-1.414 0l-3.5-3.5a1 1 0 111.414-1.42L8.5 12.086l6.79-6.796a1 1 0 011.414 0z"
+                clip-rule="evenodd"
+              />
+            </svg>
+          {:else}
+            <svg viewBox="0 0 24 24" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
+              <path d="M12 2.58582L18.2071 8.79292L16.7929 10.2071L13 6.41424V16H11V6.41424L7.20711 10.2071L5.79289 8.79292L12 2.58582ZM3 18V14H5V18C5 18.5523 5.44772 19 6 19H18C18.5523 19 19 18.5523 19 18V14H21V18C21 19.6569 19.6569 21 18 21H6C4.34315 21 3 19.6569 3 18Z" />
+            </svg>
+          {/if}
+        </button>
+        <button
+          type="button"
+          onclick={() => clearTopicView()}
           class="ml-0.5 text-slate-400 hover:text-white cursor-pointer"
           aria-label="Clear topic view"
         >
@@ -2078,17 +2185,51 @@
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            data-testid="close-topic-view-btn"
-            onclick={clearTopicView}
-            class="inline-flex items-center justify-center w-7 h-7 rounded-full text-slate-400 hover:text-white hover:bg-slate-800/80 transition-colors cursor-pointer shrink-0"
-            aria-label="Clear topic view"
-          >
-            <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
-              <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
-            </svg>
-          </button>
+          <div class="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              data-testid="share-topic-btn"
+              onclick={() => void handleShareTopic(topicViewSummary.tag)}
+              class={`inline-flex items-center justify-center gap-1 h-7 px-2.5 rounded-full text-xs font-medium border transition-colors cursor-pointer ${
+                topicLinkCopied
+                  ? "bg-emerald-500/20 border-emerald-400/45 text-emerald-200"
+                  : "bg-white/5 hover:bg-white/15 border-white/10 text-slate-200 hover:text-white"
+              }`}
+              title={`Copy link (${buildTopicShareUrl(topicViewSummary.tag)})`}
+              aria-label={`Share #${topicViewSummary.tag}`}
+            >
+              {#if topicLinkCopied}
+                <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true">
+                  <path
+                    fill-rule="evenodd"
+                    d="M16.704 5.29a1 1 0 010 1.42l-7.5 7.5a1 1 0 01-1.414 0l-3.5-3.5a1 1 0 111.414-1.42L8.5 12.086l6.79-6.796a1 1 0 011.414 0z"
+                    clip-rule="evenodd"
+                  />
+                </svg>
+              {:else}
+                <svg viewBox="0 0 24 24" fill="currentColor" class="w-3.5 h-3.5 opacity-85 shrink-0" aria-hidden="true">
+                  <path d="M12 2.58582L18.2071 8.79292L16.7929 10.2071L13 6.41424V16H11V6.41424L7.20711 10.2071L5.79289 8.79292L12 2.58582ZM3 18V14H5V18C5 18.5523 5.44772 19 6 19H18C18.5523 19 19 18.5523 19 18V14H21V18C21 19.6569 19.6569 21 18 21H6C4.34315 21 3 19.6569 3 18Z" />
+                </svg>
+              {/if}
+              <span class="inline-grid">
+                <span class={`col-start-1 row-start-1 ${topicLinkCopied ? "invisible" : ""}`}>Share</span>
+                <span class={`col-start-1 row-start-1 text-center ${topicLinkCopied ? "" : "invisible"}`}>
+                  Copied
+                </span>
+              </span>
+            </button>
+            <button
+              type="button"
+              data-testid="close-topic-view-btn"
+              onclick={() => clearTopicView()}
+              class="inline-flex items-center justify-center w-7 h-7 rounded-full text-slate-400 hover:text-white hover:bg-slate-800/80 transition-colors cursor-pointer shrink-0"
+              aria-label="Clear topic view"
+            >
+              <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
+                <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+              </svg>
+            </button>
+          </div>
         </div>
 
         {#if topicViewSummary.topClusters.length > 0}

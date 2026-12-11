@@ -49,7 +49,8 @@
     buildReplyEventDraft,
     buildRepostEventDraft,
   } from "./utils/noteParser";
-  import { getRouteState, navigate, router } from "./utils/router";
+  import { encodeTopicRoutePath, getRouteState, navigate, router } from "./utils/router";
+  import { getActiveTopicView } from "./utils/topicFocus";
   import { settingsStore } from "./utils/settings";
   import {
     appSettings,
@@ -313,7 +314,8 @@
         panelMode = "none";
       }
       if (typeof document !== "undefined") {
-        document.title = "Nostr Social Graph";
+        const activeTopic = getActiveTopicView();
+        document.title = activeTopic ? `#${activeTopic} — Nostr Social Graph` : "Nostr Social Graph";
       }
     }
   });
@@ -1149,7 +1151,8 @@
     panelMode = "none";
     sheetExpanded = false;
     if (paramSelectedUser) {
-      navigate("/");
+      const activeTopic = getActiveTopicView();
+      navigate(activeTopic ? encodeTopicRoutePath(activeTopic) : "/");
     }
   }
 

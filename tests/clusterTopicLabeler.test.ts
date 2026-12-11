@@ -6,6 +6,7 @@ import {
   stripPostNoise,
   type ClusterSampleRequest,
 } from "../src/utils/clusterTopicLabeler";
+import { encodeTopicRoutePath, extractSelectedUser, extractTopicTag } from "../src/utils/router";
 import { normalizeTopicTag } from "../src/utils/topicFocus";
 import type { SampledAuthorPost } from "../src/utils/liveNostr";
 
@@ -388,5 +389,18 @@ describe("computeClusterTopicLabels", () => {
     expect(normalizeTopicTag("  #Photography! ")).toBe("photography");
     expect(expandTopicSearchTags("#coffee")).toEqual(["coffee", "coffeestr", "coffeechain"]);
     expect(expandTopicSearchTags("#meshtastic")).toEqual(["meshtastic"]);
+  });
+
+  it("parses and encodes /t/<tag> topic routes cleanly without colliding with user routes", () => {
+    expect(extractTopicTag("/t/coffee")).toBe("coffee");
+    expect(extractTopicTag("/T/Bitcoin/")).toBe("bitcoin");
+    expect(extractTopicTag("/t/%E3%82%B3%E3%83%BC%E3%83%92%E3%83%BC")).toBe("コーヒー");
+    expect(extractTopicTag("/npub1abc")).toBeUndefined();
+    expect(extractTopicTag("/t/a/b")).toBeUndefined();
+    expect(extractTopicTag("/t/")).toBeUndefined();
+    expect(extractSelectedUser("/t/coffee")).toBeUndefined();
+    expect(encodeTopicRoutePath("#Coffee!")).toBe("/t/coffee");
+    expect(encodeTopicRoutePath("#コーヒー")).toBe("/t/%E3%82%B3%E3%83%BC%E3%83%92%E3%83%BC");
+    expect(encodeTopicRoutePath("   ")).toBe("/");
   });
 });

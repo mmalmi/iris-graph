@@ -7,6 +7,7 @@ export interface RouteState {
   key: string;
   navigationType: NavigationType;
   paramSelectedUser: string | undefined;
+  paramTopicTag: string | undefined;
 }
 
 const RAW_BASE = (import.meta.env.BASE_URL || "/").replace(/\/+$/, "");
@@ -41,9 +42,43 @@ export function extractSelectedUser(appPath: string): string | undefined {
   }
 }
 
+export function extractTopicTag(appPath: string): string | undefined {
+  const trimmed = appPath.replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return undefined;
+  const parts = trimmed.split("/");
+  if (parts.length !== 2 || parts[0].toLowerCase() !== "t" || !parts[1]) return undefined;
+  let decoded = parts[1];
+  try {
+    decoded = decodeURIComponent(parts[1]);
+  } catch {
+    // keep raw segment
+  }
+  const clean = decoded
+    .trim()
+    .replace(/^#+/, "")
+    .replace(/[\s,.;:!?()[\]{}"'`]+$/g, "")
+    .toLowerCase();
+  return clean || undefined;
+}
+
+export function encodeTopicRoutePath(rawTag: string): string {
+  const clean = rawTag
+    .trim()
+    .replace(/^#+/, "")
+    .replace(/[\s,.;:!?()[\]{}"'`]+$/g, "")
+    .toLowerCase();
+  return clean ? `/t/${encodeURIComponent(clean)}` : "/";
+}
+
 function readWindowRoute(navigationType: NavigationType): RouteState {
   if (typeof window === "undefined") {
-    return { pathname: "/", key: "ssr", navigationType, paramSelectedUser: undefined };
+    return {
+      pathname: "/",
+      key: "ssr",
+      navigationType,
+      paramSelectedUser: undefined,
+      paramTopicTag: undefined,
+    };
   }
   const pathname = stripBase(window.location.pathname);
   const existingKey =
@@ -68,6 +103,7 @@ function readWindowRoute(navigationType: NavigationType): RouteState {
     key,
     navigationType,
     paramSelectedUser: extractSelectedUser(pathname),
+    paramTopicTag: extractTopicTag(pathname),
   };
 }
 
@@ -121,6 +157,7 @@ export function navigate(to: string | number, options?: { replace?: boolean }): 
     key,
     navigationType: replace ? "REPLACE" : "PUSH",
     paramSelectedUser: extractSelectedUser(normalized),
+    paramTopicTag: extractTopicTag(normalized),
   });
 }
 
