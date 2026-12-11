@@ -4,6 +4,7 @@
   import Badge from "./Badge.svelte";
   import UserName from "./UserName.svelte";
   import { clearHoveredGraphUser, setHoveredGraphUser } from "../utils/hoverHighlight";
+  import { normalizeTopicTag, openTopicView } from "../utils/topicFocus";
   import { graphClient } from "../worker/graphClient";
   import type { SearchHit } from "../worker/protocol";
 
@@ -49,6 +50,12 @@
   let latestQuery = "";
 
   const hasProfiles = $derived(profileCount > 0);
+  const hashtagQuery = $derived.by(() => {
+    const v = value.trim();
+    if (!v.startsWith("#")) return "";
+    return normalizeTopicTag(v);
+  });
+  const totalDropdownItems = $derived((hashtagQuery ? 1 : 0) + searchResults.length);
 
   $effect(() => {
     void hasProfiles;
@@ -64,6 +71,12 @@
       value = "";
       searchResults = [];
       onSelect?.(directPubKey);
+      return;
+    }
+
+    if (v.startsWith("#")) {
+      activeResult = 0;
+      searchResults = [];
       return;
     }
 
@@ -91,27 +104,41 @@
     return () => document.removeEventListener("mousedown", onPointerDown);
   });
 
+  function handleSelectTopic(tag: string) {
+    if (!tag) return;
+    openTopicView(tag);
+    value = "";
+    searchResults = [];
+  }
+
   function handleKeyDown(e: KeyboardEvent) {
-    if (!searchResults.length) {
-      if (e.key === "Escape" && value) value = "";
-      return;
-    }
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      activeResult = (activeResult + 1) % searchResults.length;
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      activeResult = (activeResult - 1 + searchResults.length) % searchResults.length;
-    } else if (e.key === "Escape") {
-      value = "";
-      searchResults = [];
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      const item = searchResults[activeResult] ?? searchResults[0];
-      if (item) {
-        onSelect?.(item.pubKey);
+    if (e.key === "Escape") {
+      if (value || searchResults.length) {
         value = "";
         searchResults = [];
+      }
+      return;
+    }
+    if (totalDropdownItems === 0) return;
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      activeResult = (activeResult + 1) % totalDropdownItems;
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      activeResult = (activeResult - 1 + totalDropdownItems) % totalDropdownItems;
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (hashtagQuery && activeResult === 0) {
+        handleSelectTopic(hashtagQuery);
+        return;
+      }
+      const profileIdx = hashtagQuery ? activeResult - 1 : activeResult;
+      const item = searchResults[profileIdx] ?? searchResults[0];
+      if (item) {
+        handleSelect(item.pubKey);
+      } else if (hashtagQuery) {
+        handleSelectTopic(hashtagQuery);
       }
     }
   }
@@ -161,8 +188,8 @@
       type="text"
       class="flex-1 min-w-0 bg-transparent text-sm text-slate-100 placeholder:text-slate-400 focus:outline-none pl-1.5 pr-1"
       placeholder={profileCount > 0
-        ? `Search ${profileCount >= 1000 ? `${Math.round(profileCount / 1000)}k` : profileCount} profiles or user ID…`
-        : "Search Nostr or paste user ID…"}
+        ? `Search ${profileCount >= 1000 ? `${Math.round(profileCount / 1000)}k` : profileCount} profiles, #topics, or ID…`
+        : "Search Nostr, #topics, or paste ID…"}
       bind:value
       onkeydown={handleKeyDown}
     />
@@ -202,15 +229,45 @@
     {/if}
   </div>
 
-  {#if searchResults.length > 0}
+  {#if totalDropdownItems > 0}
     <ul
       class="absolute left-0 right-0 top-full mt-2 rounded-2xl border glass-popover z-50 p-1.5 max-h-[min(60dvh,420px)] overflow-y-auto flex flex-col gap-0.5"
     >
+      {#if hashtagQuery}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+        <li
+          data-testid="search-topic-option"
+          class={`cursor-pointer rounded-xl transition-colors ${
+            activeResult === 0 ? "bg-slate-800/95" : "hover:bg-slate-800/65"
+          }`}
+          onclick={() => handleSelectTopic(hashtagQuery)}
+        >
+          <div class="flex items-center justify-between gap-3 py-2 px-2.5">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <span
+                class="inline-flex items-center justify-center w-[34px] h-[34px] rounded-full bg-amber-400/15 border border-amber-300/35 text-amber-300 shrink-0"
+              >
+                <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
+                  <path
+                    d="M10.868 2.884c-.321-.772-1.415-.772-1.736 0l-1.83 4.401-4.753.381c-.833.067-1.171 1.107-.536 1.651l3.62 3.102-1.106 4.637c-.194.813.691 1.456 1.405 1.02L10 15.591l4.069 2.485c.713.436 1.598-.207 1.404-1.02l-1.106-4.637 3.62-3.102c.635-.544.297-1.584-.536-1.65l-4.752-.382-1.831-4.401z"
+                  />
+                </svg>
+              </span>
+              <div class="min-w-0">
+                <div class="text-sm font-medium text-amber-200 truncate">#{hashtagQuery}</div>
+                <div class="text-[11px] text-slate-400 truncate">Sparkle authors in graph</div>
+              </div>
+            </div>
+            <span class="text-[11px] font-medium text-amber-300/80 shrink-0">Topic</span>
+          </div>
+        </li>
+      {/if}
       {#each searchResults as result, index (result.pubKey)}
+        {@const rowIndex = hashtagQuery ? index + 1 : index}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
         <li
           class={`cursor-pointer rounded-xl transition-colors ${
-            index === activeResult ? "bg-slate-800/95" : "hover:bg-slate-800/65"
+            rowIndex === activeResult ? "bg-slate-800/95" : "hover:bg-slate-800/65"
           }`}
           onmouseenter={() => {
             setHoveredGraphUser(result.pubKey);

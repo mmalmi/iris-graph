@@ -13,6 +13,10 @@ export const DEFAULT_GRAPH_RELAYS = [
 
 export type GraphDisplayColorMode = "clusters" | "distance";
 export type GraphLayoutAlgorithm = "natural" | "nebula" | "spiral";
+export type GraphLabelMode = "off" | "users" | "topics";
+
+export const DEFAULT_GRAPH_LABEL_MODE: GraphLabelMode = "off";
+export const VALID_GRAPH_LABEL_MODES = new Set<GraphLabelMode>(["off", "users", "topics"]);
 
 export const DEFAULT_GRAPH_LAYOUT_ALGORITHM: GraphLayoutAlgorithm = "natural";
 export const GRAPH_LAYOUT_ALGORITHM_OPTIONS: readonly GraphLayoutAlgorithm[] = [
@@ -87,6 +91,7 @@ export interface GraphAppSettings {
   showOvermuted: boolean;
   showAvatars: boolean;
   showClusterLabels: boolean;
+  graphLabelMode: GraphLabelMode;
   graphMaxDistance: number;
   graphNodeLimit: number | null;
   graphMaxClusters: number;
@@ -111,6 +116,7 @@ export const DEFAULT_APP_SETTINGS: GraphAppSettings = {
   showOvermuted: false,
   showAvatars: true,
   showClusterLabels: false,
+  graphLabelMode: DEFAULT_GRAPH_LABEL_MODE,
   graphMaxDistance: INFINITE_GRAPH_DISTANCE,
   graphNodeLimit: null,
   graphMaxClusters: DEFAULT_GRAPH_MAX_CLUSTERS,
@@ -184,6 +190,13 @@ export function normalizeAppSettings(raw: unknown): GraphAppSettings {
     obj.graphColorMode === "distance" || obj.graphColorMode === "clusters"
       ? obj.graphColorMode
       : DEFAULT_APP_SETTINGS.graphColorMode;
+  const graphLabelMode: GraphLabelMode =
+    typeof obj.graphLabelMode === "string" &&
+    VALID_GRAPH_LABEL_MODES.has(obj.graphLabelMode as GraphLabelMode)
+      ? (obj.graphLabelMode as GraphLabelMode)
+      : obj.showClusterLabels === true
+        ? "users"
+        : DEFAULT_APP_SETTINGS.graphLabelMode;
   const primaryCurrency: ExchangeRateCurrency = isValidCurrency(obj.primaryCurrency)
     ? obj.primaryCurrency
     : DEFAULT_APP_SETTINGS.primaryCurrency;
@@ -206,7 +219,8 @@ export function normalizeAppSettings(raw: unknown): GraphAppSettings {
     showMutes: obj.showMutes === true,
     showOvermuted: obj.showOvermuted === true,
     showAvatars: obj.showAvatars !== false,
-    showClusterLabels: obj.showClusterLabels === true,
+    showClusterLabels: graphLabelMode === "users",
+    graphLabelMode,
     graphMaxDistance,
     graphNodeLimit,
     graphMaxClusters,
@@ -233,6 +247,7 @@ function cloneSettings(s: GraphAppSettings): GraphAppSettings {
     showOvermuted: s.showOvermuted,
     showAvatars: s.showAvatars,
     showClusterLabels: s.showClusterLabels,
+    graphLabelMode: s.graphLabelMode,
     graphMaxDistance: s.graphMaxDistance,
     graphNodeLimit: s.graphNodeLimit,
     graphMaxClusters: s.graphMaxClusters,
@@ -296,7 +311,17 @@ class GraphSettingsStore {
   }
 
   update(patch: Partial<GraphAppSettings>): void {
-    this.commit(normalizeAppSettings({ ...this.state, ...patch }));
+    const merged: Partial<GraphAppSettings> = { ...this.state, ...patch };
+    if (patch.graphLabelMode !== undefined && patch.showClusterLabels === undefined) {
+      merged.showClusterLabels = patch.graphLabelMode === "users";
+    } else if (patch.showClusterLabels !== undefined && patch.graphLabelMode === undefined) {
+      merged.graphLabelMode = patch.showClusterLabels
+        ? "users"
+        : this.state.graphLabelMode === "users"
+          ? "off"
+          : this.state.graphLabelMode;
+    }
+    this.commit(normalizeAppSettings(merged));
   }
 
   addRelay(rawUrl: string): string | null {

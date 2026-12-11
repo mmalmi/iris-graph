@@ -287,6 +287,7 @@ describe("examples settings store", () => {
     expect(settingsStore.getState().showOvermuted).toBe(false);
     expect(settingsStore.getState().showAvatars).toBe(true);
     expect(settingsStore.getState().showClusterLabels).toBe(false);
+    expect(settingsStore.getState().graphLabelMode).toBe("off");
     expect(settingsStore.getState().graphMaxDistance).toBe(INFINITE_GRAPH_DISTANCE);
     expect(settingsStore.getState().graphNodeLimit).toBeNull();
     expect(settingsStore.getState().graphMaxClusters).toBe(DEFAULT_GRAPH_MAX_CLUSTERS);
@@ -302,6 +303,7 @@ describe("examples settings store", () => {
       showOvermuted: true,
       showAvatars: false,
       showClusterLabels: true,
+      graphLabelMode: "users",
       graphMaxDistance: 2,
       graphNodeLimit: 10000,
       graphMaxClusters: 50,
@@ -316,6 +318,7 @@ describe("examples settings store", () => {
       showOvermuted: true,
       showAvatars: false,
       showClusterLabels: true,
+      graphLabelMode: "users",
       graphMaxDistance: 2,
       graphNodeLimit: 10000,
       graphMaxClusters: 50,

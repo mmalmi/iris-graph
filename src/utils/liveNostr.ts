@@ -1459,3 +1459,320 @@ export function fetchProfileInteractionsPage(
 
   return { promise, cancel: finish };
 }
+
+
+export interface SampledAuthorPost {
+  id: string;
+  pubkey: string;
+  kind: number;
+  content: string;
+  tags: string[][];
+  created_at: number;
+}
+
+/**
+ * Fetch a bounded sample of recent kind 1 / 30023 posts for a batch of authors over the
+ * shared Nostr relay pool (used for dev/experimental cluster topic auto-labeling).
+ */
+export function fetchAuthorSamplePosts(
+  authors: readonly string[],
+  options?: {
+    limit?: number;
+    maxPerAuthor?: number;
+    since?: number;
+    relays?: readonly string[];
+    timeoutMs?: number;
+    websocketImplementation?: typeof WebSocket;
+  }
+): { promise: Promise<SampledAuthorPost[]>; cancel: () => void } {
+  const uniqueAuthors: string[] = [];
+  const authorSet = new Set<string>();
+  for (const raw of authors) {
+    const pk = raw.trim().toLowerCase();
+    if (HEX_64.test(pk) && !authorSet.has(pk)) {
+      authorSet.add(pk);
+      uniqueAuthors.push(pk);
+    }
+  }
+  if (
+    uniqueAuthors.length === 0 ||
+    (typeof WebSocket === "undefined" && !options?.websocketImplementation)
+  ) {
+    return { promise: Promise.resolve([]), cancel: () => {} };
+  }
+
+  let settled = false;
+  let sub: RuntimeSubscription | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  let releaseRuntime: (() => void) | null = null;
+  const byId = new Map<string, SampledAuthorPost>();
+  const countByAuthor = new Map<string, number>();
+  const maxPerAuthor = options?.maxPerAuthor ?? 12;
+  const targetSatisfiedAuthors = Math.max(1, Math.ceil(uniqueAuthors.length * 0.75));
+  const targetPerAuthor = Math.min(4, maxPerAuthor);
+  let satisfiedAuthors = 0;
+  let resolvePromise: (posts: SampledAuthorPost[]) => void = () => {};
+
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (graceTimer !== null) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+    const activeSub = sub;
+    sub = null;
+    activeSub?.close();
+    const release = releaseRuntime;
+    releaseRuntime = null;
+    release?.();
+    resolvePromise(Array.from(byId.values()));
+  };
+
+  const promise = new Promise<SampledAuthorPost[]>((resolve) => {
+    resolvePromise = resolve;
+    void (async () => {
+      try {
+        const timeoutMs = options?.timeoutMs ?? 4_000;
+        const limit = options?.limit ?? Math.min(320, Math.max(80, uniqueAuthors.length * 10));
+        const { runtime, release } = await acquireLiveRuntime({
+          relays: options?.relays,
+          timeoutMs,
+          websocketImplementation: options?.websocketImplementation,
+        });
+        if (settled) {
+          release();
+          return;
+        }
+        releaseRuntime = release;
+        timer = setTimeout(finish, timeoutMs + 250);
+
+        const filters: Array<{ kinds: number[]; authors: string[]; limit: number; since?: number }> =
+          uniqueAuthors.length <= 10
+            ? uniqueAuthors.map((pk) => {
+                const f: { kinds: number[]; authors: string[]; limit: number; since?: number } = {
+                  kinds: [1],
+                  authors: [pk],
+                  limit: maxPerAuthor,
+                };
+                if (typeof options?.since === "number" && options.since > 0) {
+                  f.since = options.since;
+                }
+                return f;
+              })
+            : [
+                (() => {
+                  const f: { kinds: number[]; authors: string[]; limit: number; since?: number } = {
+                    kinds: [1],
+                    authors: uniqueAuthors,
+                    limit,
+                  };
+                  if (typeof options?.since === "number" && options.since > 0) {
+                    f.since = options.since;
+                  }
+                  return f;
+                })(),
+              ];
+
+        const nextSub = runtime.subscribe(
+          filters,
+          {
+            onEvent: (ev: NostrEvent) => {
+              if (settled || ev.kind !== 1) return;
+              const author = ev.pubkey?.toLowerCase();
+              if (!author || !authorSet.has(author)) return;
+              const prevCount = countByAuthor.get(author) ?? 0;
+              if (prevCount >= maxPerAuthor) return;
+              const eid = ev.id?.toLowerCase();
+              if (!eid || byId.has(eid)) return;
+              const content = typeof ev.content === "string" ? ev.content.slice(0, 800) : "";
+              const compactTags: string[][] = [];
+              if (Array.isArray(ev.tags)) {
+                for (let i = 0; i < ev.tags.length && compactTags.length < 12; i++) {
+                  const t = ev.tags[i];
+                  if (
+                    Array.isArray(t) &&
+                    (t[0] === "t" || t[0] === "l") &&
+                    typeof t[1] === "string"
+                  ) {
+                    compactTags.push(t.slice(0, 3));
+                  }
+                }
+              }
+              byId.set(eid, {
+                id: eid,
+                pubkey: author,
+                kind: ev.kind,
+                content,
+                tags: compactTags,
+                created_at: typeof ev.created_at === "number" ? ev.created_at : 0,
+              });
+              countByAuthor.set(author, prevCount + 1);
+              if (prevCount + 1 === targetPerAuthor) {
+                satisfiedAuthors++;
+                if (satisfiedAuthors >= targetSatisfiedAuthors && graceTimer === null) {
+                  // Most authors in this batch already returned posts; wait briefly for stragglers
+                  // instead of blocking the entire wave on one slow relay's EOSE timeout.
+                  graceTimer = setTimeout(finish, 380);
+                }
+              }
+            },
+            onEose: () => finish(),
+            onError: () => {},
+          },
+          { cache: "network-only", deadline: Date.now() + timeoutMs }
+        );
+        if (settled) {
+          nextSub.close();
+        } else {
+          sub = nextSub;
+        }
+      } catch {
+        finish();
+      }
+    })();
+  });
+
+  return { promise, cancel: finish };
+}
+
+/**
+ * Fetch a single bounded batch of recent kind-1 posts matching one or more `#t` hashtags
+ * over the shared relay pool (optimized for low bandwidth: 1 REQ, kind-1 only, bounded limit).
+ */
+export function fetchTopicHashtagPosts(
+  tags: readonly string[],
+  options?: {
+    limit?: number;
+    since?: number;
+    relays?: readonly string[];
+    timeoutMs?: number;
+    onEvent?: (post: SampledAuthorPost) => void;
+    websocketImplementation?: typeof WebSocket;
+  }
+): { promise: Promise<SampledAuthorPost[]>; cancel: () => void } {
+  const uniqueTags: string[] = [];
+  const tagSet = new Set<string>();
+  for (const raw of tags) {
+    const clean = raw.trim().replace(/^#+/, "").toLowerCase();
+    if (clean && clean.length <= 40 && !tagSet.has(clean)) {
+      tagSet.add(clean);
+      uniqueTags.push(clean);
+      if (uniqueTags.length >= 4) break;
+    }
+  }
+  if (
+    uniqueTags.length === 0 ||
+    (typeof WebSocket === "undefined" && !options?.websocketImplementation)
+  ) {
+    return { promise: Promise.resolve([]), cancel: () => {} };
+  }
+
+  let settled = false;
+  let sub: RuntimeSubscription | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let releaseRuntime: (() => void) | null = null;
+  const byId = new Map<string, SampledAuthorPost>();
+  let resolvePromise: (posts: SampledAuthorPost[]) => void = () => {};
+
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const activeSub = sub;
+    sub = null;
+    activeSub?.close();
+    const release = releaseRuntime;
+    releaseRuntime = null;
+    release?.();
+    resolvePromise(Array.from(byId.values()));
+  };
+
+  const promise = new Promise<SampledAuthorPost[]>((resolve) => {
+    resolvePromise = resolve;
+    void (async () => {
+      try {
+        const timeoutMs = options?.timeoutMs ?? 3_400;
+        const limit = Math.min(220, Math.max(40, options?.limit ?? 180));
+        const { runtime, release } = await acquireLiveRuntime({
+          relays: options?.relays,
+          timeoutMs,
+          websocketImplementation: options?.websocketImplementation,
+        });
+        if (settled) {
+          release();
+          return;
+        }
+        releaseRuntime = release;
+        timer = setTimeout(finish, timeoutMs + 250);
+
+        const filter: {
+          kinds: number[];
+          "#t": string[];
+          limit: number;
+          since?: number;
+        } = {
+          kinds: [1],
+          "#t": uniqueTags,
+          limit,
+        };
+        if (typeof options?.since === "number" && options.since > 0) {
+          filter.since = options.since;
+        }
+
+        const nextSub = runtime.subscribe(
+          [filter],
+          {
+            onEvent: (ev: NostrEvent) => {
+              if (settled || ev.kind !== 1) return;
+              const author = ev.pubkey?.toLowerCase();
+              const eid = ev.id?.toLowerCase();
+              if (!author || !eid || !HEX_64.test(author) || byId.has(eid)) return;
+              if (byId.size >= limit * 2) return;
+              const content = typeof ev.content === "string" ? ev.content.slice(0, 600) : "";
+              const compactTags: string[][] = [];
+              if (Array.isArray(ev.tags)) {
+                for (let i = 0; i < ev.tags.length && compactTags.length < 12; i++) {
+                  const t = ev.tags[i];
+                  if (Array.isArray(t) && t[0] === "t" && typeof t[1] === "string") {
+                    compactTags.push(t.slice(0, 2));
+                  }
+                }
+              }
+              const post: SampledAuthorPost = {
+                id: eid,
+                pubkey: author,
+                kind: 1,
+                content,
+                tags: compactTags,
+                created_at: typeof ev.created_at === "number" ? ev.created_at : 0,
+              };
+              byId.set(eid, post);
+              options?.onEvent?.(post);
+            },
+            onEose: () => finish(),
+            onError: () => {},
+          },
+          { cache: "network-only", deadline: Date.now() + timeoutMs }
+        );
+        if (settled) {
+          nextSub.close();
+        } else {
+          sub = nextSub;
+        }
+      } catch {
+        finish();
+      }
+    })();
+  });
+
+  return { promise, cancel: finish };
+}

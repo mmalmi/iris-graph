@@ -5,6 +5,7 @@
   import { clearHoveredGraphUser, setHoveredGraphUser } from "../utils/hoverHighlight";
   import type { NoteSegment } from "../utils/noteParser";
   import { routeLink, routerHref } from "../utils/router";
+  import { openTopicView } from "../utils/topicFocus";
 
   interface Props {
     segments: readonly NoteSegment[];
@@ -54,7 +55,15 @@
       </a>
     {/if}
   {:else if seg.type === "hashtag"}
-    <span class="text-violet-300/90 font-medium">#{seg.tag}</span>
+    <button
+      type="button"
+      onclick={(e) => {
+        e.stopPropagation();
+        openTopicView(seg.tag);
+      }}
+      class="inline p-0 m-0 border-0 bg-transparent text-violet-300 hover:text-amber-300 hover:underline font-medium cursor-pointer"
+      title={`Explore #${seg.tag} on graph`}
+    >#{seg.tag}</button>
   {:else if seg.type === "custom-emoji"}
     <CustomEmoji
       shortcode={seg.shortcode}

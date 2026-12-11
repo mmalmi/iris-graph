@@ -21,9 +21,27 @@
   import TouchFlightControls from "../ui/TouchFlightControls.svelte";
   import UserName from "../ui/UserName.svelte";
   import { hasRealDisplayName } from "../utils/coolName";
+  import {
+    startClusterTopicLabeling,
+    type ClusterTopicLabel,
+  } from "../utils/clusterTopicLabeler";
   import { ensureExchangeRates, isFiatCurrency } from "../utils/exchangeRates";
-  import { subscribeHoveredGraphUser } from "../utils/hoverHighlight";
+  import {
+    clearHoveredGraphUser,
+    setHoveredGraphUser,
+    subscribeHoveredGraphUser,
+  } from "../utils/hoverHighlight";
   import { horizontalWheelScroll } from "../utils/infiniteScroll";
+  import {
+    clearTopicView,
+    getActiveTopicView,
+    openTopicView,
+    subscribeTopicView,
+  } from "../utils/topicFocus";
+  import {
+    startTopicGraphSearch,
+    type TopicSearchState,
+  } from "../utils/topicSearch";
   import type {
     LiveActivityStats,
     LiveEventCategory,
@@ -44,7 +62,9 @@
     INFINITE_GRAPH_MAX_CLUSTERS,
     INFINITE_GRAPH_NODE_LIMIT,
     settingsStore,
+    VALID_GRAPH_LABEL_MODES,
     VALID_GRAPH_LAYOUT_ALGORITHMS,
+    type GraphLabelMode,
     type GraphLayoutAlgorithm,
   } from "../utils/settings";
   import { appSettings, exchangeRateState } from "../utils/stores";
@@ -78,16 +98,52 @@
     return null;
   }
 
+  function readTopicsQueryParam(): boolean {
+    if (typeof window === "undefined") return false;
+    const raw = new URLSearchParams(window.location.search).get("topics")?.trim().toLowerCase();
+    return raw === "1" || raw === "true" || raw === "yes";
+  }
+
+  function readLabelModeQueryParam(): GraphLabelMode | null {
+    if (typeof window === "undefined") return null;
+    const raw = new URLSearchParams(window.location.search).get("labels")?.trim().toLowerCase();
+    if (raw && VALID_GRAPH_LABEL_MODES.has(raw as GraphLabelMode)) {
+      return raw as GraphLabelMode;
+    }
+    return readTopicsQueryParam() ? "topics" : null;
+  }
+
   const initialQueryLayout = readLayoutQueryParam();
+  const initialQueryLabelMode = readLabelModeQueryParam();
   const isDev = import.meta.env.DEV;
   if (initialQueryLayout) {
     settingsStore.update({ graphLayoutAlgorithm: initialQueryLayout });
+  }
+  if (initialQueryLabelMode) {
+    settingsStore.update({ graphLabelMode: initialQueryLabelMode });
   }
 
   function formatCompact(n: number): string {
     if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
     if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1)}k`;
     return String(n);
+  }
+
+  function formatRelativeShort(tsSec: number): string {
+    if (!tsSec) return "";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - tsSec);
+    if (diff < 60) return "now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+    return `${Math.floor(diff / 86400)}d`;
+  }
+
+  function stripSnippetUrls(text: string): string {
+    return text
+      .replace(/https?:\/\/\S+/gi, "")
+      .replace(/nostr:(?:npub|nprofile|note|nevent|naddr)1[0-9a-z]+/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
   }
 
   interface Props {
@@ -182,6 +238,21 @@
   let spotlightRequestGen = 0;
   let lastSpotlightFetchPubKey = "";
   let clusterCount = $state(0);
+  let clustersRevision = $state(0);
+  let graphDataRevision = $state(0);
+  let topicsLoading = $state(false);
+  let topicsProgress = $state<{ done: number; total: number } | null>(null);
+  let clusterTopicLabelsMap = $state<Map<number, ClusterTopicLabel>>(new Map());
+  let hoveredCluster = $state<{
+    id: number;
+    anchorX: number;
+    anchorY: number;
+    anchorH: number;
+  } | null>(null);
+  let selectedClusterId = $state<number | null>(null);
+  let activeTopicTag = $state<string | null>(getActiveTopicView());
+  let topicSearch = $state<TopicSearchState | null>(null);
+  let clusterSummaryById = new Map<number, { label: string; size: number; colorCss: string }>();
   let layoutSettleMs = $state(0);
   let meta = $state<{
     nodeCount: number;
@@ -201,7 +272,9 @@
   const layoutAlgorithm = $derived($appSettings.graphLayoutAlgorithm);
   const colorMode = $derived($appSettings.graphColorMode);
   const showAvatars = $derived($appSettings.showAvatars);
-  const showClusterLabels = $derived($appSettings.showClusterLabels);
+  const labelMode = $derived($appSettings.graphLabelMode);
+  const showClusterLabels = $derived(labelMode === "users");
+  const showClusterTopics = $derived(labelMode === "topics");
   const is3D = $derived($appSettings.graphIs3D);
   const flyMode3D = $derived($appSettings.graph3DFlyMode);
   const primaryCurrency = $derived($appSettings.primaryCurrency);
@@ -257,7 +330,24 @@
           });
         }
       },
+      onHoverCluster: (clusterId, anchorX, anchorY, anchorH) => {
+        if (clusterId < 0) {
+          hoveredCluster = null;
+        } else {
+          hoveredCluster = { id: clusterId, anchorX, anchorY, anchorH };
+        }
+      },
+      onClickCluster: (clusterId) => {
+        hoveredCluster = null;
+        if (untrack(() => hasOpenPanel)) {
+          untrack(() => onClickBackground)?.();
+        }
+        clearTopicView();
+        selectedClusterId = clusterId;
+      },
       onClickNode: (index, liveEvent) => {
+        selectedClusterId = null;
+        hoveredCluster = null;
         const d = graphData;
         if (!d || !d.pubKeys[index]) return;
         const focusCb = untrack(() => onFocusLivePost);
@@ -275,6 +365,8 @@
         untrack(() => onSelectUser)(d.pubKeys[index]);
       },
       onClickBackground: () => {
+        selectedClusterId = null;
+        hoveredCluster = null;
         untrack(() => onClickBackground)?.();
       },
       onSelectionChange: (index) => {
@@ -302,6 +394,12 @@
       },
       onClustersChange: (clusters) => {
         clusterCount = clusters.length;
+        clusterSummaryById = new Map(
+          clusters.map((c) => [c.id, { label: c.label, size: c.size, colorCss: c.colorCss }])
+        );
+        hoveredCluster = null;
+        selectedClusterId = null;
+        clustersRevision++;
       },
       onPointerLockChange: (locked) => {
         pointerLocked = locked;
@@ -393,10 +491,12 @@
     };
   });
 
-  // Escape clears spotlight first, then closes active selection / overlay panel.
+  // Escape clears spotlight first, then closes active Topic View / Cluster Card / selection / panel.
   $effect(() => {
     const curSpotlight = spotlight;
     const curHasSelection = hasSelection;
+    const curTopic = activeTopicTag;
+    const curCluster = selectedClusterId;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (renderer?.isPointerLocked() || renderer?.wasPointerLockJustExited()) {
@@ -406,6 +506,10 @@
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
       if (curSpotlight) {
         renderer?.clearSpotlight();
+      } else if (curCluster !== null) {
+        selectedClusterId = null;
+      } else if (curTopic) {
+        clearTopicView();
       } else if (curHasSelection) {
         renderer?.clearSelection();
         onClickBackground?.();
@@ -415,6 +519,52 @@
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+  });
+
+  // Subscribe to global `#hashtag` Topic View bus (SearchBox, post `#hashtags`, Cluster Card chips).
+  $effect(() => {
+    return subscribeTopicView((nextTag) => {
+      activeTopicTag = nextTag;
+      if (nextTag) {
+        selectedClusterId = null;
+        hoveredCluster = null;
+      }
+    });
+  });
+
+  // Run bandwidth-optimized single-REQ `#hashtag` Topic View search and sparkle matching authors.
+  $effect(() => {
+    const tag = activeTopicTag;
+    const rev = graphDataRevision;
+    const r = renderer;
+    if (!tag || rev <= 0 || !r) {
+      topicSearch = null;
+      r?.setTopicHighlight(null);
+      return;
+    }
+    const pkMap = pubKeyIndexMap;
+    if (pkMap.size === 0) {
+      topicSearch = null;
+      r.setTopicHighlight(null);
+      return;
+    }
+
+    const cancel = startTopicGraphSearch(tag, pkMap, {
+      onUpdate: (state) => {
+        topicSearch = state;
+        r.setTopicHighlight(state.matchedIndices);
+        // Fire warm-gold sparkles for newly matched authors (capped per wave to stay 60fps)
+        const sparkles = state.sparkleIndices;
+        const limit = Math.min(sparkles.length, 48);
+        for (let i = 0; i < limit; i++) {
+          r.triggerTwinkle(sparkles[i], [1.0, 0.84, 0.36], 1.35);
+        }
+      },
+    });
+    return () => {
+      cancel();
+      r.setTopicHighlight(null);
+    };
   });
 
   // Sync external active-user selection (Search / Explore / URL / Close card) into graph.
@@ -474,6 +624,48 @@
 
   $effect(() => {
     renderer?.setShowClusterLabels(showClusterLabels);
+  });
+
+  $effect(() => {
+    renderer?.setShowClusterTopicLabels(showClusterTopics);
+  });
+
+  $effect(() => {
+    const enabled = showClusterTopics;
+    const rev = clustersRevision;
+    const r = renderer;
+    if (!enabled || rev <= 0 || !r) {
+      topicsLoading = false;
+      topicsProgress = null;
+      clusterTopicLabelsMap = new Map();
+      hoveredCluster = null;
+      selectedClusterId = null;
+      return;
+    }
+    const reqs = r.getClusterSampleRequests(28, 12);
+    if (reqs.length === 0) {
+      topicsLoading = false;
+      topicsProgress = null;
+      return;
+    }
+    topicsLoading = true;
+    topicsProgress = { done: 0, total: Math.max(1, Math.ceil(reqs.length / 2)) };
+    const cancel = startClusterTopicLabeling(reqs, {
+      onUpdate: (labels, progress) => {
+        r.setClusterTopicLabels(labels);
+        clusterTopicLabelsMap = new Map(labels);
+        topicsProgress = progress;
+      },
+      onDone: (labels) => {
+        r.setClusterTopicLabels(labels);
+        clusterTopicLabelsMap = new Map(labels);
+        topicsLoading = false;
+        topicsProgress = null;
+      },
+    });
+    return () => {
+      cancel();
+    };
   });
 
   // Refresh active spotlight connections in place if a live kind 3/10000 event updates the spotlighted user.
@@ -1009,6 +1201,7 @@
           }
           pubKeyIndexMap = pkMap;
         }
+        graphDataRevision++;
         liveStream?.setGraphIndex(payload.pubKeys, payload.overmutedPubKeys, pubKeyIndexMap);
         meta = {
           nodeCount: payload.nodeCount,
@@ -1183,6 +1376,12 @@
     label: opt === INFINITE_GRAPH_MAX_CLUSTERS ? "∞" : String(opt),
   }));
 
+  const labelModeOptions = $derived<readonly { value: GraphLabelMode; label: string }[]>([
+    { value: "off", label: "Off" },
+    { value: "topics", label: topicsLoading ? "Topics…" : "Topics" },
+    { value: "users", label: "Top users" },
+  ]);
+
   function setShowDistance(next: number) {
     settingsStore.update({ graphMaxDistance: next });
   }
@@ -1198,11 +1397,11 @@
   function setColorMode(next: GraphColorMode) {
     settingsStore.update({ graphColorMode: next });
   }
+  function handleLabelModeChange(nextMode: GraphLabelMode) {
+    settingsStore.update({ graphLabelMode: nextMode });
+  }
   function toggleIs3D() {
     settingsStore.update({ graphIs3D: !settingsStore.getState().graphIs3D });
-  }
-  function toggleClusterLabels() {
-    settingsStore.update({ showClusterLabels: !settingsStore.getState().showClusterLabels });
   }
   function toggleLiveEnabled() {
     const next = !settingsStore.getState().liveEnabled;
@@ -1388,6 +1587,179 @@
         livePostError = err instanceof Error ? err.message : "Could not sign message.";
       });
   }
+
+  interface ClusterUserPreview {
+    pubKey: string;
+    name: string;
+    nip05: string;
+    picture?: string;
+    distance: number;
+  }
+
+  function resolveClusterUsers(clusterId: number, limit = 8): ClusterUserPreview[] {
+    void graphDataRevision;
+    const d = graphData;
+    const r = renderer;
+    if (!d || !r) return [];
+    const topic = clusterTopicLabelsMap.get(clusterId);
+    const info = r.getClusterInfoById(clusterId);
+    const out: ClusterUserPreview[] = [];
+    const seen = new Set<string>();
+    const pushByIndex = (idx: number) => {
+      if (idx < 0 || idx >= d.nodeCount || out.length >= limit) return;
+      const pk = d.pubKeys[idx]?.toLowerCase();
+      if (!pk || seen.has(pk)) return;
+      seen.add(pk);
+      out.push({
+        pubKey: pk,
+        name: d.names[idx] ?? "",
+        nip05: d.nip05s[idx] ?? "",
+        picture: d.pictures[idx],
+        distance: d.distances[idx] ?? 1000,
+      });
+    };
+    if (topic?.coreAuthors) {
+      for (const pk of topic.coreAuthors) {
+        const idx = pubKeyIndexMap.get(pk.toLowerCase());
+        if (idx !== undefined) pushByIndex(idx);
+      }
+    }
+    if (info?.representativeIndices) {
+      for (const idx of info.representativeIndices) {
+        pushByIndex(idx);
+      }
+    }
+    return out;
+  }
+
+  const hoveredClusterPreview = $derived.by(() => {
+    const hc = hoveredCluster;
+    if (!hc || isTouchDevice || selectedClusterId === hc.id) return null;
+    const topic = clusterTopicLabelsMap.get(hc.id);
+    const summary = clusterSummaryById.get(hc.id);
+    if (!topic && !summary) return null;
+    const users = resolveClusterUsers(hc.id, 4);
+    const w = typeof window !== "undefined" ? window.innerWidth : 1200;
+    const h = typeof window !== "undefined" ? window.innerHeight : 800;
+    const cardW = 264;
+    const left = Math.max(12, Math.min(w - cardW - 12, hc.anchorX - cardW * 0.5));
+    const showAbove = hc.anchorY + hc.anchorH + 175 > h;
+    const top = showAbove
+      ? Math.max(68, hc.anchorY - 8)
+      : Math.min(h - 160, hc.anchorY + hc.anchorH + 8);
+    return {
+      id: hc.id,
+      title: topic?.label || summary?.label || `Cluster ${hc.id + 1}`,
+      size: summary?.size ?? 0,
+      colorCss: summary?.colorCss ?? "#a78bfa",
+      topic,
+      users,
+      left,
+      top,
+      showAbove,
+    };
+  });
+
+  const selectedClusterCard = $derived.by(() => {
+    const cid = selectedClusterId;
+    if (cid === null || hasOpenPanel || activeTopicTag) return null;
+    const topic = clusterTopicLabelsMap.get(cid);
+    const summary = clusterSummaryById.get(cid);
+    if (!topic && !summary) return null;
+    return {
+      id: cid,
+      title: topic?.label || summary?.label || `Cluster ${cid + 1}`,
+      size: summary?.size ?? 0,
+      colorCss: summary?.colorCss ?? "#a78bfa",
+      topic,
+      users: resolveClusterUsers(cid, 8),
+    };
+  });
+
+  const topicViewSummary = $derived.by(() => {
+    void graphDataRevision;
+    void clustersRevision;
+    const tag = activeTopicTag;
+    const state = topicSearch;
+    const d = graphData;
+    const r = renderer;
+    if (!tag) return null;
+
+    const clusterCounts = new Map<number, number>();
+    const authors: Array<{
+      pubKey: string;
+      nodeIdx: number;
+      name: string;
+      nip05: string;
+      picture?: string;
+      distance: number;
+      snippet: string;
+      createdAt: number;
+      eventId: string;
+    }> = [];
+
+    if (state && d) {
+      for (let i = 0; i < state.authors.length; i++) {
+        const m = state.authors[i];
+        const cid = r ? r.getClusterIdForNode(m.nodeIdx) : -1;
+        if (cid >= 0) {
+          clusterCounts.set(cid, (clusterCounts.get(cid) ?? 0) + 1);
+        }
+        if (authors.length < 36) {
+          authors.push({
+            pubKey: m.pubKey,
+            nodeIdx: m.nodeIdx,
+            name: d.names[m.nodeIdx] ?? "",
+            nip05: d.nip05s[m.nodeIdx] ?? "",
+            picture: d.pictures[m.nodeIdx],
+            distance: d.distances[m.nodeIdx] ?? 1000,
+            snippet: stripSnippetUrls(m.post.content),
+            createdAt: m.post.created_at,
+            eventId: m.post.id,
+          });
+        }
+      }
+    }
+
+    const topClusters = Array.from(clusterCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([cid, count]) => {
+        const topic = clusterTopicLabelsMap.get(cid);
+        const summary = clusterSummaryById.get(cid);
+        return {
+          id: cid,
+          count,
+          label: topic?.label || summary?.label || `Cluster ${cid + 1}`,
+          colorCss: summary?.colorCss ?? "#a78bfa",
+        };
+      });
+
+    return {
+      tag,
+      loading: state?.loading ?? true,
+      totalAuthors: state?.authors.length ?? 0,
+      topClusters,
+      authors,
+    };
+  });
+
+  function handleSelectClusterOrTopicUser(pubKey: string, nodeIdx?: number, eventId?: string) {
+    const pk = pubKey.toLowerCase();
+    clearHoveredGraphUser(pk);
+    selectedClusterId = null;
+    lastGraphClickPubKey = pk;
+    renderer?.setSelectedPubKey(pk);
+    const idx = nodeIdx ?? graphData?.pubKeys.indexOf(pk) ?? -1;
+    if (idx >= 0) {
+      renderer?.triggerTwinkle(idx, [1.0, 0.88, 0.48], 1.15);
+    }
+    if (eventId && onFocusLivePost) {
+      onFocusLivePost({ pubKey: pk, eventId });
+    } else {
+      onSelectUser(pk);
+    }
+  }
 </script>
 
 <div class="relative h-full w-full overflow-hidden bg-[#090b13] text-slate-100 select-none">
@@ -1463,6 +1835,18 @@
           minMenuWidth={112}
         />
 
+        <GlassSelect
+          ariaLabel="Cluster labels"
+          label="Labels"
+          title={topicsLoading && topicsProgress
+            ? `Sampling posts for cluster topics (${topicsProgress.done}/${topicsProgress.total})`
+            : "Show cluster topics or top representative users"}
+          value={labelMode}
+          options={labelModeOptions}
+          onChange={handleLabelModeChange}
+          minMenuWidth={128}
+        />
+
         <GlassCheckboxChip
           label="3D"
           checked={is3D}
@@ -1473,18 +1857,309 @@
               ? "Switch to 3D fly view (WASD fly, FPS mouse look)"
               : "Switch to 3D orbit view (drag rotate, pinch/scroll zoom, 2-finger/Shift-drag pan)"}
         />
-
-        <GlassCheckboxChip
-          label="Top users"
-          checked={showClusterLabels}
-          onToggle={toggleClusterLabels}
-          title="Always display top representative users on clusters"
-        />
         </div>
         <HorizontalScrollArrows target={chipsScrollEl} />
       </div>
     </div>
   </div>
+
+  <!-- Desktop hover preview tooltip for cluster topic pills (reveals full topics & core users) -->
+  {#if hoveredClusterPreview}
+    <div
+      data-testid="cluster-hover-preview"
+      class="pointer-events-none fixed z-40 w-[264px] rounded-2xl border glass-popover p-3 text-xs text-slate-100 shadow-2xl"
+      style:left={`${hoveredClusterPreview.left}px`}
+      style:top={`${hoveredClusterPreview.top}px`}
+      style:transform={hoveredClusterPreview.showAbove ? "translateY(-100%)" : undefined}
+    >
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span
+            class="w-2.5 h-2.5 rounded-full shrink-0"
+            style:background-color={hoveredClusterPreview.colorCss}
+          ></span>
+          <span class="font-semibold text-white truncate">{hoveredClusterPreview.title}</span>
+        </div>
+        {#if hoveredClusterPreview.size > 0}
+          <span class="text-[11px] text-slate-400 tabular-nums shrink-0">
+            {formatCompact(hoveredClusterPreview.size)}
+          </span>
+        {/if}
+      </div>
+
+      {#if hoveredClusterPreview.topic?.languageBreakdown?.length}
+        <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
+          {#each hoveredClusterPreview.topic.languageBreakdown.slice(0, 3) as lang}
+            <span class="px-1.5 py-0.5 rounded-md bg-white/5 border border-white/10">
+              {lang.name} {Math.round(lang.share * 100)}%
+            </span>
+          {/each}
+        </div>
+      {/if}
+
+      {#if hoveredClusterPreview.topic?.topTerms?.length}
+        <div class="mt-2 flex flex-wrap gap-1">
+          {#each hoveredClusterPreview.topic.topTerms.slice(0, 6) as term}
+            <span class="px-2 py-0.5 rounded-full bg-violet-500/15 border border-violet-300/25 text-[11px] text-violet-100">
+              {term.label.startsWith("#") ? term.label : `#${term.label}`} <span class="text-violet-300/75">{term.authors}</span>
+            </span>
+          {/each}
+        </div>
+      {/if}
+
+      {#if hoveredClusterPreview.users.length > 0}
+        <div class="mt-2 text-[11px] text-slate-400 truncate">
+          {hoveredClusterPreview.users.map((u) => u.name || u.pubKey.slice(0, 8)).join(" · ")}
+        </div>
+      {/if}
+      <div class="mt-1.5 text-[10px] text-slate-400/80">Click to explore cluster & topics</div>
+    </div>
+  {/if}
+
+  <!-- Click-to-open Cluster Card (full clickable topics + clickable core users) -->
+  {#if selectedClusterCard}
+    <aside
+      data-testid="cluster-topic-card"
+      class={`pointer-events-auto absolute left-3 md:left-4 top-[6.9rem] md:top-[4.5rem] z-30 w-[min(calc(100vw-1.5rem),348px)] flex flex-col rounded-2xl border glass-panel overflow-hidden ${
+        liveCardExpanded ? "max-h-[calc(100dvh-19.5rem)]" : "max-h-[calc(100dvh-10.5rem)]"
+      }`}
+    >
+      <div class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10">
+        <div class="flex items-center gap-2 min-w-0">
+          <span
+            class="w-2.5 h-2.5 rounded-full shrink-0"
+            style:background-color={selectedClusterCard.colorCss}
+          ></span>
+          <div class="min-w-0">
+            <div class="text-sm font-semibold text-white truncate">{selectedClusterCard.title}</div>
+            <div class="text-[11px] text-slate-400">
+              {formatCompact(selectedClusterCard.size)} users
+              {#if selectedClusterCard.topic}
+                · {selectedClusterCard.topic.sampledAuthors} sampled
+              {/if}
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          onclick={() => {
+            selectedClusterId = null;
+          }}
+          class="inline-flex items-center justify-center w-7 h-7 rounded-full text-slate-400 hover:text-white hover:bg-slate-800/80 transition-colors cursor-pointer shrink-0"
+          aria-label="Close cluster card"
+        >
+          <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
+            <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="overflow-y-auto px-3.5 py-2.5 space-y-3">
+        {#if selectedClusterCard.topic?.languageBreakdown?.length}
+          <div class="flex flex-wrap gap-1.5">
+            {#each selectedClusterCard.topic.languageBreakdown.slice(0, 4) as lang}
+              <span class="px-2 py-0.5 rounded-md bg-white/5 border border-white/10 text-[11px] text-slate-200">
+                {lang.name} {Math.round(lang.share * 100)}%
+              </span>
+            {/each}
+          </div>
+        {/if}
+
+        {#if selectedClusterCard.topic?.topTerms?.length}
+          <div>
+            <div class="text-[11px] font-medium text-slate-400 mb-1.5">
+              Topics · click to sparkle across graph
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              {#each selectedClusterCard.topic.topTerms as term (term.term)}
+                <button
+                  type="button"
+                  data-testid="cluster-card-topic-btn"
+                  onclick={() => openTopicView(term.searchTag)}
+                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-violet-500/15 hover:bg-amber-400/20 border border-violet-300/30 hover:border-amber-300/60 text-xs text-violet-100 hover:text-amber-100 transition-colors cursor-pointer"
+                  title={`Highlight #${term.searchTag} authors across the graph`}
+                >
+                  <span>{term.label.startsWith("#") ? term.label : `#${term.label}`}</span>
+                  <span class="text-[10px] text-slate-300/75 tabular-nums">
+                    {term.authors}/{selectedClusterCard.topic.sampledAuthors}
+                  </span>
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        {#if selectedClusterCard.users.length > 0}
+          <div>
+            <div class="text-[11px] font-medium text-slate-400 mb-1.5">Core people</div>
+            <div class="flex flex-col gap-0.5">
+              {#each selectedClusterCard.users as u (u.pubKey)}
+                <button
+                  type="button"
+                  onmouseenter={() => {
+                    setHoveredGraphUser(u.pubKey);
+                    graphClient.prefetchProfileCard(u.pubKey);
+                  }}
+                  onmouseleave={() => clearHoveredGraphUser(u.pubKey)}
+                  onclick={() => handleSelectClusterOrTopicUser(u.pubKey)}
+                  class="flex items-center gap-2.5 px-2 py-1.5 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
+                >
+                  <Avatar
+                    width={28}
+                    showBadge={false}
+                    pubKey={u.pubKey}
+                    name={u.name}
+                    nip05={u.nip05}
+                    picture={u.picture}
+                  />
+                  <UserName
+                    pubKey={u.pubKey}
+                    name={u.name}
+                    nip05={u.nip05}
+                    className="text-xs font-medium text-slate-100 truncate"
+                  />
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
+    </aside>
+  {/if}
+
+  <!-- `#hashtag` Topic View Card (shifts cleanly right on desktop when Profile Card is open) -->
+  {#if topicViewSummary}
+    {#if hasOpenPanel && isMobileViewport}
+      <div
+        data-testid="topic-view-pill"
+        class="pointer-events-auto absolute right-3 top-[6.8rem] z-40 flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-amber-300/45 glass-popover text-xs text-amber-100"
+      >
+        <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true">
+          <path d="M10.868 2.884c-.321-.772-1.415-.772-1.736 0l-1.83 4.401-4.753.381c-.833.067-1.171 1.107-.536 1.651l3.62 3.102-1.106 4.637c-.194.813.691 1.456 1.405 1.02L10 15.591l4.069 2.485c.713.436 1.598-.207 1.404-1.02l-1.106-4.637 3.62-3.102c.635-.544.297-1.584-.536-1.65l-4.752-.382-1.831-4.401z" />
+        </svg>
+        <span class="font-semibold">#{topicViewSummary.tag}</span>
+        <span class="text-slate-300 tabular-nums">{topicViewSummary.totalAuthors}</span>
+        <button
+          type="button"
+          onclick={clearTopicView}
+          class="ml-0.5 text-slate-400 hover:text-white cursor-pointer"
+          aria-label="Clear topic view"
+        >
+          ×
+        </button>
+      </div>
+    {:else}
+      <aside
+        data-testid="topic-view-card"
+        class={`pointer-events-auto absolute top-[6.9rem] md:top-[4.5rem] z-30 flex flex-col rounded-2xl border border-amber-300/30 glass-panel overflow-hidden ${
+          hasOpenPanel
+            ? "right-3 md:right-4 w-[min(calc(100vw-1.5rem),308px)] max-h-[calc(100dvh-10.5rem)]"
+            : `left-3 md:left-4 w-[min(calc(100vw-1.5rem),348px)] ${
+                liveCardExpanded ? "max-h-[calc(100dvh-19.5rem)]" : "max-h-[calc(100dvh-10.5rem)]"
+              }`
+        }`}
+      >
+        <div class="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-amber-400/20 text-amber-300 shrink-0">
+              <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
+                <path d="M10.868 2.884c-.321-.772-1.415-.772-1.736 0l-1.83 4.401-4.753.381c-.833.067-1.171 1.107-.536 1.651l3.62 3.102-1.106 4.637c-.194.813.691 1.456 1.405 1.02L10 15.591l4.069 2.485c.713.436 1.598-.207 1.404-1.02l-1.106-4.637 3.62-3.102c.635-.544.297-1.584-.536-1.65l-4.752-.382-1.831-4.401z" />
+              </svg>
+            </span>
+            <div class="min-w-0">
+              <div class="text-sm font-semibold text-amber-100 truncate">#{topicViewSummary.tag}</div>
+              <div class="text-[11px] text-slate-400 flex items-center gap-1.5">
+                {#if topicViewSummary.loading}
+                  <span class="loading loading-spinner loading-xs text-amber-300"></span>
+                  <span>Finding authors ({topicViewSummary.totalAuthors})…</span>
+                {:else}
+                  <span>{topicViewSummary.totalAuthors} authors in graph</span>
+                {/if}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="close-topic-view-btn"
+            onclick={clearTopicView}
+            class="inline-flex items-center justify-center w-7 h-7 rounded-full text-slate-400 hover:text-white hover:bg-slate-800/80 transition-colors cursor-pointer shrink-0"
+            aria-label="Clear topic view"
+          >
+            <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4" aria-hidden="true">
+              <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+            </svg>
+          </button>
+        </div>
+
+        {#if topicViewSummary.topClusters.length > 0}
+          <div class="px-3.5 py-2 border-b border-white/10 flex flex-wrap gap-1.5">
+            {#each topicViewSummary.topClusters as cl (cl.id)}
+              <button
+                type="button"
+                onclick={() => renderer?.focusCluster(cl.id)}
+                class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] text-slate-200 transition-colors cursor-pointer"
+                title={`Zoom to ${cl.label}`}
+              >
+                <span class="w-2 h-2 rounded-full shrink-0" style:background-color={cl.colorCss}></span>
+                <span class="truncate max-w-[140px]">{cl.label}</span>
+                <span class="text-slate-400 tabular-nums">{cl.count}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        <div class="overflow-y-auto px-2 py-1.5 flex-1 min-h-0">
+          {#if topicViewSummary.authors.length === 0 && !topicViewSummary.loading}
+            <div class="px-2 py-5 text-center text-xs text-slate-400">
+              No recent posts matching #{topicViewSummary.tag} found among visible users.
+            </div>
+          {:else}
+            {#each topicViewSummary.authors as item (item.pubKey)}
+              <button
+                type="button"
+                onmouseenter={() => {
+                  setHoveredGraphUser(item.pubKey);
+                  graphClient.prefetchProfileCard(item.pubKey);
+                }}
+                onmouseleave={() => clearHoveredGraphUser(item.pubKey)}
+                onclick={() => handleSelectClusterOrTopicUser(item.pubKey, item.nodeIdx, item.eventId)}
+                class="w-full flex items-start gap-2.5 px-2 py-2 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
+              >
+                <Avatar
+                  width={30}
+                  showBadge={false}
+                  pubKey={item.pubKey}
+                  name={item.name}
+                  nip05={item.nip05}
+                  picture={item.picture}
+                />
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center justify-between gap-2">
+                    <UserName
+                      pubKey={item.pubKey}
+                      name={item.name}
+                      nip05={item.nip05}
+                      className="text-xs font-medium text-slate-100 truncate"
+                    />
+                    {#if item.createdAt > 0}
+                      <span class="text-[10px] text-slate-400 shrink-0 tabular-nums">
+                        {formatRelativeShort(item.createdAt)}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if item.snippet}
+                    <p class="mt-0.5 text-[11px] text-slate-300/85 line-clamp-2 leading-snug break-words">
+                      {item.snippet}
+                    </p>
+                  {/if}
+                </div>
+              </button>
+            {/each}
+          {/if}
+        </div>
+      </aside>
+    {/if}
+  {/if}
 
   <!-- Loading / subgraph building indicator -->
   {#if !ready || extracting}
