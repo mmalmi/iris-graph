@@ -71,19 +71,10 @@ export function encodeTopicRoutePath(rawTag: string): string {
   return clean ? `/t/${encodeURIComponent(clean)}` : "/";
 }
 
-export function extractClusterId(appPath: string): number | undefined {
-  const trimmed = appPath.replace(/^\/+|\/+$/g, "");
-  if (!trimmed) return undefined;
-  const parts = trimmed.split("/");
-  if (parts.length !== 2 || parts[0].toLowerCase() !== "c" || !/^\d+$/.test(parts[1])) {
-    return undefined;
-  }
-  const id = Number(parts[1]);
-  return Number.isSafeInteger(id) && id >= 0 ? id : undefined;
-}
-
-export function encodeClusterRoutePath(clusterId: number): string {
-  return Number.isSafeInteger(clusterId) && clusterId >= 0 ? `/c/${clusterId}` : "/";
+export function readClusterIdFromHistoryState(state: unknown): number | undefined {
+  if (!state || typeof state !== "object") return undefined;
+  const raw = (state as Record<string, unknown>).__irisClusterId;
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
 }
 
 function readWindowRoute(navigationType: NavigationType): RouteState {
@@ -115,13 +106,19 @@ function readWindowRoute(navigationType: NavigationType): RouteState {
       // ignore restricted history environments
     }
   }
+  const paramSelectedUser = extractSelectedUser(pathname);
+  const paramTopicTag = extractTopicTag(pathname);
+  const paramClusterId =
+    !paramSelectedUser && !paramTopicTag && pathname === "/"
+      ? readClusterIdFromHistoryState(window.history.state)
+      : undefined;
   return {
     pathname,
     key,
     navigationType,
-    paramSelectedUser: extractSelectedUser(pathname),
-    paramTopicTag: extractTopicTag(pathname),
-    paramClusterId: extractClusterId(pathname),
+    paramSelectedUser,
+    paramTopicTag,
+    paramClusterId,
   };
 }
 
@@ -151,7 +148,10 @@ export function getRouteState(): RouteState {
   return currentRoute;
 }
 
-export function navigate(to: string | number, options?: { replace?: boolean }): void {
+export function navigate(
+  to: string | number,
+  options?: { replace?: boolean; clusterId?: number }
+): void {
   if (typeof window === "undefined") return;
   if (typeof to === "number") {
     window.history.go(to);
@@ -161,11 +161,26 @@ export function navigate(to: string | number, options?: { replace?: boolean }): 
   const fullUrl = routerHref(normalized);
   const replace = Boolean(options?.replace);
   const key = replace ? currentRoute.key : nextRouteKey();
+  const paramSelectedUser = extractSelectedUser(normalized);
+  const paramTopicTag = extractTopicTag(normalized);
+  const paramClusterId =
+    !paramSelectedUser &&
+    !paramTopicTag &&
+    normalized === "/" &&
+    typeof options?.clusterId === "number" &&
+    Number.isSafeInteger(options.clusterId) &&
+    options.clusterId >= 0
+      ? options.clusterId
+      : undefined;
+  const historyState: Record<string, unknown> =
+    paramClusterId !== undefined
+      ? { __irisRouteKey: key, __irisClusterId: paramClusterId }
+      : { __irisRouteKey: key };
   try {
     if (replace) {
-      window.history.replaceState({ __irisRouteKey: key }, "", fullUrl);
+      window.history.replaceState(historyState, "", fullUrl);
     } else {
-      window.history.pushState({ __irisRouteKey: key }, "", fullUrl);
+      window.history.pushState(historyState, "", fullUrl);
     }
   } catch {
     // ignore
@@ -174,10 +189,19 @@ export function navigate(to: string | number, options?: { replace?: boolean }): 
     pathname: normalized,
     key,
     navigationType: replace ? "REPLACE" : "PUSH",
-    paramSelectedUser: extractSelectedUser(normalized),
-    paramTopicTag: extractTopicTag(normalized),
-    paramClusterId: extractClusterId(normalized),
+    paramSelectedUser,
+    paramTopicTag,
+    paramClusterId,
   });
+}
+
+/**
+ * Push a history-backed cluster card entry while keeping the URL cleanly at `/`
+ * (cluster IDs are local to the active viewpoint/graph rather than shareable absolute URLs).
+ */
+export function navigateToCluster(clusterId: number, options?: { replace?: boolean }): void {
+  if (!Number.isSafeInteger(clusterId) || clusterId < 0) return;
+  navigate("/", { ...options, clusterId });
 }
 
 export function routeLink(node: HTMLAnchorElement, appPath?: string) {

@@ -1379,8 +1379,25 @@ test.describe("iris-graph web app E2E", () => {
     await mobileSheet.locator('[data-card-active="true"] [data-testid="card-back-btn"]').click();
     await expect(mobilePage).toHaveURL(/\/$/);
 
-    await mobilePage.goto(`${baseUrl}/c/0`, { waitUntil: "domcontentloaded" });
-    await expect(mobilePage.locator('aside[data-sheet-detent="half"] [data-testid="cluster-topic-card"]')).toBeVisible();
+    // History-state cluster entry keeps URL at `/` while supporting Back/Forward from TopicCard
+    await mobilePage.evaluate(() => {
+      window.history.pushState({ __irisRouteKey: "cluster-test-0", __irisClusterId: 0 }, "", "/");
+      window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
+    });
+    await expect(mobilePage).toHaveURL(/\/$/);
+    await expect(
+      mobilePage.locator('aside[data-sheet-detent="half"] [data-testid="cluster-topic-card"]')
+    ).toBeVisible();
+    await mobileSearch.fill("#coffee");
+    await mobileSearch.press("Enter");
+    await expect(mobilePage).toHaveURL(/\/t\/coffee$/);
+    await mobilePage
+      .locator('aside[data-sheet-detent="half"] [data-card-active="true"] [data-testid="card-back-btn"]')
+      .click();
+    await expect(mobilePage).toHaveURL(/\/$/);
+    await expect(
+      mobilePage.locator('aside[data-sheet-detent="half"] [data-testid="cluster-topic-card"]')
+    ).toBeVisible();
 
     await mobileContext.close();
     await context.close();

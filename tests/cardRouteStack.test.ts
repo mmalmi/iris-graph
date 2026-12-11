@@ -11,7 +11,7 @@ import {
   syncCardRouteStack,
   type CardRoute,
 } from "../src/utils/cardRouteStack";
-import { encodeClusterRoutePath, extractClusterId } from "../src/utils/router";
+import { readClusterIdFromHistoryState } from "../src/utils/router";
 
 const pk = (n: number) => n.toString(16).padStart(64, "0");
 const eid = (n: number) => `e${n.toString(16).padStart(63, "0")}`;
@@ -74,12 +74,11 @@ describe("cardRouteStack", () => {
     expect(decodeCardRoute("not-a-valid-nostr-id")).toBeNull();
     expect(decodeCardRoute("")).toBeNull();
 
-    expect(extractClusterId("/c/0")).toBe(0);
-    expect(extractClusterId("/c/14/")).toBe(14);
-    expect(extractClusterId("/c/abc")).toBeUndefined();
-    expect(extractClusterId("/t/coffee")).toBeUndefined();
-    expect(encodeClusterRoutePath(5)).toBe("/c/5");
-    expect(encodeClusterRoutePath(-1)).toBe("/");
+    expect(readClusterIdFromHistoryState({ __irisClusterId: 0 })).toBe(0);
+    expect(readClusterIdFromHistoryState({ __irisClusterId: 14 })).toBe(14);
+    expect(readClusterIdFromHistoryState({ __irisClusterId: -1 })).toBeUndefined();
+    expect(readClusterIdFromHistoryState({ __irisClusterId: "3" })).toBeUndefined();
+    expect(readClusterIdFromHistoryState(null)).toBeUndefined();
 
     expect(decodeAppCardRoute({ paramTopicTag: "coffee" })).toEqual({
       kind: "topic",

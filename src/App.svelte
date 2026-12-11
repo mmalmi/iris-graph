@@ -51,7 +51,7 @@
     buildReplyEventDraft,
     buildRepostEventDraft,
   } from "./utils/noteParser";
-  import { encodeClusterRoutePath, getRouteState, navigate, router } from "./utils/router";
+  import { getRouteState, navigate, navigateToCluster, router } from "./utils/router";
   import { settingsStore } from "./utils/settings";
   import {
     appSettings,
@@ -752,11 +752,12 @@
   function handleSelectCluster(clusterId: number) {
     captureActiveCardScroll();
     focusedPost = null;
-    navigate(encodeClusterRoutePath(clusterId));
     if (activeClusterRouteId === clusterId) {
       if (panelMode !== "card") sheetExpanded = false;
       panelMode = "card";
+      return;
     }
+    navigateToCluster(clusterId);
   }
 
   function handleFocusCluster(clusterId: number) {
