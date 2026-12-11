@@ -6443,12 +6443,12 @@ export class NetworkGraphRenderer {
       paintHovered();
     }
 
-    // Hovering any drawn circular avatar that doesn't already have a label pill shows a crisp
-    // name + social-graph indicator pill cleanly centered below the avatar (flipping above near bottom edge).
+    // Hovering any star or drawn circular avatar that doesn't already have a label pill shows a crisp
+    // name + social-graph indicator pill cleanly centered below it (flipping above near bottom edge).
     if (
+      !this.dragging &&
       this.hoveredIndex >= 0 &&
       this.hoveredIndex < N &&
-      avatarDrawnRadius.has(this.hoveredIndex) &&
       !drawnLabelIndices.has(this.hoveredIndex)
     ) {
       const hi = this.hoveredIndex;
@@ -6456,7 +6456,7 @@ export class NetworkGraphRenderer {
       if (sz >= -1 && sz <= 1) {
         const sx = this.screenX[hi];
         const sy = this.screenY[hi];
-        const avR = avatarDrawnRadius.get(hi)!;
+        const anchorR = Math.max(avatarDrawnRadius.get(hi) ?? this.screenR[hi], 6);
         const isPlaceholder = !hasRealDisplayName(data.names[hi], data.nip05s[hi]);
         const rawLabel = formatDisplayName(data.names[hi], data.pubKeys[hi], data.nip05s[hi]);
         const label = truncateCodePoints(rawLabel, 24);
@@ -6478,11 +6478,11 @@ export class NetworkGraphRenderer {
         const boxW = padX + textW + indSpace + padX;
         const pillRadius = boxH * 0.5;
         const boxX = Math.max(8, Math.min(this.width - boxW - 8, sx - boxW * 0.5));
-        const belowY = sy + avR + 9;
+        const belowY = sy + anchorR + 9;
         const boxY =
           belowY + boxH <= this.height - 8
             ? belowY
-            : Math.max(8, sy - avR - boxH - 9);
+            : Math.max(8, sy - anchorR - boxH - 9);
         const ly = boxY + boxH * 0.5;
 
         ctx.save();
