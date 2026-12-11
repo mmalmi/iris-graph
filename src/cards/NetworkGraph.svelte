@@ -2028,7 +2028,7 @@
                 class="px-2 py-0.5 rounded-full bg-violet-500/15 hover:bg-amber-400/20 border border-violet-300/25 hover:border-amber-300/60 text-[11px] text-violet-100 hover:text-amber-100 transition-colors cursor-pointer"
                 title={`Highlight #${term.searchTag} authors across the graph`}
               >
-                {term.label.startsWith("#") ? term.label : `#${term.label}`}
+                #{term.searchTag.toLowerCase()}
               </button>
             {/each}
           </div>

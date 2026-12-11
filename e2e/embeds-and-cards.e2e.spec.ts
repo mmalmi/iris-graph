@@ -308,6 +308,14 @@ test.describe("Embeds, ProfileCard layout, Hashtree index setting, and People st
     await expect(clusterPeopleStrip).not.toContainText("Core people");
     await expect(clusterCard.getByTestId("cluster-tab-media")).toHaveCount(0);
 
+    // Any cluster hashtag pills should be lowercased (e.g. #bitcoin, not #Bitcoin)
+    const topicPillTexts = await clusterCard
+      .getByTestId("cluster-card-topic-btn")
+      .evaluateAll((els) => els.map((el) => (el.textContent || "").trim()));
+    for (const pill of topicPillTexts) {
+      expect(pill).toBe(pill.toLowerCase());
+    }
+
     const stripLinks = clusterPeopleStrip.locator("a");
     await expect.poll(async () => stripLinks.count()).toBeGreaterThanOrEqual(12);
     const beforeShuffle = await stripLinks.evaluateAll((els) =>

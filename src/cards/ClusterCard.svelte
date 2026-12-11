@@ -277,7 +277,7 @@
               class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-violet-500/15 hover:bg-amber-400/20 border border-violet-300/30 hover:border-amber-300/60 text-xs text-violet-100 hover:text-amber-100 transition-colors cursor-pointer"
               title={`Highlight #${term.searchTag} authors across the graph`}
             >
-              <span>{term.label.startsWith("#") ? term.label : `#${term.label}`}</span>
+              <span>#{term.searchTag.toLowerCase()}</span>
             </button>
           {/each}
         </div>
