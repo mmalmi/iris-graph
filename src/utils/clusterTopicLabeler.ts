@@ -1395,9 +1395,9 @@ export function expandTopicSearchTags(rawTag: string): string[] {
   return [clean];
 }
 
-// Session-scoped bounded cache of sampled posts per author so toggling Topics or switching
-// layouts/cluster caps never refetches the same authors redundantly.
-const MAX_CACHED_AUTHORS = 1_500;
+// Session-scoped bounded cache of sampled posts per author so toggling Topics, switching
+// layouts/cluster caps, or zooming into new sub-clusters in infinite mode never refetches redundantly.
+const MAX_CACHED_AUTHORS = 4_000;
 const sessionAuthorPostsCache = new Map<string, SampledAuthorPost[]>();
 
 function rememberAuthorPosts(pk: string, posts: SampledAuthorPost[]): void {

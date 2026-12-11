@@ -23,6 +23,7 @@
   import { hasRealDisplayName } from "../utils/coolName";
   import {
     startClusterTopicLabeling,
+    type ClusterSampleRequest,
     type ClusterTopicLabel,
   } from "../utils/clusterTopicLabeler";
   import { ensureExchangeRates, isFiatCurrency } from "../utils/exchangeRates";
@@ -215,6 +216,9 @@
   let liveListFlushTimer: ReturnType<typeof setTimeout> | null = null;
   let pubKeyIndexMap: ReadonlyMap<string, number> = new Map<string, number>();
   let liveFeedSeq = 0;
+  let topicSampleReqsById = new Map<number, ClusterSampleRequest>();
+  let topicLabelCancel: (() => void) | null = null;
+  let topicLabelGeneration = 0;
 
   let liveOpenedAt = $state(Date.now());
   let pointerLocked = $state(false);
@@ -417,6 +421,39 @@
             },
           }
         );
+      },
+      onRequestClusterTopics: (clusterIds) => {
+        if (!untrack(() => showClusterTopics) || clusterIds.length === 0) return;
+        const extraReqs = r.getClusterSampleRequestsForIds(clusterIds, 12);
+        if (extraReqs.length === 0) {
+          r.markClusterTopicsSettled(clusterIds);
+          return;
+        }
+        let added = false;
+        for (const req of extraReqs) {
+          if (!topicSampleReqsById.has(req.clusterId)) {
+            topicSampleReqsById.set(req.clusterId, req);
+            added = true;
+          }
+        }
+        if (!added) return;
+        const gen = ++topicLabelGeneration;
+        topicLabelCancel?.();
+        const allReqs = Array.from(topicSampleReqsById.values());
+        const sampledIds = allReqs.map((q) => q.clusterId);
+        topicLabelCancel = startClusterTopicLabeling(allReqs, {
+          onUpdate: (labels) => {
+            if (gen !== topicLabelGeneration) return;
+            r.setClusterTopicLabels(labels);
+            clusterTopicLabelsMap = new Map(labels);
+          },
+          onDone: (labels) => {
+            if (gen !== topicLabelGeneration) return;
+            r.setClusterTopicLabels(labels);
+            r.markClusterTopicsSettled(sampledIds);
+            clusterTopicLabelsMap = new Map(labels);
+          },
+        });
       },
       onFps: (val) => {
         fps = val;
@@ -623,6 +660,10 @@
     const enabled = showClusterTopics;
     const rev = clustersRevision;
     const r = renderer;
+    topicLabelCancel?.();
+    topicLabelCancel = null;
+    topicSampleReqsById.clear();
+    const gen = ++topicLabelGeneration;
     if (!enabled || rev <= 0 || !r) {
       clusterTopicLabelsMap = new Map();
       hoveredCluster = null;
@@ -632,18 +673,29 @@
     if (reqs.length === 0) {
       return;
     }
-    const cancel = startClusterTopicLabeling(reqs, {
+    for (const req of reqs) {
+      topicSampleReqsById.set(req.clusterId, req);
+    }
+    const initialIds = reqs.map((q) => q.clusterId);
+    r.markClusterTopicsRequested(initialIds);
+    topicLabelCancel = startClusterTopicLabeling(reqs, {
       onUpdate: (labels) => {
+        if (gen !== topicLabelGeneration) return;
         r.setClusterTopicLabels(labels);
         clusterTopicLabelsMap = new Map(labels);
       },
       onDone: (labels) => {
+        if (gen !== topicLabelGeneration) return;
         r.setClusterTopicLabels(labels);
+        r.markClusterTopicsSettled(initialIds);
         clusterTopicLabelsMap = new Map(labels);
       },
     });
     return () => {
-      cancel();
+      topicLabelGeneration++;
+      topicLabelCancel?.();
+      topicLabelCancel = null;
+      topicSampleReqsById.clear();
     };
   });
 
