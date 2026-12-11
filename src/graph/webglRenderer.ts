@@ -4,6 +4,7 @@ import { formatDisplayName, hasRealDisplayName } from "../utils/coolName";
 import { getSocialDistanceIndicator, type SocialDistanceIndicator } from "../ui/badge";
 import { AvatarCache, type CachedAvatarSprite } from "./avatarCache";
 import { computeRootClusterShares } from "./community";
+import { buildPainterDrawOrder, sortEdgesByImportance } from "./graphPrep";
 import {
   DEFAULT_SPOTLIGHT_FILTER,
   resolveInitialSpotlightFilter,
@@ -1346,40 +1347,6 @@ interface ClusterDisplayInfo {
   radius: number;
 }
 
-function buildPainterDrawOrder(
-  nodeCount: number,
-  distances: Uint8Array,
-  followerCounts: Uint32Array
-): Uint32Array {
-  // O(N) counting sort: farthest hops first (6 -> 0), then lowest-to-highest follower hubs on top.
-  // Eliminates ~40ms main-thread Uint32Array.sort() stall on 100k graphs.
-  const DIST_BUCKETS = 7; // 0..5 + 6 for 6+/unreachable
-  const FOLLOWER_BUCKETS = 64;
-  const TOTAL_BUCKETS = DIST_BUCKETS * FOLLOWER_BUCKETS;
-  const counts = new Uint32Array(TOTAL_BUCKETS);
-  const keys = new Uint16Array(nodeCount);
-  for (let i = 0; i < nodeCount; i++) {
-    const d = distances[i];
-    const distBucket = d >= 6 ? 0 : 6 - d; // 0 = farthest (drawn first), 6 = root (drawn last/on top)
-    const fc = followerCounts[i];
-    const fBucket = fc === 0 ? 0 : Math.min(63, Math.floor(Math.log2(fc + 1) * 4));
-    const key = distBucket * FOLLOWER_BUCKETS + fBucket;
-    keys[i] = key;
-    counts[key]++;
-  }
-  const offsets = new Uint32Array(TOTAL_BUCKETS);
-  let acc = 0;
-  for (let b = 0; b < TOTAL_BUCKETS; b++) {
-    offsets[b] = acc;
-    acc += counts[b];
-  }
-  const order = new Uint32Array(nodeCount);
-  for (let i = 0; i < nodeCount; i++) {
-    order[offsets[keys[i]]++] = i;
-  }
-  return order;
-}
-
 function selectTopHubs(
   indices: readonly number[],
   rootIndex: number,
@@ -1854,6 +1821,7 @@ export class NetworkGraphRenderer {
   private destroyed = false;
   private webglDirty = true;
   private gpuBuffersDirty = false;
+  private paletteDirty = false;
   private staticColorsDirty = false;
   private highlightDirty = false;
   private particlesDirty = false;
@@ -2267,62 +2235,16 @@ export class NetworkGraphRenderer {
     }
     this.maxNodeSize = maxNodeSize;
 
-    // Linear O(E) importance ordering for huge graphs so adaptive interactive edge LOD
-    // always renders mutual, close-hop, and hub links first without extra indirection.
-    if (E > 45_000) {
-      const bucketCount = 8;
-      const counts = new Uint32Array(bucketCount);
-      const edgeScores = new Uint8Array(E);
-      const edges = data.edges;
-      const flags = data.edgeFlags;
-      const dists = data.distances;
-      for (let e = 0; e < E; e++) {
-        const u = edges[e * 2];
-        const v = edges[e * 2 + 1];
-        const minD = dists[u] < dists[v] ? dists[u] : dists[v];
-        const isMutual = (flags[e] & 1) !== 0 ? 1 : 0;
-        // Bucket 0 = highest importance (root/1° mutual), bucket 7 = faintest 4° non-mutual
-        const bucket =
-          minD === 0
-            ? 0
-            : minD === 1
-              ? isMutual
-                ? 0
-                : 1
-              : minD === 2
-                ? isMutual
-                  ? 2
-                  : 3
-                : minD === 3
-                  ? isMutual
-                    ? 4
-                    : 5
-                  : isMutual
-                    ? 6
-                    : 7;
-        edgeScores[e] = bucket;
-        counts[bucket]++;
-      }
-      const offsets = new Uint32Array(bucketCount);
-      let acc = 0;
-      for (let b = 0; b < bucketCount; b++) {
-        offsets[b] = acc;
-        acc += counts[b];
-      }
-      const sortedEdges = new Uint32Array(E * 2);
-      const sortedFlags = new Uint8Array(E);
-      for (let e = 0; e < E; e++) {
-        const dst = offsets[edgeScores[e]]++;
-        sortedEdges[dst * 2] = edges[e * 2];
-        sortedEdges[dst * 2 + 1] = edges[e * 2 + 1];
-        sortedFlags[dst] = flags[e];
-      }
-      data.edges.set(sortedEdges);
-      data.edgeFlags.set(sortedFlags);
+    // Reuse pre-sorted edges & painter draw order built off-main in graphWorker when available
+    if (!data.edgesPreSorted && E > 45_000) {
+      sortEdgesByImportance(data.edges, data.edgeFlags, data.edgeDistances, data.distances, E);
     }
 
     // Painter's draw order: farthest follow hops first, closest (1° & root) + largest follower hubs last (on top)
-    this.nodeDrawOrder = buildPainterDrawOrder(N, data.distances, data.followerCounts);
+    this.nodeDrawOrder =
+      data.nodeDrawOrder && data.nodeDrawOrder.length === N
+        ? data.nodeDrawOrder
+        : buildPainterDrawOrder(N, data.distances, data.followerCounts);
 
     // Precompute top hub indices in O(N) without sorting 20k+ hub candidates on the main thread
     const hubCandidates: number[] = [];
@@ -2395,7 +2317,8 @@ export class NetworkGraphRenderer {
     this.goalCamZ = this.camZ;
     this.autoRotate = false;
 
-    this.rebuildPaletteColors();
+    // Defer palette computation until positions/clusters are ready so initial load never colors 259k nodes twice
+    this.paletteDirty = true;
     this.rebuildHighlights();
     this.rebuildParticles();
     this.spatialDirty = true;
@@ -2475,7 +2398,10 @@ export class NetworkGraphRenderer {
     this.spatialDirty = true;
     this.webglDirty = true;
 
-    this.nodeDrawOrder = buildPainterDrawOrder(N, nextData.distances, nextData.followerCounts);
+    this.nodeDrawOrder =
+      nextData.nodeDrawOrder && nextData.nodeDrawOrder.length === N
+        ? nextData.nodeDrawOrder
+        : buildPainterDrawOrder(N, nextData.distances, nextData.followerCounts);
 
     const hubCandidates: number[] = [];
     const avatarCandidates: number[] = [];
@@ -2754,14 +2680,16 @@ export class NetworkGraphRenderer {
       infos.map((c) => ({ id: c.id, size: c.size, label: c.label, colorCss: c.colorCss }))
     );
 
-    this.rebuildPaletteColors();
+    this.paletteDirty = true;
     this.rebuildHighlights();
     this.rebuildParticles();
     this.rebuildHaloGeometry();
+    this.webglDirty = true;
     this.labelsDirty = true;
   }
 
   private rebuildPaletteColors(): void {
+    this.paletteDirty = false;
     if (!this.data) return;
     const data = this.data;
     const N = data.nodeCount;
@@ -3300,7 +3228,7 @@ export class NetworkGraphRenderer {
   setColorMode(mode: GraphColorMode): void {
     if (this.colorMode === mode) return;
     this.colorMode = mode;
-    this.rebuildPaletteColors();
+    this.paletteDirty = true;
     this.rebuildHighlights();
     this.rebuildParticles();
     this.rebuildHaloGeometry();
@@ -5051,6 +4979,10 @@ export class NetworkGraphRenderer {
     const E = data.edgeCount;
     const glDpr = this.glDpr;
 
+    if (this.paletteDirty) {
+      this.rebuildPaletteColors();
+    }
+
     if (this.staticColorsDirty) {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.nodeColorBuf);
       gl.bufferData(gl.ARRAY_BUFFER, this.nodeColors, gl.STATIC_DRAW);
@@ -5406,6 +5338,9 @@ export class NetworkGraphRenderer {
     if (!this.hasLayoutPositions) {
       ctx.restore();
       return;
+    }
+    if (this.paletteDirty) {
+      this.rebuildPaletteColors();
     }
 
     // Draw soft cluster glows in fallback mode
@@ -7873,6 +7808,7 @@ export class NetworkGraphRenderer {
       const webglNeedsDraw =
         this.webglDirty ||
         this.gpuBuffersDirty ||
+        this.paletteDirty ||
         this.staticColorsDirty ||
         this.highlightDirty ||
         this.halosDirty ||

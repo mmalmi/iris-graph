@@ -89,6 +89,149 @@ function postMatchesAnyTag(post: SampledAuthorPost, tagSet: ReadonlySet<string>)
   return false;
 }
 
+export interface TopicPostSearchUpdate {
+  tag: string;
+  queryTags: string[];
+  loading: boolean;
+  fromCache: boolean;
+  posts: SampledAuthorPost[];
+}
+
+/**
+ * Worker-friendly progressive `#hashtag` post search that runs cache lookup,
+ * `sessionAuthorPostsCache` seeding, and bounded relay fetching without needing
+ * the full social-graph pubkey index inside the worker.
+ */
+export function startTopicPostSearch(
+  rawTag: string,
+  options: {
+    onUpdate: (update: TopicPostSearchUpdate) => void;
+    relays?: readonly string[];
+    limit?: number;
+    timeoutMs?: number;
+  }
+): () => void {
+  const tag = normalizeTopicTag(rawTag);
+  const queryTags = expandTopicSearchTags(tag);
+  if (!tag || queryTags.length === 0) {
+    options.onUpdate({
+      tag: "",
+      queryTags: [],
+      loading: false,
+      fromCache: false,
+      posts: [],
+    });
+    return () => {};
+  }
+
+  const tagSet = new Set(queryTags);
+  const byId = new Map<string, SampledAuthorPost>();
+  const addPost = (post: SampledAuthorPost): boolean => {
+    if (byId.has(post.id)) return false;
+    byId.set(post.id, post);
+    return true;
+  };
+
+  // 1. Check session topic cache first (0 bytes over network)
+  const cachedTopicPosts = getCachedTopicPosts(tag);
+  if (cachedTopicPosts) {
+    options.onUpdate({
+      tag,
+      queryTags,
+      loading: false,
+      fromCache: true,
+      posts: cachedTopicPosts,
+    });
+    return () => {};
+  }
+
+  // 2. Seed immediately from already-cached cluster sampled posts (0 bytes, instant hits)
+  const authorCache = getCachedAuthorPostsSnapshot();
+  for (const posts of authorCache.values()) {
+    for (let i = 0; i < posts.length; i++) {
+      if (postMatchesAnyTag(posts[i], tagSet)) {
+        addPost(posts[i]);
+      }
+    }
+  }
+
+  options.onUpdate({
+    tag,
+    queryTags,
+    loading: true,
+    fromCache: false,
+    posts: Array.from(byId.values()),
+  });
+
+  let cancelled = false;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let dirtyPosts: SampledAuthorPost[] = [];
+
+  const flushIncremental = () => {
+    if (cancelled || dirtyPosts.length === 0) return;
+    const batch = dirtyPosts.splice(0);
+    options.onUpdate({
+      tag,
+      queryTags,
+      loading: true,
+      fromCache: false,
+      posts: batch,
+    });
+  };
+
+  const scheduleFlush = () => {
+    if (cancelled || flushTimer !== null) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushIncremental();
+    }, 110);
+  };
+
+  const req = fetchTopicHashtagPosts(queryTags, {
+    limit: options.limit ?? 180,
+    relays: options.relays,
+    timeoutMs: options.timeoutMs ?? 3_400,
+    onEvent: (post) => {
+      if (cancelled) return;
+      if (addPost(post)) {
+        dirtyPosts.push(post);
+        scheduleFlush();
+      }
+    },
+  });
+
+  void req.promise.then((allPosts) => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (cancelled) return;
+    rememberTopicPosts(tag, allPosts);
+    for (let i = 0; i < allPosts.length; i++) {
+      if (addPost(allPosts[i])) {
+        dirtyPosts.push(allPosts[i]);
+      }
+    }
+    const finalBatch = dirtyPosts.splice(0);
+    options.onUpdate({
+      tag,
+      queryTags,
+      loading: false,
+      fromCache: false,
+      posts: finalBatch,
+    });
+  });
+
+  return () => {
+    cancelled = true;
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    req.cancel();
+  };
+}
+
 /**
  * Start a progressive, bandwidth-bounded `#hashtag` topic search across the visible social graph.
  * Returns a cancel function that aborts any in-flight relay subscription immediately.

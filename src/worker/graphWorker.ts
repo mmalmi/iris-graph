@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 
+import { buildPainterDrawOrder, sortEdgesByImportance } from "../graph/graphPrep";
 import { CompactSocialGraph } from "./compactGraph";
 import { FastProfileStore, type ProfileEntry, type SearchHit } from "./profileIndex";
 import type {
@@ -881,6 +882,19 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
             profileChecked[i] = 1;
           }
         }
+        postExtractProgress("Preparing render buffers", 0.96);
+        sortEdgesByImportance(
+          sub.edges,
+          sub.edgeFlags,
+          sub.edgeDistances,
+          sub.distances,
+          sub.edgeCount
+        );
+        const nodeDrawOrder = buildPainterDrawOrder(
+          sub.nodeCount,
+          sub.distances,
+          sub.followerCounts
+        );
         postExtractProgress("Loading profiles", 1);
         const payload: VisualGraphPayload = {
           ...sub,
@@ -888,6 +902,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           nip05s,
           pictures,
           profileChecked,
+          nodeDrawOrder,
+          edgesPreSorted: true,
         };
         self.postMessage(
           { id: req.id, ok: true, result: payload },
@@ -900,6 +916,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
             payload.edgeDistances.buffer,
             payload.edgeFlags.buffer,
             profileChecked.buffer,
+            nodeDrawOrder.buffer,
           ]
         );
         break;

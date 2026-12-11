@@ -21,19 +21,16 @@
   import TouchFlightControls from "../ui/TouchFlightControls.svelte";
   import UserName from "../ui/UserName.svelte";
   import { hasRealDisplayName } from "../utils/coolName";
-  import {
-    createClusterTopicLabelSession,
-    type ClusterTopicLabel,
-    type ClusterTopicLabelSession,
+  import type {
+    ClusterTopicLabel,
+    ClusterTopicLabelSession,
   } from "../utils/clusterTopicLabeler";
   import { ensureExchangeRates, isFiatCurrency } from "../utils/exchangeRates";
   import { subscribeHoveredGraphUser } from "../utils/hoverHighlight";
   import { horizontalWheelScroll } from "../utils/infiniteScroll";
   import { openTopicView } from "../utils/topicFocus";
-  import {
-    startTopicGraphSearch,
-    type TopicSearchState,
-  } from "../utils/topicSearch";
+  import type { TopicSearchState } from "../utils/topicSearch";
+  import { createTopicLabelSession, startTopicSearch } from "../worker/topicClient";
   import type {
     LiveActivityStats,
     LiveEventCategory,
@@ -583,7 +580,7 @@
       return;
     }
 
-    const cancel = startTopicGraphSearch(tag, pkMap, {
+    const cancel = startTopicSearch(tag, pkMap, {
       onUpdate: (state) => {
         topicSearch = state;
         r.setTopicHighlight(state.matchedIndices);
@@ -690,7 +687,7 @@
     }
     const initialIds = reqs.map((q) => q.clusterId);
     r.markClusterTopicsRequested(initialIds);
-    const session = createClusterTopicLabelSession({
+    const session = createTopicLabelSession({
       onUpdate: (labels) => {
         if (gen !== topicLabelGeneration) return;
         r.setClusterTopicLabels(labels);
@@ -1248,6 +1245,7 @@
           for (let i = 0; i < payload.pubKeys.length; i++) {
             pkMap.set(payload.pubKeys[i], i);
           }
+          payload.pubKeyToIndex = pkMap;
           pubKeyIndexMap = pkMap;
         }
         graphDataRevision++;

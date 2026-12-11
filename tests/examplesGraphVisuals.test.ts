@@ -8,6 +8,10 @@ import {
   resolveDisplayName,
 } from "../src/utils/coolName";
 import {
+  buildPainterDrawOrder,
+  sortEdgesByImportance,
+} from "../src/graph/graphPrep";
+import {
   CLUSTER_OTHER_CSS,
   CLUSTER_PALETTE_RGB,
   colorForClusterCss,
@@ -1123,10 +1127,49 @@ describe("spotlight background dimming & graph stability invariants", () => {
     // lazy viewport topic scans must run debounced outside renderOverlay, and NetworkGraph must
     // append lazy cluster requests to a persistent incremental session instead of restarting.
     const rendererSrc = fs.readFileSync(path.join(examplesDir, "graph", "webglRenderer.ts"), "utf8");
+    const graphWorkerSrc = fs.readFileSync(path.join(examplesDir, "worker", "graphWorker.ts"), "utf8");
+    const topicWorkerSrc = fs.readFileSync(path.join(examplesDir, "worker", "topicWorker.ts"), "utf8");
     expect(rendererSrc).not.toMatch(/\bctx\.shadowBlur\s*=/);
     expect(rendererSrc).toContain("maybeScheduleViewportTopicScan(");
     expect(rendererSrc).toContain("MAX_TOPIC_OCCLUDERS_3D");
     expect(rendererSrc).toContain("cachedClusterMemberOffsets");
-    expect(networkGraphSrc).toContain("createClusterTopicLabelSession");
+    expect(networkGraphSrc).toContain("createTopicLabelSession");
+    expect(networkGraphSrc).toContain("startTopicSearch");
+    expect(networkGraphSrc).toContain("payload.pubKeyToIndex = pkMap;");
+    expect(graphWorkerSrc).toContain("buildPainterDrawOrder");
+    expect(graphWorkerSrc).toContain("sortEdgesByImportance");
+    expect(topicWorkerSrc).toContain("createClusterTopicLabelSession");
+    expect(topicWorkerSrc).toContain("startTopicPostSearch");
+  });
+
+  it("buildPainterDrawOrder and sortEdgesByImportance keep edges, flags, and distances aligned", () => {
+    const distances = new Uint8Array([0, 1, 2, 4, 1]);
+    const followers = new Uint32Array([50, 200, 10, 5000, 20]);
+    const order = buildPainterDrawOrder(5, distances, followers);
+    // Farthest hop (idx 3, d=4) renders first; root (idx 0, d=0) renders last (on top)
+    expect(order[0]).toBe(3);
+    expect(order[order.length - 1]).toBe(0);
+    // Among equal hop distance d=1, higher follower hub (idx 1) renders after lower (idx 4)
+    expect(order.indexOf(1)).toBeGreaterThan(order.indexOf(4));
+
+    // Verify sortEdgesByImportance (>45k threshold) preserves (u, v, flag, edgeDistance) tuples
+    const E = 45_002;
+    const edges = new Uint32Array(E * 2);
+    const flags = new Uint8Array(E);
+    const edgeDistances = new Uint8Array(E);
+    for (let e = 0; e < E; e++) {
+      const isHighPrio = e === E - 1;
+      edges[e * 2] = isHighPrio ? 0 : 3;
+      edges[e * 2 + 1] = isHighPrio ? 1 : 2;
+      flags[e] = isHighPrio ? 1 : 0;
+      edgeDistances[e] = isHighPrio ? 1 : 4;
+    }
+    sortEdgesByImportance(edges, flags, edgeDistances, distances, E);
+    // The root/1° mutual edge originally at the end must move to bucket 0 (index 0) with matching metadata
+    expect(edges[0]).toBe(0);
+    expect(edges[1]).toBe(1);
+    expect(flags[0]).toBe(1);
+    expect(edgeDistances[0]).toBe(1);
+    expect(edgeDistances[E - 1]).toBe(4);
   });
 });

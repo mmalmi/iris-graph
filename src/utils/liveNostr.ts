@@ -174,6 +174,24 @@ export function parseKind0Profile(pubKey: string, content: string): ProfileEntry
   }
 }
 
+let defaultRelaysOverride: string[] | null = null;
+
+/**
+ * Override the default relay list used by the shared NostrRuntime pool (used inside Web Workers
+ * where `localStorage` is unavailable so the main thread can push configured relays once).
+ */
+export function setDefaultLiveRelays(relays: readonly string[] | null): void {
+  defaultRelaysOverride = relays && relays.length > 0 ? [...relays] : null;
+  if (sharedRuntime) {
+    const activeRelays = defaultRelaysOverride ?? settingsStore.getActiveRelays();
+    const nextKey = activeRelays.join(",");
+    if (sharedRelaysKey !== nextKey) {
+      sharedRelaysKey = nextKey;
+      sharedRuntime.setRelays(activeRelays);
+    }
+  }
+}
+
 export async function closeLiveUserFetcher(): Promise<void> {
   runtimeGeneration++;
   activeSharedSubs = 0;
@@ -337,7 +355,7 @@ async function acquireLiveRuntime(options?: {
     clearTimeout(idleCloseTimer);
     idleCloseTimer = null;
   }
-  const activeRelays = settingsStore.getActiveRelays();
+  const activeRelays = defaultRelaysOverride ?? settingsStore.getActiveRelays();
   const nextRelaysKey = activeRelays.join(",");
   if (!sharedRuntime) {
     sharedRelaysKey = nextRelaysKey;

@@ -89,6 +89,10 @@ export interface VisualGraphPayload extends VisualSubgraphData {
   pictures: (string | undefined)[];
   profileChecked?: Uint8Array;
   pubKeyToIndex?: ReadonlyMap<string, number>;
+  /** Optional painter's draw order pre-built in graphWorker (transferred zero-copy). */
+  nodeDrawOrder?: Uint32Array;
+  /** True when `edges`/`edgeFlags`/`edgeDistances` were pre-sorted by importance in graphWorker. */
+  edgesPreSorted?: boolean;
 }
 
 export interface InitConfig {
