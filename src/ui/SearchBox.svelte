@@ -256,7 +256,7 @@
               </span>
               <div class="min-w-0">
                 <div class="text-sm font-medium text-amber-200 truncate">#{hashtagQuery}</div>
-                <div class="text-[11px] text-slate-400 truncate">Sparkle authors in graph</div>
+                <div class="text-[11px] text-slate-400 truncate">Highlight authors in graph</div>
               </div>
             </div>
             <span class="text-[11px] font-medium text-amber-300/80 shrink-0">Topic</span>

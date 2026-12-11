@@ -11,6 +11,14 @@
     distance: number;
   }
 
+  export interface ClusterConnectionPreview {
+    otherId: number;
+    title: string;
+    colorCss: string;
+    pairs: number;
+    mutual: number;
+  }
+
   export interface ClusterCardSummary {
     parentLabel?: string;
     id: number;
@@ -19,6 +27,7 @@
     colorCss: string;
     topic?: ClusterTopicLabel;
     users: ClusterUserPreview[];
+    connections?: ClusterConnectionPreview[];
     peopleRevision?: string;
     getPeoplePage?: (offset: number, limit: number, shuffleSeed?: number) => RelationsPage;
     feedAuthors?: string[];
@@ -67,6 +76,7 @@
     onScrollEl?: (el: HTMLDivElement | null) => void;
     onBack?: () => void;
     onClose?: () => void;
+    onSelectBridge?: (clusterA: number, clusterB: number) => void;
     onSelectUser: (pubKey: string) => void;
   }
 
@@ -89,6 +99,7 @@
     onScrollEl = undefined,
     onBack = undefined,
     onClose = undefined,
+    onSelectBridge = undefined,
     onSelectUser: _onSelectUser,
   }: Props = $props();
 
@@ -257,11 +268,6 @@
     {#if displaySummary.parentLabel}
       <div class="truncate text-xs text-slate-300">Subgroup of {displaySummary.parentLabel}</div>
     {/if}
-    {#if displaySummary.topic?.sampledAuthors}
-      <div class="text-[11px] text-slate-400">
-        Sample of {displaySummary.topic.sampledAuthors} authors · {displaySummary.topic.sampledPosts} posts
-      </div>
-    {/if}
     {#if displaySummary.topic?.languageBreakdown?.length}
       <div class="flex flex-wrap gap-1.5">
         {#each displaySummary.topic.languageBreakdown.slice(0, 4) as lang}
@@ -275,7 +281,7 @@
     {#if displaySummary.topic?.topTerms?.length}
       <div>
         <div class="text-[11px] font-medium text-slate-400 mb-1.5">
-          Topics · click to sparkle across graph
+          Topics · click to highlight
         </div>
         <div class="flex flex-wrap gap-1.5">
           {#each displaySummary.topic.topTerms as term (term.term)}
@@ -287,6 +293,34 @@
               title={`Highlight #${term.searchTag} authors across the graph`}
             >
               <span>#{term.searchTag.toLowerCase()}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    {#if displaySummary.connections?.length && onSelectBridge}
+      <div>
+        <div class="text-[11px] font-medium text-slate-400 mb-1.5">
+          Connected clusters
+        </div>
+        <div class="flex flex-wrap gap-1.5">
+          {#each displaySummary.connections as conn (conn.otherId)}
+            <button
+              type="button"
+              data-testid="cluster-connection-chip"
+              onclick={() => onSelectBridge(displaySummary.id, conn.otherId)}
+              class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 hover:border-white/25 text-xs text-slate-100 transition-colors cursor-pointer max-w-full"
+              title={`Inspect ${conn.pairs.toLocaleString()} follow links with ${conn.title}`}
+            >
+              <span
+                class="w-2 h-2 rounded-full shrink-0"
+                style:background-color={conn.colorCss}
+              ></span>
+              <span class="truncate max-w-[140px]">{conn.title}</span>
+              <span class="text-[10.5px] text-slate-400 tabular-nums shrink-0">
+                {formatCompact(conn.pairs)}
+              </span>
             </button>
           {/each}
         </div>

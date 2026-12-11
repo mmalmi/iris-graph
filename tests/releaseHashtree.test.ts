@@ -155,7 +155,9 @@ describe("Hashtree web app release", () => {
     );
     expect(routerSource).toContain("export function extractSelectedUser");
     expect(routerSource).toContain('if (!trimmed || trimmed.includes("/")) return undefined;');
-    expect(appSource).toContain("decodeAppCardRoute({ paramSelectedUser, paramTopicTag, paramClusterId })");
+    expect(appSource).toContain(
+      "decodeAppCardRoute({ paramSelectedUser, paramTopicTag, paramClusterId, paramBridge })"
+    );
   });
 
   it("evaluates perf, memory, bundle size, and bandwidth release budgets deterministically", () => {

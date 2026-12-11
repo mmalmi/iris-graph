@@ -4,7 +4,7 @@
 // a sparse set of springs with Barnes-Hut or grid repulsion off the UI thread.
 
 import type { GraphTopology } from "../worker/compactGraph";
-import { communityBridges, type CommunityBridge } from "./bridges";
+import { computeCommunityBridges, extractBridgePairs, type CommunityBridge } from "./bridges";
 import { detectCommunities } from "./community";
 import { GridRepulsionSolver } from "./gridRepulsion";
 
@@ -43,6 +43,7 @@ export type LayoutWorkerIn =
   | { type: "setMode"; is3D: boolean }
   | { type: "setPaused"; paused: boolean }
   | { type: "reheat" }
+  | { type: "getBridgePairs"; requestId: number; a: number; b: number; limit?: number }
   | { type: "stop" };
 
 export type LayoutWorkerOut =
@@ -67,6 +68,16 @@ export type LayoutWorkerOut =
       type: "bridges";
       runId: number;
       bridges: CommunityBridge[];
+    }
+  | {
+      type: "bridgePairs";
+      runId: number;
+      requestId: number;
+      a: number;
+      b: number;
+      pairs: Uint32Array;
+      dirs: Uint8Array;
+      total: number;
     }
   | {
       type: "positions";
@@ -841,16 +852,18 @@ function initializeClusterPositions(
   const tailBridgeZ = new Float64Array(cCount);
   const tailBridgeW = new Float64Array(cCount);
   const slotLen = clusterToSlot.length;
-  for (let e = 0; e < edgeCount; e++) {
-    const u = edges[e * 2];
-    const v = edges[e * 2 + 1];
+  const topoEdges = topology.edges;
+  const topoFlags = topology.edgeFlags;
+  for (let e = 0; e < topoFlags.length; e++) {
+    const u = topoEdges[e * 2];
+    const v = topoEdges[e * 2 + 1];
     if (u >= N || v >= N || u === rootIdx || v === rootIdx) continue;
     const cu = clusterIds[u];
     const cv = clusterIds[v];
     if (cu === cv || cu >= cCount || cv >= cCount) continue;
     const su = cu < slotLen ? clusterToSlot[cu] : -1;
     const sv = cv < slotLen ? clusterToSlot[cv] : -1;
-    const w = (edgeFlags[e] & 1) ? 2.5 : 1.0;
+    const w = (topoFlags[e] & 1) ? 2.5 : 1.0;
     if (su < 0 && sv >= 0 && sv < sectorCount) {
       tailBridgeX[cu] += sectorX[sv] * w;
       tailBridgeY[cu] += sectorY[sv] * w;
@@ -2153,7 +2166,7 @@ function runFreshLayout(msg: Extract<LayoutWorkerIn, { type: "start" | "patch" }
     runId,
     clusterIds: clusterIdsOut,
     subClusterIds: subIdsOut,
-    bridges: communityBridges(topology, clusterIds, comm.clusterSizes, MAX_SECTOR_CLUSTERS),
+    bridges: computeCommunityBridges(topology, clusterIds, comm.clusterSizes, MAX_SECTOR_CLUSTERS),
     clusterCount,
     clusterSizes: clusterSizesOut,
     rootClusterIds: rootClusterIdsOut,
@@ -2238,8 +2251,9 @@ self.onmessage = (event: MessageEvent<LayoutWorkerIn>) => {
       subClusterCount = 0;
       for (const sc of subClusterIds) subClusterCount = Math.max(subClusterCount, sc + 1);
       self.postMessage({
-        type: "bridges", runId,
-        bridges: communityBridges(topology, clusterIds, msg.clusterSizes, MAX_SECTOR_CLUSTERS),
+        type: "bridges",
+        runId,
+        bridges: computeCommunityBridges(topology, clusterIds, msg.clusterSizes, MAX_SECTOR_CLUSTERS),
       } satisfies LayoutWorkerOut);
       ensureSubCentroidBuffers(Math.max(1, subClusterCount));
       subActiveMask.fill(0, 0, Math.max(1, subClusterCount));
@@ -2319,6 +2333,43 @@ self.onmessage = (event: MessageEvent<LayoutWorkerIn>) => {
       pinnedMask = null;
       alpha = 0.85;
       if (!paused && N > 1) loop();
+      break;
+    }
+    case "getBridgePairs": {
+      if (!topology || clusterIds.length !== N || lastFollowerCounts.length !== N) {
+        self.postMessage({
+          type: "bridgePairs",
+          runId,
+          requestId: msg.requestId,
+          a: msg.a,
+          b: msg.b,
+          pairs: new Uint32Array(0),
+          dirs: new Uint8Array(0),
+          total: 0,
+        } satisfies LayoutWorkerOut);
+        break;
+      }
+      const res = extractBridgePairs(
+        topology,
+        clusterIds,
+        lastFollowerCounts,
+        msg.a,
+        msg.b,
+        msg.limit ?? 160
+      );
+      self.postMessage(
+        {
+          type: "bridgePairs",
+          runId,
+          requestId: msg.requestId,
+          a: msg.a,
+          b: msg.b,
+          pairs: res.pairs,
+          dirs: res.dirs,
+          total: res.total,
+        } satisfies LayoutWorkerOut,
+        [res.pairs.buffer, res.dirs.buffer]
+      );
       break;
     }
     case "stop": {

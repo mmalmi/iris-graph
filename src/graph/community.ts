@@ -329,6 +329,95 @@ export function detectCommunities(
     if (rawDeg[i] === 0 && hasRootEdge[i] === 1) continue;
     denseCounts[nodeToCur[i]]++;
   }
+
+  // Fold tiny shard communities (< 4 non-root members) into their strongest connected real
+  // community (size >= 4) whenever real communities exist, preventing 1-3 member clusters
+  // while keeping synthetic all-isolated graphs intact.
+  const MIN_REAL_CLUSTER_SIZE = 4;
+  let hasRealCommunity = false;
+  let hasTinyShard = false;
+  for (let c = 0; c < curN; c++) {
+    if (denseCounts[c] >= MIN_REAL_CLUSTER_SIZE) hasRealCommunity = true;
+    else if (denseCounts[c] > 0) hasTinyShard = true;
+  }
+  const mergeTarget = new Int32Array(curN);
+  for (let c = 0; c < curN; c++) mergeTarget[c] = c;
+
+  if (hasRealCommunity && hasTinyShard) {
+    const tinyNodes: number[] = [];
+    for (let i = 0; i < nodeCount; i++) {
+      if (i === rootIndex) continue;
+      if (rawDeg[i] === 0 && hasRootEdge[i] === 1) continue;
+      const c = nodeToCur[i];
+      if (denseCounts[c] > 0 && denseCounts[c] < MIN_REAL_CLUSTER_SIZE) {
+        tinyNodes.push(i);
+      }
+    }
+    const targetVotes = new Map<number, Map<number, number>>();
+    for (let k = 0; k < tinyNodes.length; k++) {
+      const u = tinyNodes[k];
+      const cu = nodeToCur[u];
+      const s = start[u];
+      const end = start[u + 1];
+      for (let p = s; p < end; p++) {
+        const cv = nodeToCur[nbr[p]];
+        if (cv === cu || denseCounts[cv] < MIN_REAL_CLUSTER_SIZE) continue;
+        let map = targetVotes.get(cu);
+        if (!map) {
+          map = new Map<number, number>();
+          targetVotes.set(cu, map);
+        }
+        map.set(cv, (map.get(cv) ?? 0) + wArr[p]);
+      }
+    }
+    // Determine root's strongest real community as fallback for root-only / isolated tiny shards.
+    const rootFallbackVotes = new Map<number, number>();
+    let bestRealRootC = -1;
+    let bestRealRootW = -1;
+    for (let e = 0; e < E; e++) {
+      const u = edges[e * 2];
+      const v = edges[e * 2 + 1];
+      const other = u === rootIndex ? v : v === rootIndex ? u : -1;
+      if (other < 0 || other >= nodeCount) continue;
+      if (rawDeg[other] === 0 && hasRootEdge[other] === 1) continue;
+      const c = nodeToCur[other];
+      if (denseCounts[c] < MIN_REAL_CLUSTER_SIZE) continue;
+      const w = (edgeFlags[e] & 1) ? 2.5 : 1.0;
+      const next = (rootFallbackVotes.get(c) ?? 0) + w;
+      rootFallbackVotes.set(c, next);
+      if (next > bestRealRootW || (next === bestRealRootW && denseCounts[c] > denseCounts[bestRealRootC])) {
+        bestRealRootW = next;
+        bestRealRootC = c;
+      }
+    }
+    if (bestRealRootC === -1) {
+      for (let c = 0; c < curN; c++) {
+        if (denseCounts[c] >= MIN_REAL_CLUSTER_SIZE && (bestRealRootC === -1 || denseCounts[c] > denseCounts[bestRealRootC])) {
+          bestRealRootC = c;
+        }
+      }
+    }
+    for (let c = 0; c < curN; c++) {
+      if (denseCounts[c] <= 0 || denseCounts[c] >= MIN_REAL_CLUSTER_SIZE) continue;
+      const votes = targetVotes.get(c);
+      let bestTarget = bestRealRootC;
+      if (votes && votes.size > 0) {
+        let bestW = -1;
+        for (const [cand, w] of votes) {
+          if (w > bestW || (w === bestW && denseCounts[cand] > denseCounts[bestTarget])) {
+            bestW = w;
+            bestTarget = cand;
+          }
+        }
+      }
+      if (bestTarget >= 0 && bestTarget !== c) {
+        mergeTarget[c] = bestTarget;
+        denseCounts[bestTarget] += denseCounts[c];
+        denseCounts[c] = 0;
+      }
+    }
+  }
+
   const ranked: number[] = [];
   for (let c = 0; c < curN; c++) {
     if (denseCounts[c] > 0) ranked.push(c);
@@ -346,7 +435,7 @@ export function detectCommunities(
   for (let i = 0; i < nodeCount; i++) {
     if (i === rootIndex) continue;
     if (rawDeg[i] === 0 && hasRootEdge[i] === 1) continue;
-    const rawC = finalRemap[nodeToCur[i]];
+    const rawC = finalRemap[mergeTarget[nodeToCur[i]]];
     const finalC = rawC < MAX_CLUSTER_SLOTS ? rawC : tailBucket;
     clusterIds[i] = finalC;
     clusterSizes[finalC]++;

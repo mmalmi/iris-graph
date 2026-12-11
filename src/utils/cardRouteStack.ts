@@ -36,6 +36,12 @@ export type CardRoute =
       kind: "cluster";
       key: string;
       clusterId: number;
+    }
+  | {
+      kind: "bridge";
+      key: string;
+      clusterA: number;
+      clusterB: number;
     };
 
 /**
@@ -124,6 +130,7 @@ export function decodeAppCardRoute(route: {
   paramSelectedUser?: string | null;
   paramTopicTag?: string | null;
   paramClusterId?: number | null;
+  paramBridge?: { a: number; b: number } | null;
 }): CardRoute | null {
   if (route.paramSelectedUser) {
     return decodeCardRoute(route.paramSelectedUser);
@@ -133,6 +140,23 @@ export function decodeAppCardRoute(route: {
     if (tag) {
       return { kind: "topic", key: `topic:${tag}`, tag };
     }
+  }
+  if (
+    route.paramBridge &&
+    Number.isSafeInteger(route.paramBridge.a) &&
+    Number.isSafeInteger(route.paramBridge.b) &&
+    route.paramBridge.a >= 0 &&
+    route.paramBridge.b >= 0 &&
+    route.paramBridge.a !== route.paramBridge.b
+  ) {
+    const a = Math.min(route.paramBridge.a, route.paramBridge.b);
+    const b = Math.max(route.paramBridge.a, route.paramBridge.b);
+    return {
+      kind: "bridge",
+      key: `bridge:${a}:${b}`,
+      clusterA: a,
+      clusterB: b,
+    };
   }
   if (
     typeof route.paramClusterId === "number" &&

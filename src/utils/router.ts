@@ -9,6 +9,7 @@ export interface RouteState {
   paramSelectedUser: string | undefined;
   paramTopicTag: string | undefined;
   paramClusterId: number | undefined;
+  paramBridge: { a: number; b: number } | undefined;
 }
 
 const RAW_BASE = (import.meta.env.BASE_URL || "/").replace(/\/+$/, "");
@@ -77,6 +78,25 @@ export function readClusterIdFromHistoryState(state: unknown): number | undefine
   return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
 }
 
+export function readBridgeFromHistoryState(state: unknown): { a: number; b: number } | undefined {
+  if (!state || typeof state !== "object") return undefined;
+  const raw = (state as Record<string, unknown>).__irisBridge;
+  if (!Array.isArray(raw) || raw.length !== 2) return undefined;
+  const [a, b] = raw;
+  if (
+    typeof a === "number" &&
+    typeof b === "number" &&
+    Number.isSafeInteger(a) &&
+    Number.isSafeInteger(b) &&
+    a >= 0 &&
+    b >= 0 &&
+    a !== b
+  ) {
+    return a < b ? { a, b } : { a: b, b: a };
+  }
+  return undefined;
+}
+
 function readWindowRoute(navigationType: NavigationType): RouteState {
   if (typeof window === "undefined") {
     return {
@@ -86,6 +106,7 @@ function readWindowRoute(navigationType: NavigationType): RouteState {
       paramSelectedUser: undefined,
       paramTopicTag: undefined,
       paramClusterId: undefined,
+      paramBridge: undefined,
     };
   }
   const pathname = stripBase(window.location.pathname);
@@ -108,8 +129,12 @@ function readWindowRoute(navigationType: NavigationType): RouteState {
   }
   const paramSelectedUser = extractSelectedUser(pathname);
   const paramTopicTag = extractTopicTag(pathname);
-  const paramClusterId =
+  const paramBridge =
     !paramSelectedUser && !paramTopicTag && pathname === "/"
+      ? readBridgeFromHistoryState(window.history.state)
+      : undefined;
+  const paramClusterId =
+    !paramSelectedUser && !paramTopicTag && !paramBridge && pathname === "/"
       ? readClusterIdFromHistoryState(window.history.state)
       : undefined;
   return {
@@ -119,6 +144,7 @@ function readWindowRoute(navigationType: NavigationType): RouteState {
     paramSelectedUser,
     paramTopicTag,
     paramClusterId,
+    paramBridge,
   };
 }
 
@@ -150,7 +176,7 @@ export function getRouteState(): RouteState {
 
 export function navigate(
   to: string | number,
-  options?: { replace?: boolean; clusterId?: number }
+  options?: { replace?: boolean; clusterId?: number; bridge?: { a: number; b: number } }
 ): void {
   if (typeof window === "undefined") return;
   if (typeof to === "number") {
@@ -163,17 +189,34 @@ export function navigate(
   const key = replace ? currentRoute.key : nextRouteKey();
   const paramSelectedUser = extractSelectedUser(normalized);
   const paramTopicTag = extractTopicTag(normalized);
+  const rawBridge = options?.bridge;
+  const paramBridge =
+    !paramSelectedUser &&
+    !paramTopicTag &&
+    normalized === "/" &&
+    rawBridge &&
+    Number.isSafeInteger(rawBridge.a) &&
+    Number.isSafeInteger(rawBridge.b) &&
+    rawBridge.a >= 0 &&
+    rawBridge.b >= 0 &&
+    rawBridge.a !== rawBridge.b
+      ? rawBridge.a < rawBridge.b
+        ? { a: rawBridge.a, b: rawBridge.b }
+        : { a: rawBridge.b, b: rawBridge.a }
+      : undefined;
   const paramClusterId =
     !paramSelectedUser &&
     !paramTopicTag &&
+    !paramBridge &&
     normalized === "/" &&
     typeof options?.clusterId === "number" &&
     Number.isSafeInteger(options.clusterId) &&
     options.clusterId >= 0
       ? options.clusterId
       : undefined;
-  const historyState: Record<string, unknown> =
-    paramClusterId !== undefined
+  const historyState: Record<string, unknown> = paramBridge
+    ? { __irisRouteKey: key, __irisBridge: [paramBridge.a, paramBridge.b] }
+    : paramClusterId !== undefined
       ? { __irisRouteKey: key, __irisClusterId: paramClusterId }
       : { __irisRouteKey: key };
   try {
@@ -192,6 +235,7 @@ export function navigate(
     paramSelectedUser,
     paramTopicTag,
     paramClusterId,
+    paramBridge,
   });
 }
 
@@ -202,6 +246,23 @@ export function navigate(
 export function navigateToCluster(clusterId: number, options?: { replace?: boolean }): void {
   if (!Number.isSafeInteger(clusterId) || clusterId < 0) return;
   navigate("/", { ...options, clusterId });
+}
+
+export function navigateToBridge(
+  clusterA: number,
+  clusterB: number,
+  options?: { replace?: boolean }
+): void {
+  if (
+    !Number.isSafeInteger(clusterA) ||
+    !Number.isSafeInteger(clusterB) ||
+    clusterA < 0 ||
+    clusterB < 0 ||
+    clusterA === clusterB
+  ) {
+    return;
+  }
+  navigate("/", { ...options, bridge: { a: clusterA, b: clusterB } });
 }
 
 export function routeLink(node: HTMLAnchorElement, appPath?: string) {

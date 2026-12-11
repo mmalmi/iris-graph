@@ -5,8 +5,8 @@ import { describe, expect, it } from "vitest";
 import { SocialGraph, toBinary } from "nostr-social-graph";
 import { CompactSocialGraph, DEFAULT_PPR_MIN_RANK_RATIO } from "../src/worker/compactGraph";
 import { FastProfileStore } from "../src/worker/profileIndex";
-import { communityBridges } from "../src/graph/bridges";
 import { detectCommunities } from "../src/graph/community";
+import { computeCommunityBridges, extractBridgePairs } from "../src/graph/bridges";
 import {
   DEFAULT_SPOTLIGHT_FILTER,
   resolveInitialSpotlightFilter,
@@ -104,21 +104,31 @@ describe("CompactSocialGraph CSR engine", () => {
     }
   });
 
-  it("counts only cross-group pairs and shows a real example in the correct direction", () => {
-    const ids = new Uint16Array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]);
-    const sizes = new Uint32Array([4, 4, 4]);
-    const topology = {
-      edges: new Uint32Array([0, 1, 0, 4, 5, 2, 1, 6, 8, 1, 8, 2, 9, 3, 10, 4]),
-      edgeFlags: new Uint8Array([1, 0, 1, 0, 0, 0, 0, 1]),
-    };
-    const bridges = communityBridges(topology, ids, sizes, sizes.length);
-    expect(bridges).toHaveLength(2);
-    expect(bridges.find((link) => link.b === 1)).toMatchObject({
-      a: 0, pairs: 3, mutual: 1, source: 5, target: 2,
-    });
-    const direct = bridges.find((link) => link.b === 2)!;
-    expect(direct).toMatchObject({ a: 0, pairs: 3, mutual: 0 });
-    expect([[8, 1], [8, 2], [9, 3]]).toContainEqual([direct.source, direct.target]);
+  it("eliminates disconnected orphan leaves and 1-3 member shard clusters across truncated node limits", () => {
+    const expandedBytes = new Uint8Array(
+      fs.readFileSync(path.join(tsRoot, "public/social-graph-expanded.bin"))
+    );
+    const g = CompactSocialGraph.fromBinary(DEFAULT_ROOT, expandedBytes);
+    for (const nodeLimit of [10_000, 25_000, 50_000, 100_000]) {
+      const sub = g.extractVisualSubgraph({ maxDistance: 1000, nodeLimit });
+      expect(sub.nodeCount).toBe(nodeLimit);
+      const deg = new Uint32Array(sub.nodeCount);
+      for (let i = 0; i < sub.topology.edges.length; i++) deg[sub.topology.edges[i]]++;
+      let zeroDeg = 0;
+      for (let i = 0; i < sub.nodeCount; i++) if (deg[i] === 0) zeroDeg++;
+      expect(zeroDeg).toBe(0);
+
+      const comm = detectCommunities(
+        sub.nodeCount,
+        sub.topology.edges,
+        sub.topology.edgeFlags,
+        sub.rootIndex
+      );
+      expect(comm.clusterCount).toBeGreaterThan(10);
+      for (let c = 0; c < comm.clusterCount; c++) {
+        expect(comm.clusterSizes[c]).toBeGreaterThanOrEqual(4);
+      }
+    }
   });
 
   it("indexes and ranks profiles accurately with FastProfileStore", () => {
@@ -512,5 +522,71 @@ describe("CompactSocialGraph CSR engine", () => {
     });
     const bfsSet = new Set(bfsSub.pubKeys);
     expect(bfsSet.has(d5Bots[0]!)).toBe(true);
+  });
+
+  it("computes per-cluster bridges and extracts oriented real follow pairs on demand", () => {
+    const expandedBytes = new Uint8Array(
+      fs.readFileSync(path.join(tsRoot, "public/social-graph-expanded.bin"))
+    );
+    const g = CompactSocialGraph.fromBinary(DEFAULT_ROOT, expandedBytes);
+    const sub = g.extractVisualSubgraph({ maxDistance: 1000, nodeLimit: 10_000 });
+    const comm = detectCommunities(
+      sub.nodeCount,
+      sub.topology.edges,
+      sub.topology.edgeFlags,
+      sub.rootIndex
+    );
+
+    const bridges = computeCommunityBridges(
+      sub.topology,
+      comm.clusterIds,
+      comm.clusterSizes,
+      comm.clusterCount,
+      6
+    );
+    expect(bridges.length).toBeGreaterThan(0);
+
+    const seenKeys = new Set<string>();
+    for (const b of bridges) {
+      expect(b.a).toBeLessThan(b.b);
+      expect(b.pairs).toBe(b.mutual + b.aToB + b.bToA);
+      const key = `${b.a}:${b.b}`;
+      expect(seenKeys.has(key)).toBe(false);
+      seenKeys.add(key);
+    }
+
+    // Verify extractBridgePairs preserves exact cluster membership and flips direction when called as (b, a)
+    const top = bridges[0]!;
+    const forward = extractBridgePairs(
+      sub.topology,
+      comm.clusterIds,
+      sub.followerCounts,
+      top.a,
+      top.b,
+      40
+    );
+    expect(forward.total).toBe(top.pairs);
+    expect(forward.dirs.length).toBe(Math.min(40, top.pairs));
+    for (let i = 0; i < forward.dirs.length; i++) {
+      const left = forward.pairs[i * 2]!;
+      const right = forward.pairs[i * 2 + 1]!;
+      expect(comm.clusterIds[left]).toBe(top.a);
+      expect(comm.clusterIds[right]).toBe(top.b);
+      expect([1, 2, 3]).toContain(forward.dirs[i]);
+    }
+
+    const reverse = extractBridgePairs(
+      sub.topology,
+      comm.clusterIds,
+      sub.followerCounts,
+      top.b,
+      top.a,
+      40
+    );
+    expect(reverse.total).toBe(top.pairs);
+    for (let i = 0; i < reverse.dirs.length; i++) {
+      expect(comm.clusterIds[reverse.pairs[i * 2]!]).toBe(top.b);
+      expect(comm.clusterIds[reverse.pairs[i * 2 + 1]!]).toBe(top.a);
+    }
   });
 });

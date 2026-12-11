@@ -1130,8 +1130,8 @@ varying float vAge;
 void main() {
   vec4 clip = uMVP * vec4(aPos, 1.0);
   gl_Position = clip;
-  float pulse = 0.82 + 0.36 * sin(min(1.0, aAge * 2.2) * 3.14159265);
-  gl_PointSize = clamp(aScale * 54.0 * pulse * uPixelRatio, 36.0 * uPixelRatio, 78.0 * uPixelRatio);
+  float pulse = 0.84 + 0.34 * sin(min(1.0, aAge * 2.2) * 3.14159265);
+  gl_PointSize = clamp(aScale * 68.0 * pulse * uPixelRatio, 44.0 * uPixelRatio, 96.0 * uPixelRatio);
   vColor = aColor;
   vAge = aAge;
 }
@@ -1149,25 +1149,26 @@ void main() {
   if (r2 > 1.0) discard;
   float r = sqrt(r2);
 
-  float env = vAge < 0.12
-    ? (vAge / 0.12)
-    : pow(max(0.0, 1.0 - (vAge - 0.12) / 0.88), 1.6);
-  float shimmer = 0.84 + 0.16 * sin(vAge * 19.0);
+  float env = vAge < 0.10
+    ? (vAge / 0.10)
+    : pow(max(0.0, 1.0 - (vAge - 0.10) / 0.90), 1.5);
+  float shimmer = 0.86 + 0.14 * sin(vAge * 21.0);
 
-  // Blazing pure-white star core
-  float core = exp(-r2 * 20.0) * 1.65;
-  // Crisp 4-point star diffraction spikes + softer diagonal cross
-  float spikeMain = (exp(-abs(p.y) * 17.0) * exp(-abs(p.x) * 2.6)
-                   + exp(-abs(p.x) * 17.0) * exp(-abs(p.y) * 2.6)) * 1.2;
+  // Crisp blazing star core + soft colored corona
+  float core = exp(-r2 * 30.0) * 1.55;
+  float corona = exp(-r2 * 6.5) * 0.42;
+  // Crisp elongated 4-point star diffraction spikes + delicate diagonal cross
+  float spikeMain = (exp(-abs(p.y) * 24.0) * exp(-abs(p.x) * 2.1)
+                   + exp(-abs(p.x) * 24.0) * exp(-abs(p.y) * 2.1)) * 1.35;
   vec2 d45 = vec2(p.x + p.y, p.x - p.y) * 0.7071;
-  float spikeDiag = (exp(-abs(d45.y) * 22.0) * exp(-abs(d45.x) * 4.8)
-                   + exp(-abs(d45.x) * 22.0) * exp(-abs(d45.y) * 4.8)) * 0.45;
-  // Expanding ripple shockwave ring (clearly visible even zoomed all the way out)
-  float ringR = 0.12 + vAge * 0.82;
-  float ring = exp(-pow((r - ringR) * 14.0, 2.0)) * (1.0 - vAge) * 0.90;
+  float spikeDiag = (exp(-abs(d45.y) * 28.0) * exp(-abs(d45.x) * 4.0)
+                   + exp(-abs(d45.x) * 28.0) * exp(-abs(d45.y) * 4.0)) * 0.52;
+  // Crisp expanding ripple shockwave ring
+  float ringR = 0.10 + vAge * 0.84;
+  float ring = exp(-pow((r - ringR) * 18.0, 2.0)) * (1.0 - vAge) * 1.05;
 
-  float intensity = (core + (spikeMain + spikeDiag) * shimmer + ring) * env;
-  vec3 col = mix(vColor, vec3(1.0, 1.0, 1.0), clamp(core * 0.75 + spikeMain * 0.52, 0.0, 1.0));
+  float intensity = (core + corona + (spikeMain + spikeDiag) * shimmer + ring) * env;
+  vec3 col = mix(vColor, vec3(1.0, 1.0, 1.0), clamp(core * 0.72 + spikeMain * 0.36, 0.0, 0.92));
   gl_FragColor = vec4(col, clamp(intensity, 0.0, 1.0) * uAlphaScale);
 }
 `;
@@ -1186,7 +1187,7 @@ varying float vAlpha;
 
 void main() {
   gl_Position = uMVP * vec4(aPos, 1.0);
-  gl_PointSize = clamp(28.0 * uPixelRatio, 22.0 * uPixelRatio, 36.0 * uPixelRatio);
+  gl_PointSize = clamp(34.0 * uPixelRatio, 26.0 * uPixelRatio, 44.0 * uPixelRatio);
   vColor = aColor;
   vAlpha = aAlpha;
 }
@@ -1203,13 +1204,13 @@ void main() {
   float r2 = dot(p, p);
   if (r2 > 1.0) discard;
 
-  float halo = exp(-r2 * 4.0) * 0.56;
-  float outerGlow = exp(-r2 * 1.7) * 0.22;
-  float glint = (exp(-abs(p.y) * 18.0) * exp(-abs(p.x) * 3.8)
-               + exp(-abs(p.x) * 18.0) * exp(-abs(p.y) * 3.8)) * 0.24;
+  float halo = exp(-r2 * 4.2) * 0.68;
+  float outerGlow = exp(-r2 * 1.7) * 0.28;
+  float glint = (exp(-abs(p.y) * 20.0) * exp(-abs(p.x) * 3.4)
+               + exp(-abs(p.x) * 20.0) * exp(-abs(p.y) * 3.4)) * 0.36;
   float intensity = (halo + outerGlow + glint) * vAlpha;
-  vec3 col = mix(vColor, vec3(1.0, 1.0, 1.0), clamp(glint * 0.35 + halo * 0.12, 0.0, 0.35));
-  gl_FragColor = vec4(col, clamp(intensity, 0.0, 0.78) * uAlphaScale);
+  vec3 col = mix(vColor, vec3(1.0, 1.0, 1.0), clamp(glint * 0.42 + halo * 0.16, 0.0, 0.45));
+  gl_FragColor = vec4(col, clamp(intensity, 0.0, 0.86) * uAlphaScale);
 }
 `;
 
@@ -1313,15 +1314,15 @@ export interface LiveLabelEventRef {
   event?: unknown;
 }
 
-export interface BridgePreview {
+export interface HoveredBridgePreview {
   link: CommunityBridge;
-  x: number;
-  y: number;
-  pinned: boolean;
+  anchorX: number;
+  anchorY: number;
 }
 
 export interface RendererCallbacks {
-  onBridge?: (preview: BridgePreview | null) => void;
+  onHoverBridge?: (preview: HoveredBridgePreview | null) => void;
+  onClickBridge?: (link: CommunityBridge) => void;
   onHoverNode?: (
     index: number,
     screenX: number,
@@ -1424,7 +1425,7 @@ const DETAIL_START = 0.15;
 const MAX_TOPIC_OCCLUDERS_3D = 48;
 const MAX_LIVE_TWINKLES = 200;
 const MAX_LIVE_COMETS = 140;
-const COMET_TAIL_SEGMENTS = 10;
+const COMET_TAIL_SEGMENTS = 18;
 const QUAD_CORNERS: [number, number][] = [
   [-1, -1],
   [1, -1],
@@ -1580,8 +1581,29 @@ export class NetworkGraphRenderer {
   private detailIds = new Int32Array(0);
   private overviewCount = 0;
   private bridges: CommunityBridge[] = [];
-  private bridgeSegments: { link: CommunityBridge; x: number; y: number; dx: number; dy: number }[] = [];
-  private preview: BridgePreview | null = null;
+  private bridgesByCluster = new Map<number, CommunityBridge[]>();
+  private bridgeByKey = new Map<string, CommunityBridge>();
+  private bridgeAnim = new Map<string, number>();
+  private activeClusterId = -1;
+  private activeBridgeKey: string | null = null;
+  private hoveredBridgeKey: string | null = null;
+  private drawnBridgeArcs: {
+    key: string;
+    link: CommunityBridge;
+    x0: number;
+    y0: number;
+    cx: number;
+    cy: number;
+    x1: number;
+    y1: number;
+    midX: number;
+    midY: number;
+    pillX: number;
+    pillY: number;
+    pillW: number;
+    pillH: number;
+    hasPill: boolean;
+  }[] = [];
   private clusterInfos: ClusterDisplayInfo[] = [];
   private clusterInfoById = new Map<number, ClusterDisplayInfo>();
   private rootClusterIds: Uint16Array = new Uint16Array(0);
@@ -1654,6 +1676,12 @@ export class NetworkGraphRenderer {
   private cometHeadColors = new Float32Array(MAX_LIVE_COMETS * 3);
   private cometHeadAlphas = new Float32Array(MAX_LIVE_COMETS);
   private cometHeadIcons: (LiveSparkleIcon | undefined)[] = new Array(MAX_LIVE_COMETS);
+  private cometArcTrailCount = 0;
+  private cometArcTrailPoints = new Float32Array(28 * (COMET_TAIL_SEGMENTS + 1) * 3);
+  private cometArcTrailColors = new Float32Array(28 * 3);
+  private cometArcTrailAlphas = new Float32Array(28);
+  private cometArcScreenX = new Float32Array(COMET_TAIL_SEGMENTS + 1);
+  private cometArcScreenY = new Float32Array(COMET_TAIL_SEGMENTS + 1);
   private cometTailVertCount = 0;
   private cometTailPos = new Float32Array(MAX_LIVE_COMETS * COMET_TAIL_SEGMENTS * 2 * 3);
   private cometTailColors = new Float32Array(MAX_LIVE_COMETS * COMET_TAIL_SEGMENTS * 2 * 3);
@@ -1725,7 +1753,20 @@ export class NetworkGraphRenderer {
   private showClusterLabels = false;
   private showClusterTopicLabels = false;
   private clusterTopicLabels = new Map<number, ClusterTopicLabel>();
-  private clusterTopicAnim = new Map<number, number>();
+  private clusterTopicAnim = new Map<
+    number,
+    {
+      alpha: number;
+      labelText: string;
+      isFallback: boolean;
+      boxW: number;
+      boxH: number;
+      bx: number;
+      by: number;
+      offsetX: number;
+      offsetY: number;
+    }
+  >();
   private requestedTopicClusterIds = new Set<number>();
   private settledTopicClusterIds = new Set<number>();
   private viewportTopicTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1806,8 +1847,6 @@ export class NetworkGraphRenderer {
     w: number;
     h: number;
     clusterId: number;
-    labelText: string;
-    isFallback: boolean;
   }[] = [];
   private voidArrowAlpha = 0;
   private voidArrowAngle = 0;
@@ -2583,11 +2622,146 @@ export class NetworkGraphRenderer {
     return { ...plan, subClusterIds: subs.slice() };
   }
 
+  private static bridgeKey(a: number, b: number): string {
+    return a < b ? `${a}:${b}` : `${b}:${a}`;
+  }
+
   setBridges(bridges: CommunityBridge[]): void {
-    this.clearBridge();
-    this.bridgeSegments.length = 0;
     this.bridges = bridges;
+    this.bridgesByCluster.clear();
+    this.bridgeByKey.clear();
+    this.drawnBridgeArcs.length = 0;
+    for (let i = 0; i < bridges.length; i++) {
+      const link = bridges[i];
+      const key = NetworkGraphRenderer.bridgeKey(link.a, link.b);
+      this.bridgeByKey.set(key, link);
+      let listA = this.bridgesByCluster.get(link.a);
+      if (!listA) {
+        listA = [];
+        this.bridgesByCluster.set(link.a, listA);
+      }
+      listA.push(link);
+      let listB = this.bridgesByCluster.get(link.b);
+      if (!listB) {
+        listB = [];
+        this.bridgesByCluster.set(link.b, listB);
+      }
+      listB.push(link);
+    }
+    const MAX_BRIDGES_PER_CLUSTER = 6;
+    for (const list of this.bridgesByCluster.values()) {
+      if (list.length > MAX_BRIDGES_PER_CLUSTER) {
+        list.sort((x, y) => y.strength - x.strength || y.pairs - x.pairs);
+        list.length = MAX_BRIDGES_PER_CLUSTER;
+      }
+    }
+    if (this.hoveredBridgeKey && !this.bridgeByKey.has(this.hoveredBridgeKey)) {
+      this.hoveredBridgeKey = null;
+      this.callbacks.onHoverBridge?.(null);
+    }
+    if (this.activeClusterId >= 0) {
+      this.requestBridgeNeighborTopics(this.activeClusterId);
+    }
     this.labelsDirty = true;
+  }
+
+  getBridgesForCluster(clusterId: number): CommunityBridge[] {
+    const info = this.clusterInfoById.get(clusterId);
+    if (info?.parent) return [];
+    return this.bridgesByCluster.get(clusterId) ?? [];
+  }
+
+  getBridgeBetween(a: number, b: number): CommunityBridge | null {
+    return this.bridgeByKey.get(NetworkGraphRenderer.bridgeKey(a, b)) ?? null;
+  }
+
+  private requestBridgeNeighborTopics(clusterId: number): void {
+    if (!this.showClusterTopicLabels || !this.callbacks.onRequestClusterTopics) return;
+    const links = this.getBridgesForCluster(clusterId);
+    if (links.length === 0) return;
+    const missing: number[] = [];
+    const seen = new Set<number>();
+    const maybeAdd = (cid: number) => {
+      if (
+        seen.has(cid) ||
+        this.requestedTopicClusterIds.has(cid) ||
+        this.clusterTopicLabels.has(cid) ||
+        !this.clusterInfoById.has(cid)
+      ) {
+        return;
+      }
+      seen.add(cid);
+      missing.push(cid);
+    };
+    maybeAdd(clusterId);
+    for (let i = 0; i < links.length; i++) {
+      maybeAdd(links[i].a);
+      maybeAdd(links[i].b);
+    }
+    if (missing.length > 0) {
+      this.markClusterTopicsRequested(missing);
+      this.callbacks.onRequestClusterTopics(missing);
+    }
+  }
+
+  setActiveClusterId(clusterId: number | null): void {
+    const next = typeof clusterId === "number" && clusterId >= 0 ? clusterId : -1;
+    if (this.activeClusterId === next) return;
+    this.activeClusterId = next;
+    if (next >= 0) {
+      this.requestBridgeNeighborTopics(next);
+    }
+    if (this.hoveredBridgeKey) {
+      this.hoveredBridgeKey = null;
+      this.callbacks.onHoverBridge?.(null);
+    }
+    this.labelsDirty = true;
+  }
+
+  setActiveBridge(bridge: { a: number; b: number } | null): void {
+    const nextKey = bridge ? NetworkGraphRenderer.bridgeKey(bridge.a, bridge.b) : null;
+    if (this.activeBridgeKey === nextKey) return;
+    this.activeBridgeKey = nextKey;
+    if (bridge) {
+      this.requestBridgeNeighborTopics(bridge.a);
+      this.requestBridgeNeighborTopics(bridge.b);
+    }
+    if (this.hoveredBridgeKey) {
+      this.hoveredBridgeKey = null;
+      this.callbacks.onHoverBridge?.(null);
+    }
+    this.labelsDirty = true;
+  }
+
+  focusBridge(a: number, b: number): boolean {
+    const ca = this.clusterInfoById.get(a);
+    const cb = this.clusterInfoById.get(b);
+    if (!ca || !cb || !this.hasLayoutPositions) return false;
+    const mx = (ca.cx + cb.cx) * 0.5;
+    const my = (ca.cy + cb.cy) * 0.5;
+    const mz = this.is3D ? (ca.cz + cb.cz) * 0.5 : 0;
+    const span = Math.hypot(cb.cx - ca.cx, cb.cy - ca.cy, this.is3D ? cb.cz - ca.cz : 0);
+    const totalExtent = span + ca.radius + cb.radius;
+    const { max2DDistance, max3DRadius } = this.getCameraBounds();
+    const aspect = this.width / Math.max(1, this.height);
+    const fitDist = Math.max(totalExtent * 1.45, (totalExtent * 1.55) / Math.max(0.65, aspect));
+    this.goalTargetX = mx;
+    this.goalTargetY = my;
+    this.goalTargetZ = mz;
+    this.goalDistance = Math.max(
+      this.defaultDistance * 0.25,
+      Math.min(this.is3D ? max3DRadius * 0.65 : max2DDistance * 0.65, fitDist)
+    );
+    if (this.is3D) {
+      const { fx, fy, fz } = this.getCameraBasis();
+      this.goalCamX = mx - fx * this.goalDistance;
+      this.goalCamY = my - fy * this.goalDistance;
+      this.goalCamZ = mz - fz * this.goalDistance;
+    }
+    this.animatingCamera = true;
+    this.webglDirty = true;
+    this.labelsDirty = true;
+    return true;
   }
 
   setClusters(
@@ -2829,7 +3003,7 @@ export class NetworkGraphRenderer {
         } else {
           rgb = BRIDGE_EDGE_RGB;
           // Gossamer cross-cluster bridges keep dark cosmic space between galaxies velvety and clean
-          a = baseEdgeAlpha * 0.12;
+          a = baseEdgeAlpha * 0.24;
         }
       } else {
         rgb = colorForDistance(data.edgeDistances[e]);
@@ -3057,19 +3231,29 @@ export class NetworkGraphRenderer {
     let x = this.graphCenterX, y = this.graphCenterY;
     if (!this.is3D && this.overviewCount > 1) {
       let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
+      let coreCount = 0;
+      for (let i = 0; i < this.overviewCount; i++) {
+        if (this.clusterInfos[i].size >= 15) coreCount++;
+      }
+      const minFrameSize = coreCount >= 2 ? 15 : 0;
       for (let i = 0; i < this.overviewCount; i++) {
         const c = this.clusterInfos[i];
+        if (c.size < minFrameSize) continue;
         left = Math.min(left, c.cx - c.radius);
         right = Math.max(right, c.cx + c.radius);
         bottom = Math.min(bottom, c.cy - c.radius);
         top = Math.max(top, c.cy + c.radius);
       }
-      const aspect = this.width / Math.max(1, this.height);
-      distance = Math.max((right - left) * 1.07 / aspect, (top - bottom) * 1.20) / 1.04;
-      x = (left + right) * 0.5;
-      y = (bottom + top) * 0.5 + distance * 0.025;
+      if (left < right && bottom < top) {
+        const aspect = this.width / Math.max(1, this.height);
+        distance = Math.max((right - left) * 1.07 / aspect, (top - bottom) * 1.20) / 1.04;
+        x = (left + right) * 0.5;
+        y = (bottom + top) * 0.5 + distance * 0.025;
+      }
     }
-    this.distance = this.goalDistance = Math.max(this.defaultDistance, distance);
+    const framedDistance = Math.max(this.defaultDistance, distance);
+    this.defaultDistance = framedDistance;
+    this.distance = this.goalDistance = framedDistance;
     this.targetX = this.goalTargetX = x;
     this.targetY = this.goalTargetY = y;
     this.targetZ = this.goalTargetZ = this.graphCenterZ;
@@ -3347,7 +3531,6 @@ export class NetworkGraphRenderer {
 
   setColorMode(mode: GraphColorMode): void {
     if (this.colorMode === mode) return;
-    this.clearBridge();
     this.colorMode = mode;
     this.paletteDirty = true;
     this.rebuildHighlights();
@@ -3470,6 +3653,7 @@ export class NetworkGraphRenderer {
     this.twinkleCount = 0;
     this.cometHeadCount = 0;
     this.cometTailVertCount = 0;
+    this.cometArcTrailCount = 0;
     this.webglDirty = true;
     this.labelsDirty = true;
   }
@@ -3479,18 +3663,22 @@ export class NetworkGraphRenderer {
       this.twinkleCount = 0;
       this.cometHeadCount = 0;
       this.cometTailVertCount = 0;
+      this.cometArcTrailCount = 0;
       return;
     }
 
     const pos = this.positions;
+    const maxBow = Math.max(220, this.graphRadius * 0.45);
+    const trailStride = (COMET_TAIL_SEGMENTS + 1) * 3;
 
     let hCount = 0;
     let tVerts = 0;
+    let arcCount = 0;
     for (let i = this.activeComets.length - 1; i >= 0; i--) {
       const c = this.activeComets[i];
       const rawT = (nowMs - c.startMs) / c.durationMs;
       if (rawT >= 1.0) {
-        this.triggerTwinkle(c.dstIdx, [c.r, c.g, c.b], 1.15, c.glyph, true);
+        this.triggerTwinkle(c.dstIdx, [c.r, c.g, c.b], 1.25, c.glyph, true);
         this.activeComets.splice(i, 1);
         continue;
       }
@@ -3509,7 +3697,8 @@ export class NetworkGraphRenderer {
       const dy = ey - sy;
       const dz = ez - sz;
       const dist = Math.hypot(dx, dy, dz) || 1;
-      const bow = Math.min(185, Math.max(28, dist * 0.25)) * c.bowSign;
+      // Scale quadratic Bezier arc height with chord length & graph radius so 100k+ maps keep graceful sweeping arcs
+      const bow = Math.min(maxBow, Math.max(36, dist * 0.28)) * c.bowSign;
 
       let px = -dy / dist;
       let py = dx / dist;
@@ -3525,7 +3714,7 @@ export class NetworkGraphRenderer {
       const cz = this.is3D ? (sz + ez) * 0.5 + pz * bow : 0;
 
       const tHead = 1 - Math.pow(1 - rawT, 1.75);
-      const tTailStart = Math.max(0, tHead - 0.36);
+      const tTailStart = Math.max(0, tHead - 0.44);
 
       const evalBezier = (u: number): [number, number, number] => {
         const inv = 1 - u;
@@ -3551,11 +3740,24 @@ export class NetworkGraphRenderer {
 
       const span = tHead - tTailStart;
       if (span > 0.005) {
+        const storeArc = arcCount < 28;
+        const arcBase = arcCount * trailStride;
         let prev = evalBezier(tTailStart);
+        if (storeArc) {
+          this.cometArcTrailPoints[arcBase] = prev[0];
+          this.cometArcTrailPoints[arcBase + 1] = prev[1];
+          this.cometArcTrailPoints[arcBase + 2] = prev[2];
+        }
         for (let seg = 1; seg <= COMET_TAIL_SEGMENTS; seg++) {
           const f0 = (seg - 1) / COMET_TAIL_SEGMENTS;
           const f1 = seg / COMET_TAIL_SEGMENTS;
           const next = evalBezier(tTailStart + span * f1);
+          if (storeArc) {
+            const ao = arcBase + seg * 3;
+            this.cometArcTrailPoints[ao] = next[0];
+            this.cometArcTrailPoints[ao + 1] = next[1];
+            this.cometArcTrailPoints[ao + 2] = next[2];
+          }
 
           const a0 = f0 * f0 * 0.92 * headAlpha;
           const a1 = f1 * f1 * 0.96 * headAlpha;
@@ -3584,10 +3786,18 @@ export class NetworkGraphRenderer {
 
           prev = next;
         }
+        if (storeArc) {
+          this.cometArcTrailColors[arcCount * 3] = c.r;
+          this.cometArcTrailColors[arcCount * 3 + 1] = c.g;
+          this.cometArcTrailColors[arcCount * 3 + 2] = c.b;
+          this.cometArcTrailAlphas[arcCount] = headAlpha;
+          arcCount++;
+        }
       }
     }
     this.cometHeadCount = hCount;
     this.cometTailVertCount = tVerts;
+    this.cometArcTrailCount = arcCount;
 
     let twCount = 0;
     for (let i = this.activeTwinkles.length - 1; i >= 0; i--) {
@@ -4364,6 +4574,9 @@ export class NetworkGraphRenderer {
     const idToSlot = new Int32Array(maxId + 1).fill(-1);
     for (let s = 0; s < count; s++) idToSlot[this.clusterInfos[s].id] = s;
 
+    const refX = new Float64Array(count);
+    const refY = new Float64Array(count);
+    const refZ = new Float64Array(count);
     const sumX = new Float64Array(count);
     const sumY = new Float64Array(count);
     const sumZ = new Float64Array(count);
@@ -4373,12 +4586,19 @@ export class NetworkGraphRenderer {
       if (i === this.data.rootIndex) continue;
       const child = this.detailIds[i];
       const x = pos[i * 3], y = pos[i * 3 + 1], z = this.is3D ? pos[i * 3 + 2] : 0;
-      const r2 = x * x + y * y + z * z;
       for (let slot = idToSlot[this.clusterIds[i]]; slot >= 0; ) {
-        sumX[slot] += x;
-        sumY[slot] += y;
-        sumZ[slot] += z;
-        sumSquares[slot] += r2;
+        if (cnt[slot] === 0) {
+          refX[slot] = x;
+          refY[slot] = y;
+          refZ[slot] = z;
+        }
+        const dx = x - refX[slot];
+        const dy = y - refY[slot];
+        const dz = z - refZ[slot];
+        sumX[slot] += dx;
+        sumY[slot] += dy;
+        sumZ[slot] += dz;
+        sumSquares[slot] += dx * dx + dy * dy + dz * dz;
         cnt[slot]++;
         if (child < 0 || slot >= this.overviewCount) break;
         slot = idToSlot[child];
@@ -4387,9 +4607,9 @@ export class NetworkGraphRenderer {
 
     for (let s = 0; s < count; s++) {
       if (cnt[s] > 0) {
-        this.clusterInfos[s].cx = sumX[s] / cnt[s];
-        this.clusterInfos[s].cy = sumY[s] / cnt[s];
-        this.clusterInfos[s].cz = this.is3D ? sumZ[s] / cnt[s] : 0;
+        this.clusterInfos[s].cx = refX[s] + sumX[s] / cnt[s];
+        this.clusterInfos[s].cy = refY[s] + sumY[s] / cnt[s];
+        this.clusterInfos[s].cz = this.is3D ? refZ[s] + sumZ[s] / cnt[s] : 0;
       }
     }
 
@@ -4401,9 +4621,13 @@ export class NetworkGraphRenderer {
     let rootSlot = -1;
     for (let s = 0; s < count; s++) {
       if (cnt[s] <= 0) continue;
-      // E[|p|²] - |E[p]|² gives the spread without a second pass over the stars.
-      const { cx, cy, cz } = this.clusterInfos[s];
-      const rms = Math.sqrt(Math.max(0, sumSquares[s] / cnt[s] - cx * cx - cy * cy - cz * cz));
+      // Shifted one-pass variance eliminates catastrophic cancellation for clusters far from the origin.
+      const n = cnt[s];
+      const meanDx = sumX[s] / n;
+      const meanDy = sumY[s] / n;
+      const meanDz = this.is3D ? sumZ[s] / n : 0;
+      const variance = sumSquares[s] / n - (meanDx * meanDx + meanDy * meanDy + meanDz * meanDz);
+      const rms = Math.sqrt(Math.max(0, variance));
       this.clusterInfos[s].radius = Math.max(32, Math.min(MAX_GROUP_RADIUS, rms * 1.38));
       if (cnt[s] < 6 || s >= this.overviewCount) continue;
       if (this.clusterInfos[s].id === rootCid) {
@@ -4434,8 +4658,8 @@ export class NetworkGraphRenderer {
         : this.isTopicHighlightActive()
           ? TOPIC_DIM.haloAlphaScale
           : 1.0;
-    const baseAlpha = 0.15 * haloDimScale * densityAtten;
-    const radiusMult = 2.25;
+    const baseAlpha = 0.17 * haloDimScale * densityAtten;
+    const radiusMult = eligibleHalos > 16 ? 1.24 : 1.42;
     let v = 0;
     for (let k = 0; k < eligibleHalos; k++) {
       const s = haloSlots[k];
@@ -5441,8 +5665,8 @@ export class NetworkGraphRenderer {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     }
 
-    // 4. Draw live Nostr mention curved arc trails + radiant comet heads
-    if (this.cometTailVertCount > 0 && this.edgeProg && this.edgeLocs) {
+    // 4. Draw live Nostr mention curved arc trails (fallback when >28 comets) + radiant comet heads
+    if (this.cometTailVertCount > 0 && this.cometArcTrailCount === 0 && this.edgeProg && this.edgeLocs) {
       const loc = this.edgeLocs;
       const dimLive = this.spotlightIndex >= 0;
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
@@ -5664,90 +5888,365 @@ export class NetworkGraphRenderer {
     ctx.restore();
   }
 
-  clearBridge(): void {
-    if (!this.preview) return;
-    this.preview = null;
-    this.callbacks.onBridge?.(null);
+  private clearHoveredBridge(): void {
+    if (!this.hoveredBridgeKey) return;
+    this.hoveredBridgeKey = null;
+    this.callbacks.onHoverBridge?.(null);
     this.labelsDirty = true;
   }
 
-  private pickBridge(x: number, y: number, tolerance = 5): CommunityBridge | null {
-    let best = tolerance * tolerance;
-    let hit: CommunityBridge | null = null;
-    for (const s of this.bridgeSegments) {
-      const px = x - s.x, py = y - s.y;
-      const t = (px * s.dx + py * s.dy) / (s.dx * s.dx + s.dy * s.dy);
-      if (t < 0.18 || t > 0.82) continue;
-      const d2 = (px - t * s.dx) ** 2 + (py - t * s.dy) ** 2;
-      if (d2 < best) {
-        best = d2;
-        hit = s.link;
+  private pickBridgeArc(
+    x: number,
+    y: number,
+    tolerance = 14
+  ): { key: string; link: CommunityBridge; anchorX: number; anchorY: number } | null {
+    // 1. Check midpoint pills first for crisp, effortless targeting
+    for (let i = this.drawnBridgeArcs.length - 1; i >= 0; i--) {
+      const arc = this.drawnBridgeArcs[i];
+      if (
+        arc.hasPill &&
+        x >= arc.pillX - 4 &&
+        x <= arc.pillX + arc.pillW + 4 &&
+        y >= arc.pillY - 4 &&
+        y <= arc.pillY + arc.pillH + 4
+      ) {
+        return { key: arc.key, link: arc.link, anchorX: arc.midX, anchorY: arc.midY };
       }
     }
-    return hit;
+    // 2. Generous corridor along the entire quadratic Bezier curve
+    let bestD2 = tolerance * tolerance;
+    let best: { key: string; link: CommunityBridge; anchorX: number; anchorY: number } | null = null;
+    for (let i = 0; i < this.drawnBridgeArcs.length; i++) {
+      const arc = this.drawnBridgeArcs[i];
+      const steps = 16;
+      let prevX = arc.x0;
+      let prevY = arc.y0;
+      for (let s = 1; s <= steps; s++) {
+        const u = s / steps;
+        const inv = 1 - u;
+        const curX = inv * inv * arc.x0 + 2 * inv * u * arc.cx + u * u * arc.x1;
+        const curY = inv * inv * arc.y0 + 2 * inv * u * arc.cy + u * u * arc.y1;
+        if (u >= 0.08 && u <= 0.92) {
+          const dx = curX - prevX;
+          const dy = curY - prevY;
+          const len2 = dx * dx + dy * dy;
+          const t = len2 > 1e-3 ? Math.max(0, Math.min(1, ((x - prevX) * dx + (y - prevY) * dy) / len2)) : 0;
+          const px = prevX + t * dx;
+          const py = prevY + t * dy;
+          const d2 = (x - px) * (x - px) + (y - py) * (y - py);
+          if (d2 < bestD2) {
+            bestD2 = d2;
+            best = { key: arc.key, link: arc.link, anchorX: px, anchorY: py };
+          }
+        }
+        prevX = curX;
+        prevY = curY;
+      }
+    }
+    return best;
   }
 
-  private inspectBridge(link: CommunityBridge | null, x: number, y: number, pinned: boolean): void {
-    if (!link) return this.clearBridge();
-    if (this.preview?.link === link && this.preview.pinned === pinned) return;
-    this.preview = { link, x, y, pinned };
-    this.callbacks.onBridge?.(this.preview);
-    this.labelsDirty = true;
-  }
+  private drawActiveClusterBridges(ctx: CanvasRenderingContext2D, dtSec: number): boolean {
+    this.drawnBridgeArcs.length = 0;
+    const allow =
+      this.colorMode === "clusters" &&
+      this.spotlightIndex < 0 &&
+      !this.isTopicHighlightActive() &&
+      this.bridges.length > 0;
 
-  private drawCommunityLight(ctx: CanvasRenderingContext2D): void {
-    this.bridgeSegments.length = 0;
-    if (this.colorMode !== "clusters" || this.spotlightIndex >= 0 || this.isTopicHighlightActive()) return;
-    const px = this.projMat[5] * this.height * 0.5;
-    const peak = this.bridges[0]?.strength ?? 1;
+    // Collect target bridges ONLY for the active bridge, opened cluster, or hovered cluster (zero lines at idle overview!)
+    const targetMap = new Map<string, { link: CommunityBridge; targetAlpha: number; interactive: boolean }>();
+    if (allow) {
+      if (this.activeBridgeKey) {
+        const activeLink = this.bridgeByKey.get(this.activeBridgeKey);
+        if (activeLink) {
+          targetMap.set(this.activeBridgeKey, { link: activeLink, targetAlpha: 1, interactive: true });
+        }
+      } else if (this.activeClusterId >= 0) {
+        const links = this.getBridgesForCluster(this.activeClusterId);
+        for (let i = 0; i < links.length; i++) {
+          const link = links[i];
+          const key = NetworkGraphRenderer.bridgeKey(link.a, link.b);
+          targetMap.set(key, { link, targetAlpha: 1, interactive: true });
+        }
+      } else if (this.hoveredClusterId >= 0) {
+        const links = this.getBridgesForCluster(this.hoveredClusterId);
+        for (let i = 0; i < links.length; i++) {
+          const link = links[i];
+          const key = NetworkGraphRenderer.bridgeKey(link.a, link.b);
+          targetMap.set(key, { link, targetAlpha: 0.72, interactive: false });
+        }
+      }
+    }
+
+    if (targetMap.size === 0 && this.bridgeAnim.size === 0) return false;
+
+    const clampedDt = dtSec > 0 ? Math.min(dtSec, 0.08) : 0;
+    const fadeInK = clampedDt > 0 ? 1 - Math.exp(-clampedDt * 10) : 1;
+    const fadeOutK = clampedDt > 0 ? 1 - Math.exp(-clampedDt * 12) : 1;
+    let animating = false;
+
+    const allKeys = new Set<string>([...targetMap.keys(), ...this.bridgeAnim.keys()]);
+    let peakStrength = 0;
+    for (const key of allKeys) {
+      const link = targetMap.get(key)?.link ?? this.bridgeByKey.get(key);
+      if (link && link.strength > peakStrength) peakStrength = link.strength;
+    }
+    if (peakStrength <= 0) peakStrength = 1;
+
+    const placedBridgePills: [number, number, number, number][] = [];
+    const formatCompactBridge = (n: number): string =>
+      n >= 1_000_000
+        ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`
+        : n >= 1_000
+          ? `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}k`
+          : String(n);
+
+    const pillsToDraw: {
+      link: CommunityBridge;
+      colorA: string;
+      colorB: string;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      text: string;
+      alpha: number;
+      hot: boolean;
+    }[] = [];
+
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
     ctx.lineCap = "round";
-    for (const link of this.bridges) {
-      const a = this.clusterInfoById.get(link.a), b = this.clusterInfoById.get(link.b);
+    for (const key of allKeys) {
+      const entry = targetMap.get(key);
+      const link = entry?.link ?? this.bridgeByKey.get(key);
+      const targetAlpha = entry?.targetAlpha ?? 0;
+      const prevAlpha = this.bridgeAnim.get(key) ?? 0;
+      const k = targetAlpha >= prevAlpha ? fadeInK : fadeOutK;
+      let curAlpha = prevAlpha + (targetAlpha - prevAlpha) * k;
+      if (Math.abs(targetAlpha - curAlpha) > 0.012) {
+        animating = true;
+      } else {
+        curAlpha = targetAlpha;
+      }
+      if (!link || (curAlpha <= 0.015 && targetAlpha === 0)) {
+        this.bridgeAnim.delete(key);
+        continue;
+      }
+      this.bridgeAnim.set(key, curAlpha);
+
+      const a = this.clusterInfoById.get(link.a);
+      const b = this.clusterInfoById.get(link.b);
       if (!a || !b) continue;
       const pa = this.projectPoint(a.cx, a.cy, a.cz);
       const pb = this.projectPoint(b.cx, b.cy, b.cz);
       if (!pa || !pb || Math.abs(pa[2]) > 1 || Math.abs(pb[2]) > 1) continue;
-      const [x, y] = pa, [u, v] = pb;
-      if (Math.max(x, u) < 0 || Math.min(x, u) > this.width ||
-          Math.max(y, v) < 0 || Math.min(y, v) > this.height) continue;
-      const dx = u - x, dy = v - y;
+      const [x0, y0] = pa;
+      const [x1, y1] = pb;
+      if (
+        Math.max(x0, x1) < -60 ||
+        Math.min(x0, x1) > this.width + 60 ||
+        Math.max(y0, y1) < -60 ||
+        Math.min(y0, y1) > this.height + 60
+      ) {
+        continue;
+      }
+      const dx = x1 - x0;
+      const dy = y1 - y0;
       const len = Math.hypot(dx, dy);
-      const radius = px * Math.max(a.radius / pa[3], b.radius / pb[3]);
-      const fade = 1 - smoothstepRange(115, 270, radius);
-      if (len < 32 || fade < 0.04) continue;
-      const hot = this.preview?.link === link || this.hoveredClusterId === a.id || this.hoveredClusterId === b.id;
-      const weight = Math.sqrt(link.strength / peak);
-      const alpha = fade * (hot ? 0.86 : 0.12 + 0.24 * weight);
-      const color = ctx.createLinearGradient(x, y, u, v);
-      color.addColorStop(0, a.colorCss);
-      color.addColorStop(1, b.colorCss);
-      ctx.strokeStyle = color;
-      const width = 0.6 + 1.15 * weight;
-      // A soft bundle with a fine core. The centerline is an aggregate, never a user link.
+      if (len < 34) continue;
+
+      // Subtle curved quadratic Bezier bow so outgoing arcs fan cleanly without overlapping straight rays
+      const bowSign = ((link.a * 31 + link.b * 17) & 1) === 0 ? 1 : -1;
+      const bow = Math.min(72, Math.max(14, len * 0.11)) * bowSign;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const cx = (x0 + x1) * 0.5 + nx * bow;
+      const cy = (y0 + y1) * 0.5 + ny * bow;
+      const midX = 0.25 * x0 + 0.5 * cx + 0.25 * x1;
+      const midY = 0.25 * y0 + 0.5 * cy + 0.25 * y1;
+
+      const isActiveBridge = this.activeBridgeKey === key;
+      const isHovered = this.hoveredBridgeKey === key;
+      const hot = isActiveBridge || isHovered;
+      const weight = Math.sqrt(link.strength / peakStrength);
+      const lineAlpha = curAlpha * (hot ? 0.94 : 0.36 + 0.32 * weight);
+      const baseW = (hot ? 2.1 : 1.0 + 1.05 * weight);
+
+      const grad = ctx.createLinearGradient(x0, y0, x1, y1);
+      grad.addColorStop(0, a.colorCss);
+      grad.addColorStop(1, b.colorCss);
+      ctx.strokeStyle = grad;
+
       ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(u, v);
-      ctx.globalAlpha = alpha * 0.10;
-      ctx.lineWidth = 9 * width;
+      ctx.moveTo(x0, y0);
+      ctx.quadraticCurveTo(cx, cy, x1, y1);
+
+      ctx.globalAlpha = lineAlpha * (hot ? 0.20 : 0.12);
+      ctx.lineWidth = (hot ? 13 : 9) * baseW;
       ctx.stroke();
-      ctx.globalAlpha = alpha * 0.24;
-      ctx.lineWidth = 3 * width;
+
+      ctx.globalAlpha = lineAlpha * (hot ? 0.44 : 0.28);
+      ctx.lineWidth = 3.4 * baseW;
       ctx.stroke();
-      ctx.globalAlpha = alpha;
-      ctx.lineWidth = width;
+
+      ctx.globalAlpha = lineAlpha;
+      ctx.lineWidth = baseW;
       ctx.stroke();
-      if (fade > 0.32) this.bridgeSegments.push({ link, x, y, dx, dy });
+
+      let pillX = 0;
+      let pillY = 0;
+      let pillW = 0;
+      let pillH = 18;
+      let hasPill = false;
+
+      if (entry?.interactive && curAlpha >= 0.22 && len >= 74) {
+        const safeMinX = 48;
+        const safeMaxX = this.width - 48;
+        const safeMinY = 76;
+        const safeMaxY = this.height - 54;
+        const evalQ = (t: number): [number, number] => {
+          const mt = 1 - t;
+          return [
+            mt * mt * x0 + 2 * mt * t * cx + t * t * x1,
+            mt * mt * y0 + 2 * mt * t * cy + t * t * y1,
+          ];
+        };
+        const inSafe = (px: number, py: number) =>
+          px >= safeMinX && px <= safeMaxX && py >= safeMinY && py <= safeMaxY;
+
+        let anchorX = midX;
+        let anchorY = midY;
+        let anchorOk = inSafe(anchorX, anchorY);
+        if (!anchorOk) {
+          // When zoomed into an active cluster, place the pill along the visible span of the outgoing arc
+          const activeIsA = this.activeClusterId === link.a;
+          const activeIsB = this.activeClusterId === link.b;
+          const candidateTs = activeIsA
+            ? [0.42, 0.34, 0.26, 0.19, 0.58, 0.66, 0.74]
+            : activeIsB
+              ? [0.58, 0.66, 0.74, 0.81, 0.42, 0.34, 0.26]
+              : [0.4, 0.6, 0.3, 0.7, 0.22, 0.78];
+          for (let ti = 0; ti < candidateTs.length; ti++) {
+            const [qx, qy] = evalQ(candidateTs[ti]);
+            if (inSafe(qx, qy)) {
+              anchorX = qx;
+              anchorY = qy;
+              anchorOk = true;
+              break;
+            }
+          }
+        }
+        if (anchorOk) {
+          const text = formatCompactBridge(link.pairs);
+          ctx.font = "600 10px ui-sans-serif, system-ui, -apple-system, sans-serif";
+          const textW = ctx.measureText(text).width;
+          pillW = 16 + textW + 8;
+          pillX = anchorX - pillW * 0.5;
+          pillY = anchorY - pillH * 0.5;
+          let overlaps = false;
+          for (let p = 0; p < placedBridgePills.length; p++) {
+            const [px0, py0, pw0, ph0] = placedBridgePills[p];
+            if (pillX < px0 + pw0 + 6 && pillX + pillW + 6 > px0 && pillY < py0 + ph0 + 4 && pillY + pillH + 4 > py0) {
+              overlaps = true;
+              break;
+            }
+          }
+          if (!overlaps) {
+            hasPill = true;
+            placedBridgePills.push([pillX, pillY, pillW, pillH]);
+            pillsToDraw.push({
+              link,
+              colorA: a.colorCss,
+              colorB: b.colorCss,
+              x: pillX,
+              y: pillY,
+              w: pillW,
+              h: pillH,
+              text,
+              alpha: curAlpha,
+              hot,
+            });
+          }
+        }
+      }
+
+      if (entry?.interactive && curAlpha >= 0.2) {
+        this.drawnBridgeArcs.push({
+          key,
+          link,
+          x0,
+          y0,
+          cx,
+          cy,
+          x1,
+          y1,
+          midX,
+          midY,
+          pillX,
+          pillY,
+          pillW,
+          pillH,
+          hasPill,
+        });
+      }
     }
-    // Local accents fade in at reading scale. Only the small descriptor list is
-    // projected here, with no cluster solve or per-star palette writes on zoom.
+    ctx.restore();
+
+    if (pillsToDraw.length > 0) {
+      ctx.save();
+      ctx.font = "600 10px ui-sans-serif, system-ui, -apple-system, sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      for (let i = 0; i < pillsToDraw.length; i++) {
+        const p = pillsToDraw[i];
+        const r = p.h * 0.5;
+        ctx.globalAlpha = p.hot ? Math.min(1, p.alpha + 0.15) : p.alpha * 0.92;
+        ctx.fillStyle = p.hot ? "rgba(22, 31, 56, 0.96)" : "rgba(10, 14, 28, 0.86)";
+        ctx.beginPath();
+        ctx.roundRect(p.x, p.y, p.w, p.h, r);
+        ctx.fill();
+
+        const strokeGrad = ctx.createLinearGradient(p.x, p.y, p.x + p.w, p.y);
+        strokeGrad.addColorStop(0, p.colorA);
+        strokeGrad.addColorStop(1, p.colorB);
+        ctx.strokeStyle = p.hot ? "#ffffff" : strokeGrad;
+        ctx.lineWidth = p.hot ? 1.35 : 1.0;
+        ctx.stroke();
+
+        // Dual cluster dots
+        ctx.fillStyle = p.colorA;
+        ctx.beginPath();
+        ctx.arc(p.x + 7.5, p.y + p.h * 0.5, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = p.colorB;
+        ctx.beginPath();
+        ctx.arc(p.x + 11.0, p.y + p.h * 0.5, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = p.hot ? "#ffffff" : "rgba(226, 232, 240, 0.94)";
+        ctx.fillText(p.text, p.x + 16, p.y + p.h * 0.5 + 0.5);
+      }
+      ctx.restore();
+    }
+
+    return animating;
+  }
+
+  private drawSubgroupAccents(ctx: CanvasRenderingContext2D): void {
+    if (this.colorMode !== "clusters" || this.spotlightIndex >= 0 || this.isTopicHighlightActive()) return;
     const count = this.projectableClusterCount();
+    if (count <= this.overviewCount) return;
+    const px = this.projMat[5] * this.height * 0.5;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    // Local subgroup accents fade in gently at reading scale without re-clustering or writing star buffers.
     for (let i = this.overviewCount; i < count; i++) {
       const c = this.clusterInfos[i];
       const p = this.projectPoint(c.cx, c.cy, c.cz);
       if (!p || Math.abs(p[2]) > 1) continue;
-      const r = c.radius * px / p[3];
+      const r = (c.radius * px) / p[3];
       if (r < 10 || r > 330 || p[0] < -r || p[0] > this.width + r || p[1] < -r || p[1] > this.height + r) continue;
       const alpha = this.detailOpacity(c, p[3]) * (1 - smoothstepRange(130, 330, r));
       if (alpha < 0.01) continue;
@@ -5755,7 +6254,7 @@ export class NetworkGraphRenderer {
       light.addColorStop(0, c.colorCss);
       light.addColorStop(1, "transparent");
       ctx.fillStyle = light;
-      ctx.globalAlpha = alpha * 0.12;
+      ctx.globalAlpha = alpha * 0.11;
       ctx.fillRect(p[0] - r, p[1] - r, 2 * r, 2 * r);
     }
     ctx.restore();
@@ -5856,13 +6355,10 @@ export class NetworkGraphRenderer {
 
     ctx.save();
     ctx.scale(this.dpr, this.dpr);
-    this.drawCommunityLight(ctx);
+    this.drawSubgroupAccents(ctx);
+    const anyBridgeAnimating = this.drawActiveClusterBridges(ctx, dtSec);
     this.drawnAvatars.length = 0;
     this.drawnLabelBoxes.length = 0;
-    // Reserve the current hit target while topics stream in. Another subgroup
-    // must not take its place between a hover and a click.
-    const heldTopic = this.hoveredClusterId < 0 ? undefined
-      : this.drawnClusterTopicBoxes.find((b) => b.clusterId === this.hoveredClusterId);
     this.drawnClusterTopicBoxes.length = 0;
 
     // 1. Round 2D avatars: compute candidates first so dimmed background avatars can render
@@ -6010,8 +6506,8 @@ export class NetworkGraphRenderer {
       };
 
       const effectiveVisCount = N <= VIEWPORT_PREFETCH_SMALL_SCREEN_MAX ? N : this.lastViewportVisibleCount;
-      const isSparseViewport = !this.is3D && effectiveVisCount > 0 && effectiveVisCount <= 180;
-      const sparseFade = isSparseViewport ? smoothstep(190, 45, effectiveVisCount) : 0;
+      const isSparseViewport = !this.is3D && effectiveVisCount > 0 && effectiveVisCount <= 120;
+      const sparseFade = isSparseViewport ? smoothstep(130, 32, effectiveVisCount) : 0;
 
       const considerNode = (idx: number, forceFade: number, bonus: number) => {
         if (idx < 0 || idx >= N || seen.has(idx)) return;
@@ -6024,16 +6520,17 @@ export class NetworkGraphRenderer {
         if (sx < -28 || sx > this.width + 28 || sy < -28 || sy > this.height + 28) return;
 
         const rawR = this.rawScreenR[idx];
-        // Natural zoom cross-fade: preserve follower-sized stars at overview, cross-fade into avatars on zoom/approach
+        // Natural zoom cross-fade: preserve follower-sized stars at overview & multi-cluster views,
+        // then cross-fade into avatars once zoomed into a cluster or neighborhood.
         const zoomFade = this.is3D
-          ? smoothstep(3.8, 7.6, rawR)
+          ? smoothstep(6.8, 11.4, rawR)
           : Math.max(
               sparseFade * smoothstep(0.6, 1.5, rawR),
-              smoothstep(1.18, 1.72, zoomRatio) *
+              smoothstep(2.75, 4.1, zoomRatio) *
                 Math.max(
-                  smoothstep(4.2, 7.6, rawR),
-                  zoomRatio > 1.5 ? smoothstep(1.8, 4.2, rawR) * smoothstep(1.5, 2.4, zoomRatio) : 0,
-                  zoomRatio > 2.4 ? smoothstep(0.75, 2.0, rawR) * smoothstep(2.4, 4.2, zoomRatio) : 0
+                  smoothstep(5.4, 9.0, rawR),
+                  zoomRatio > 3.9 ? smoothstep(2.4, 5.4, rawR) * smoothstep(3.9, 5.8, zoomRatio) : 0,
+                  zoomRatio > 5.6 ? smoothstep(1.0, 2.4, rawR) * smoothstep(5.6, 9.0, zoomRatio) : 0
                 )
             );
         const fade = Math.max(forceFade, zoomFade);
@@ -6099,7 +6596,7 @@ export class NetworkGraphRenderer {
           }
         }
       }
-      considerNode(data.rootIndex, zoomRatio > 1.2 ? smoothstep(1.2, 1.75, zoomRatio) : 0, 500);
+      considerNode(data.rootIndex, zoomRatio > 2.6 ? smoothstep(2.6, 3.6, zoomRatio) : 0, 500);
 
       // Keep currently visible on-screen avatars locked in while zooming closer instead of
       // dropping them for newly-eligible neighbors or restarting their fade-in.
@@ -6111,8 +6608,8 @@ export class NetworkGraphRenderer {
       }
 
       // Zoomed-in hubs & nearby stars fade smoothly from stars into round 2D avatars (also while flying inside 3D!)
-      if (zoomRatio > 1.15 || isSparseViewport || this.is3D || this.spotlightIndex >= 0) {
-        const minZoomRawR = isSparseViewport || zoomRatio > 2.4 ? 0.75 : zoomRatio > 1.5 ? 1.4 : 1.8;
+      if (zoomRatio > 2.65 || isSparseViewport || this.is3D || this.spotlightIndex >= 0) {
+        const minZoomRawR = isSparseViewport || zoomRatio > 5.6 ? 1.0 : zoomRatio > 3.9 ? 2.4 : 5.0;
         const pos = this.positions;
         const aspect = this.width / Math.max(1, this.height);
         const halfH = this.distance * 0.52;
@@ -6139,7 +6636,7 @@ export class NetworkGraphRenderer {
               this.projectSingleNode(idx, hw, hh, nodeScale);
             }
             if (!this.is3D && this.rawScreenR[idx] < minZoomRawR) continue;
-            if (this.is3D && this.rawScreenR[idx] < 3.8) continue;
+            if (this.is3D && this.rawScreenR[idx] < 6.8) continue;
             considerNode(idx, 0, 55);
           }
         }
@@ -6152,7 +6649,7 @@ export class NetworkGraphRenderer {
           for (let k = 0; k < pics.length; k++) {
             const i = pics[k];
             if (!this.is3D && this.rawScreenR[i] < minZoomRawR) continue;
-            if (this.is3D && this.rawScreenR[i] < 3.8) continue;
+            if (this.is3D && this.rawScreenR[i] < 6.8) continue;
             considerNode(i, 0, 30);
             if (candidates.length >= 1_200) break;
           }
@@ -6174,7 +6671,7 @@ export class NetworkGraphRenderer {
           let rawVisited = 0;
 
           if (!this.is3D) {
-            if (zoomRatio > 1.2 || isSparseViewport) {
+            if (zoomRatio > 2.7 || isSparseViewport) {
               const gx0 = Math.max(0, Math.min(dimMinus1, Math.floor((minWX - this.spatialMinX) * this.spatialInvW)));
               const gx1 = Math.max(0, Math.min(dimMinus1, Math.floor((maxWX - this.spatialMinX) * this.spatialInvW)));
               const gy0 = Math.max(0, Math.min(dimMinus1, Math.floor((minWY - this.spatialMinY) * this.spatialInvH)));
@@ -6231,7 +6728,7 @@ export class NetworkGraphRenderer {
             }
           } else {
             // 3D: sort close frustum cells nearest-first so approaching stars always bloom smoothly
-            const maxAvatarDepth = (this.maxNodeSize * nodeScale) / (3.8 * 2);
+            const maxAvatarDepth = (this.maxNodeSize * nodeScale) / (6.8 * 2);
             const tanHalfFov = Math.tan((Math.PI / 3.4) * 0.5);
             const frustumTan = tanHalfFov * Math.hypot(aspect, 1);
             const { fx, fy, fz } = this.getCameraBasis();
@@ -6281,7 +6778,7 @@ export class NetworkGraphRenderer {
                 rawVisited++;
                 if (seen.has(idx)) continue;
                 this.projectSingleNode(idx, hw, hh, nodeScale);
-                if (this.rawScreenR[idx] < 3.8) continue;
+                if (this.rawScreenR[idx] < 6.8) continue;
                 scanned++;
                 cellAccepted++;
                 considerNode(idx, 0, 30);
@@ -6668,6 +7165,7 @@ export class NetworkGraphRenderer {
       boxH: number;
       alpha: number;
       isFallback: boolean;
+      fadingOut: boolean;
     }> = [];
     let anyTopicBadgeAnimating = false;
     if (this.showClusterTopicLabels && this.clusterInfos.length > 0) {
@@ -6691,20 +7189,21 @@ export class NetworkGraphRenderer {
               this.camZ - this.targetZ
             )
         : 0;
-      const topicLerpK = dtSec > 0 ? 1 - Math.exp(-Math.min(dtSec, 0.08) * 10) : 1;
+      const clampedDt = dtSec > 0 ? Math.min(dtSec, 0.08) : 0;
+      const topicFadeInK = clampedDt > 0 ? 1 - Math.exp(-clampedDt * 8.5) : 1;
+      const topicFadeOutK = clampedDt > 0 ? 1 - Math.exp(-clampedDt * 13) : 1;
 
-      // Project clusters once; in 3D, keep only the closest on-screen foreground clusters as
-      // occluders (capped at MAX_TOPIC_OCCLUDERS_3D) to avoid O(C^2) scans for very fragmented graphs.
+      // Project clusters once; also project any currently-fading cluster IDs (e.g. subgroups while zooming out)
+      // so every badge fades out smoothly to zero instead of snapping off on threshold boundaries.
       const occluders: ProjectedClusterBadgeInput[] = [];
       const projectedById = new Map<number, ProjectedClusterBadgeInput>();
       const infoCount = this.projectableClusterCount();
-      for (let i = 0; i < infoCount; i++) {
-        const info = this.clusterInfos[i];
+      const projectCluster = (info: ClusterDisplayInfo, includeOccluder: boolean) => {
+        if (projectedById.has(info.id)) return;
         const proj = this.projectPoint(info.cx, info.cy, info.cz);
-        if (!proj || proj[2] < -1 || proj[2] > 1) continue;
+        if (!proj || proj[2] < -1 || proj[2] > 1) return;
         const [sx, sy, , cw] = proj;
         const screenRad = (info.radius * this.projMat[5] * this.height * 0.5) / Math.max(cw, 1);
-        if (info.parent && this.detailOpacity(info, cw) < 0.01) continue;
         const item: ProjectedClusterBadgeInput = {
           id: info.id,
           sx,
@@ -6715,6 +7214,7 @@ export class NetworkGraphRenderer {
         };
         projectedById.set(info.id, item);
         if (
+          includeOccluder &&
           this.is3D &&
           screenRad >= 18 &&
           sx >= -80 &&
@@ -6724,7 +7224,35 @@ export class NetworkGraphRenderer {
         ) {
           occluders.push(item);
         }
+      };
+
+      for (let i = 0; i < infoCount; i++) {
+        const info = this.clusterInfos[i];
+        if (info.parent) {
+          const proj = this.projectPoint(info.cx, info.cy, info.cz);
+          if (!proj || proj[2] < -1 || proj[2] > 1) continue;
+          const detOp = this.detailOpacity(info, proj[3]);
+          if (detOp < 0.01 && !this.clusterTopicAnim.has(info.id)) continue;
+          const [sx, sy, , cw] = proj;
+          const screenRad = (info.radius * this.projMat[5] * this.height * 0.5) / Math.max(cw, 1);
+          projectedById.set(info.id, {
+            id: info.id,
+            sx,
+            sy,
+            cw,
+            worldRadius: info.radius,
+            screenRad,
+          });
+        } else {
+          projectCluster(info, true);
+        }
       }
+      for (const activeId of this.clusterTopicAnim.keys()) {
+        if (projectedById.has(activeId)) continue;
+        const info = this.clusterInfoById.get(activeId);
+        if (info) projectCluster(info, false);
+      }
+
       if (this.is3D && occluders.length > 1) {
         occluders.sort((a, b) => a.cw - b.cw);
         if (occluders.length > MAX_TOPIC_OCCLUDERS_3D) {
@@ -6732,12 +7260,42 @@ export class NetworkGraphRenderer {
         }
       }
 
-      // In 3D, process clusters front-to-back so closer clusters always win placement over distant ones
-      const orderedInfos = this.is3D
-        ? this.clusterInfos
-            .filter((info) => projectedById.has(info.id))
-            .sort((a, b) => projectedById.get(a.id)!.cw - projectedById.get(b.id)!.cw)
-        : this.clusterInfos;
+      // Build placement priority order: hovered pill first (prevents streaming topics from bumping it),
+      // then front-to-back in 3D or natural cluster-size order in 2D, followed by any fading-out subgroups.
+      const orderedInfos: ClusterDisplayInfo[] = [];
+      const queuedIds = new Set<number>();
+      if (this.hoveredClusterId >= 0) {
+        const hoveredInfo = this.clusterInfoById.get(this.hoveredClusterId);
+        if (hoveredInfo && projectedById.has(hoveredInfo.id)) {
+          orderedInfos.push(hoveredInfo);
+          queuedIds.add(hoveredInfo.id);
+        }
+      }
+      if (this.is3D) {
+        const sorted3D = this.clusterInfos
+          .filter((info) => !queuedIds.has(info.id) && projectedById.has(info.id))
+          .sort((a, b) => projectedById.get(a.id)!.cw - projectedById.get(b.id)!.cw);
+        for (let i = 0; i < sorted3D.length; i++) {
+          orderedInfos.push(sorted3D[i]);
+          queuedIds.add(sorted3D[i].id);
+        }
+      } else {
+        for (let i = 0; i < infoCount; i++) {
+          const info = this.clusterInfos[i];
+          if (!queuedIds.has(info.id) && projectedById.has(info.id)) {
+            orderedInfos.push(info);
+            queuedIds.add(info.id);
+          }
+        }
+        for (const activeId of this.clusterTopicAnim.keys()) {
+          if (queuedIds.has(activeId)) continue;
+          const info = this.clusterInfoById.get(activeId);
+          if (info && projectedById.has(activeId)) {
+            orderedInfos.push(info);
+            queuedIds.add(activeId);
+          }
+        }
+      }
 
       const overlapsTopic = (x: number, y: number, w: number, h: number): boolean => {
         for (let j = 0; j < placedTopics.length; j++) {
@@ -6750,43 +7308,47 @@ export class NetworkGraphRenderer {
       };
 
       const seenAnimatedIds = new Set<number>();
-      const detailLimit = Math.min(12, Math.max(3, Math.round(this.width * this.height / 115_000)));
+      const detailLimit = Math.min(12, Math.max(3, Math.round((this.width * this.height) / 115_000)));
       let detailCount = 0;
-      if (heldTopic) {
-        const { x, y, w, h, clusterId, labelText, isFallback } = heldTopic;
-        const info = this.clusterInfoById.get(clusterId);
-        if (info) {
-          placedTopics.push([x, y, w, h]);
-          precomputedTopicBadges.push({ info, labelText, bx: x, by: y, boxW: w, boxH: h, alpha: 1, isFallback });
-          seenAnimatedIds.add(clusterId);
-          if (info.parent) detailCount++;
-        }
-      }
+      let activePlacedCount = 0;
       ctx.save();
-      const orderedCount = Math.min(infoCount, orderedInfos.length);
-      for (let i = 0; i < orderedCount; i++) {
+      for (let i = 0; i < orderedInfos.length; i++) {
         const info = orderedInfos[i];
-        if (info.id === heldTopic?.clusterId || (info.parent && detailCount >= detailLimit)) continue;
         const proj = projectedById.get(info.id);
         if (!proj) continue;
+        const prevAnim = this.clusterTopicAnim.get(info.id);
         const topic = this.clusterTopicLabels.get(info.id);
         let rawLabel = topic?.label || "";
         let isFallback = false;
         if (!rawLabel) {
-          // Once a cluster has finished sampling with no consensus topic/language, fall back to its
-          // primary real-named hub so zoomed-in communities remain recognizable and clickable.
-          if ((info.parent || this.settledTopicClusterIds.has(info.id)) && !info.isPlaceholder && info.label) {
+          // Wait for topic sampling to settle before falling back to representative names
+          // so zoomed-in subgroups never flash user names and morph into topics mid-zoom.
+          if (this.settledTopicClusterIds.has(info.id) && !info.isPlaceholder && info.label) {
             rawLabel = info.label.split(" · ")[0] ?? info.label;
             isFallback = true;
-          } else {
+          } else if (!prevAnim) {
             continue;
           }
         }
         const { sx, sy } = proj;
-        if (sx < -80 || sx > this.width + 80 || sy < minY - 24 || sy > this.height + 24) continue;
+        const edgeFade =
+          smoothstepRange(-44, 20, sx) *
+          (1 - smoothstepRange(this.width - 20, this.width + 44, sx)) *
+          smoothstepRange(minY - 18, minY + 14, sy) *
+          (1 - smoothstepRange(maxY - 12, maxY + 26, sy));
 
+        const parentAnim = info.parent ? this.clusterTopicAnim.get(info.parent.id) : undefined;
+        const duplicateOfParent =
+          Boolean(info.parent && rawLabel && parentAnim && parentAnim.alpha >= 0.25) &&
+          truncateCodePoints(rawLabel, 28).trim().toLowerCase() ===
+            parentAnim!.labelText.trim().toLowerCase();
+        const detailCapHit =
+          Boolean(info.parent) &&
+          (duplicateOfParent ||
+            detailCount >= detailLimit ||
+            (isFallback && detailCount >= Math.ceil(detailLimit * 0.6)));
         let targetAlpha =
-          precomputedTopicBadges.length >= MAX_VISIBLE_TOPIC_BADGES
+          !rawLabel || edgeFade <= 0.005 || activePlacedCount >= MAX_VISIBLE_TOPIC_BADGES || detailCapHit
             ? 0
             : computeClusterTopicBadgeAlpha(proj, occluders, {
                 is3D: this.is3D,
@@ -6794,20 +7356,20 @@ export class NetworkGraphRenderer {
                 zoomRatio2D,
                 camCenterDist3D,
                 spotlightScale: isFallback ? spotlightScale * 0.84 : spotlightScale,
-              });
+              }) * edgeFade;
 
-        if (info.parent) {
+        if (info.parent && targetAlpha > 0) {
           targetAlpha *= this.detailOpacity(info, proj.cw);
-          if (isFallback && detailCount >= Math.ceil(detailLimit * 0.6)) continue;
         }
-        if (targetAlpha <= 0.04 && !this.clusterTopicAnim.has(info.id)) continue;
-        const labelText = info.parent
-          ? `${truncateCodePoints(rawLabel, 21)} · ${info.size.toLocaleString()}`
-          : truncateCodePoints(rawLabel, 28);
-        const widthKey = `${isFallback ? "tf" : "t"}:${labelText}`;
+        if (targetAlpha <= 0.02 && !prevAnim) continue;
+
+        const labelText = rawLabel ? truncateCodePoints(rawLabel, 28) : (prevAnim?.labelText ?? "");
+        if (!labelText) continue;
+        const effectiveFallback = rawLabel ? isFallback : (prevAnim?.isFallback ?? false);
+        const widthKey = `${effectiveFallback ? "tf" : "t"}:${labelText}`;
         let textW = this.labelWidthCache.get(widthKey);
         if (textW === undefined) {
-          ctx.font = isFallback ? topicFallbackFont : topicBadgeFont;
+          ctx.font = effectiveFallback ? topicFallbackFont : topicBadgeFont;
           textW = ctx.measureText(labelText).width;
           if (this.labelWidthCache.size > 1024) this.labelWidthCache.clear();
           this.labelWidthCache.set(widthKey, textW);
@@ -6824,8 +7386,8 @@ export class NetworkGraphRenderer {
           [clampX(sx - boxW * 0.5), clampY(sy - boxH * 1.5 - 4)],
           [clampX(sx - boxW * 0.5), clampY(sy + boxH * 0.5 + 4)],
         ];
-        let bx = 0;
-        let by = 0;
+        let bx = prevAnim ? clampX(sx + prevAnim.offsetX) : candidates[0][0];
+        let by = prevAnim ? clampY(sy + prevAnim.offsetY) : candidates[0][1];
         let fits = false;
         if (targetAlpha >= 0.04) {
           for (let c = 0; c < candidates.length; c++) {
@@ -6843,9 +7405,10 @@ export class NetworkGraphRenderer {
         }
 
         seenAnimatedIds.add(info.id);
-        const prevAlpha = this.clusterTopicAnim.get(info.id) ?? 0;
-        let curAlpha = prevAlpha + (targetAlpha - prevAlpha) * topicLerpK;
-        if (Math.abs(targetAlpha - curAlpha) > 0.015) {
+        const prevAlpha = prevAnim?.alpha ?? 0;
+        const lerpRate = targetAlpha >= prevAlpha ? topicFadeInK : topicFadeOutK;
+        let curAlpha = prevAlpha + (targetAlpha - prevAlpha) * lerpRate;
+        if (Math.abs(targetAlpha - curAlpha) > 0.012) {
           anyTopicBadgeAnimating = true;
         } else {
           curAlpha = targetAlpha;
@@ -6854,32 +7417,76 @@ export class NetworkGraphRenderer {
           this.clusterTopicAnim.delete(info.id);
           continue;
         }
-        this.clusterTopicAnim.set(info.id, curAlpha);
-        if (!fits || curAlpha < 0.12) continue;
+        const offsetX = fits ? bx - sx : (prevAnim?.offsetX ?? -boxW * 0.5);
+        const offsetY = fits ? by - sy : (prevAnim?.offsetY ?? -boxH * 0.5);
+        this.clusterTopicAnim.set(info.id, {
+          alpha: curAlpha,
+          labelText,
+          isFallback: effectiveFallback,
+          boxW,
+          boxH,
+          bx,
+          by,
+          offsetX,
+          offsetY,
+        });
+        if (curAlpha < 0.015) continue;
 
-        if (info.parent) detailCount++;
-        placedTopics.push([bx, by, boxW, boxH]);
-        precomputedTopicBadges.push({ info, labelText, bx, by, boxW, boxH, alpha: curAlpha, isFallback });
+        if (fits) {
+          activePlacedCount++;
+          if (info.parent) detailCount++;
+          placedTopics.push([bx, by, boxW, boxH]);
+        }
+        precomputedTopicBadges.push({
+          info,
+          labelText,
+          bx,
+          by,
+          boxW,
+          boxH,
+          alpha: curAlpha,
+          isFallback: effectiveFallback,
+          fadingOut: !fits,
+        });
       }
-      ctx.restore();
 
-      for (const id of Array.from(this.clusterTopicAnim.keys())) {
-        if (!seenAnimatedIds.has(id)) {
+      // Smoothly dissolve any animated pills whose cluster temporarily moved behind the 3D frustum
+      for (const [id, anim] of Array.from(this.clusterTopicAnim.entries())) {
+        if (seenAnimatedIds.has(id)) continue;
+        const nextAlpha = anim.alpha * (1 - topicFadeOutK);
+        if (nextAlpha <= 0.015) {
           this.clusterTopicAnim.delete(id);
+          continue;
+        }
+        anyTopicBadgeAnimating = true;
+        anim.alpha = nextAlpha;
+        const info = this.clusterInfoById.get(id);
+        if (info) {
+          precomputedTopicBadges.push({
+            info,
+            labelText: anim.labelText,
+            bx: anim.bx,
+            by: anim.by,
+            boxW: anim.boxW,
+            boxH: anim.boxH,
+            alpha: nextAlpha,
+            isFallback: anim.isFallback,
+            fadingOut: true,
+          });
         }
       }
+      ctx.restore();
     } else if (this.clusterTopicAnim.size > 0) {
       this.clusterTopicAnim.clear();
     }
-    this.animatingAvatars = anyAvatarAnimating || anyTopicBadgeAnimating;
+    this.animatingAvatars = anyAvatarAnimating || anyTopicBadgeAnimating || anyBridgeAnimating;
 
     if (this.showLabels) {
-      const placed: [number, number, number, number][] = precomputedTopicBadges.map((b) => [
-        b.bx,
-        b.by,
-        b.boxW,
-        b.boxH,
-      ]);
+      const placed: [number, number, number, number][] = [];
+      for (let i = 0; i < precomputedTopicBadges.length; i++) {
+        const b = precomputedTopicBadges[i];
+        if (!b.fadingOut) placed.push([b.bx, b.by, b.boxW, b.boxH]);
+      }
       ctx.font = REGULAR_LABEL_FONT;
       ctx.textBaseline = "middle";
 
@@ -7544,18 +8151,20 @@ export class NetworkGraphRenderer {
       ctx.textBaseline = "middle";
 
       for (let i = 0; i < precomputedTopicBadges.length; i++) {
-        const { info, labelText, bx, by, boxW, boxH, alpha, isFallback } = precomputedTopicBadges[i];
+        const { info, labelText, bx, by, boxW, boxH, alpha, isFallback, fadingOut } = precomputedTopicBadges[i];
         const pillRadius = boxH * 0.5;
         const padLeft = 18;
-        this.drawnClusterTopicBoxes.push({ x: bx, y: by, w: boxW, h: boxH, clusterId: info.id, labelText, isFallback });
+        if (!fadingOut && alpha >= 0.14) {
+          this.drawnClusterTopicBoxes.push({ x: bx, y: by, w: boxW, h: boxH, clusterId: info.id });
+        }
 
-        const isHovered = this.hoveredClusterId === info.id;
+        const isHovered = !fadingOut && this.hoveredClusterId === info.id;
         const [cr, cg, cb] = info.colorRgb;
         const r255 = Math.round(cr * 255);
         const g255 = Math.round(cg * 255);
         const b255 = Math.round(cb * 255);
 
-        ctx.globalAlpha = isHovered ? 1 : alpha;
+        ctx.globalAlpha = isHovered ? Math.min(1, alpha + 0.15) : alpha;
         // Crisp zero-blur drop backing avoids expensive per-pill Retina shadowBlur passes
         ctx.fillStyle = isHovered ? "rgba(2, 6, 16, 0.52)" : "rgba(2, 6, 16, 0.42)";
         ctx.beginPath();
@@ -7788,7 +8397,71 @@ export class NetworkGraphRenderer {
       this.voidArrowAnimating = false;
     }
 
-    // 4. Crisp dark-core circle badges with colored border & outer glow on flying live sparkles
+    // 4. Sweeping luminous Retina Bezier arc trails + crisp dark-core circle badges on flying live sparkles
+    if (this.cometArcTrailCount > 0) {
+      const trailScale =
+        this.spotlightIndex >= 0
+          ? SPOTLIGHT_DIM.liveAlphaScale
+          : this.isTopicHighlightActive()
+            ? TOPIC_DIM.cometAlphaScale
+            : 1.0;
+      const pointCount = COMET_TAIL_SEGMENTS + 1;
+      const trailStride = pointCount * 3;
+      const sxArr = this.cometArcScreenX;
+      const syArr = this.cometArcScreenY;
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (let t = 0; t < this.cometArcTrailCount; t++) {
+        const base = t * trailStride;
+        let valid = 0;
+        for (let k = 0; k < pointCount; k++) {
+          const o = base + k * 3;
+          const p = this.projectPoint(
+            this.cometArcTrailPoints[o],
+            this.cometArcTrailPoints[o + 1],
+            this.cometArcTrailPoints[o + 2]
+          );
+          if (!p || p[2] < -1 || p[2] > 1) continue;
+          sxArr[valid] = p[0];
+          syArr[valid] = p[1];
+          valid++;
+        }
+        if (valid < 2) continue;
+        const r255 = Math.round(this.cometArcTrailColors[t * 3] * 255);
+        const g255 = Math.round(this.cometArcTrailColors[t * 3 + 1] * 255);
+        const b255 = Math.round(this.cometArcTrailColors[t * 3 + 2] * 255);
+        const baseAlpha = this.cometArcTrailAlphas[t] * trailScale;
+        const x0 = sxArr[0], y0 = syArr[0];
+        const x1 = sxArr[valid - 1], y1 = syArr[valid - 1];
+        const gradGlow = ctx.createLinearGradient(x0, y0, x1, y1);
+        gradGlow.addColorStop(0, `rgba(${r255}, ${g255}, ${b255}, 0)`);
+        gradGlow.addColorStop(0.55, `rgba(${r255}, ${g255}, ${b255}, ${(0.22 * baseAlpha).toFixed(3)})`);
+        gradGlow.addColorStop(1, `rgba(${r255}, ${g255}, ${b255}, ${(0.48 * baseAlpha).toFixed(3)})`);
+
+        const gradCore = ctx.createLinearGradient(x0, y0, x1, y1);
+        gradCore.addColorStop(0, `rgba(${r255}, ${g255}, ${b255}, 0)`);
+        gradCore.addColorStop(0.55, `rgba(${r255}, ${g255}, ${b255}, ${(0.62 * baseAlpha).toFixed(3)})`);
+        gradCore.addColorStop(
+          1,
+          `rgba(${Math.min(255, r255 + 90)}, ${Math.min(255, g255 + 90)}, ${Math.min(255, b255 + 90)}, ${(0.96 * baseAlpha).toFixed(3)})`
+        );
+
+        ctx.beginPath();
+        ctx.moveTo(sxArr[0], syArr[0]);
+        for (let k = 1; k < valid; k++) ctx.lineTo(sxArr[k], syArr[k]);
+        ctx.strokeStyle = gradGlow;
+        ctx.lineWidth = 6.5;
+        ctx.stroke();
+
+        ctx.strokeStyle = gradCore;
+        ctx.lineWidth = 2.0;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     if (this.cometHeadCount > 0 && this.spotlightIndex === -1) {
       const maxBadges = 28;
       let drawnBadges = 0;
@@ -8152,12 +8825,13 @@ export class NetworkGraphRenderer {
           this.hoveredClusterId = -1;
           this.callbacks.onHoverCluster?.(-1, 0, 0, 0);
         }
-        this.clearBridge();
+        this.clearHoveredBridge();
         this.webglDirty = true;
       }
 
       const liveFxOverlayDue =
-        (hasLiveFx && (!this.hadLiveFx || now - this.lastLiveOverlayPaintMs >= 50)) ||
+        this.cometHeadCount > 0 ||
+        (hasLiveFx && (!this.hadLiveFx || now - this.lastLiveOverlayPaintMs >= 33)) ||
         (!hasLiveFx && this.hadLiveFx);
 
       const overlayNeedsProject =
@@ -8246,14 +8920,18 @@ export class NetworkGraphRenderer {
       }
 
       const wasLabelHovered = this.hoveredLabelIndex !== -1;
-      // Match visual Z-order: priority user labels (top) > cluster topic pills > background/live labels > avatars > stars
+      // Match visual Z-order: priority user labels (top) > cluster topic pills > active cluster bridges > background/live labels > avatars > stars
       const priorityLabelBox = this.pickLabelBox(x, y, true);
       let hoveredTopicBox: { x: number; y: number; w: number; h: number; clusterId: number } | null =
         priorityLabelBox || this.animatingCamera ? null : this.pickClusterTopicBox(x, y);
+      const hoveredBridge =
+        !priorityLabelBox && !hoveredTopicBox && !this.animatingCamera
+          ? this.pickBridgeArc(x, y, 14)
+          : null;
       const labelHitBox =
-        priorityLabelBox ?? (hoveredTopicBox ? null : this.pickLabelBox(x, y, false));
+        priorityLabelBox ?? (hoveredTopicBox || hoveredBridge ? null : this.pickLabelBox(x, y, false));
       const labelHit = labelHitBox ? labelHitBox.idx : -1;
-      const avatarHit = !hoveredTopicBox && labelHit < 0 ? this.pickAvatar(x, y) : -1;
+      const avatarHit = !hoveredTopicBox && !hoveredBridge && labelHit < 0 ? this.pickAvatar(x, y) : -1;
       let hit = labelHit >= 0 ? labelHit : avatarHit;
       let clusterHit = hoveredTopicBox ? hoveredTopicBox.clusterId : -1;
 
@@ -8294,11 +8972,33 @@ export class NetworkGraphRenderer {
         this.labelsDirty = true;
       }
 
-      const bridge = !this.animatingCamera && hit < 0 && clusterHit < 0 ? this.pickBridge(x, y) : null;
-      const wasBridge = this.preview !== null;
-      if (!this.preview?.pinned) this.inspectBridge(bridge, x, y, false);
-      if ((bridge || wasBridge) && allowCursorUpdate) el.style.cursor = bridge ? "pointer" : "grab";
-      if (!bridge && hit < 0 && clusterHit < 0) {
+      const nextBridgeKey = hoveredBridge ? hoveredBridge.key : null;
+      if (nextBridgeKey !== this.hoveredBridgeKey) {
+        this.hoveredBridgeKey = nextBridgeKey;
+        this.labelsDirty = true;
+        if (hoveredBridge) {
+          this.requestBridgeNeighborTopics(hoveredBridge.link.a);
+          this.requestBridgeNeighborTopics(hoveredBridge.link.b);
+          this.callbacks.onHoverBridge?.({
+            link: hoveredBridge.link,
+            anchorX: hoveredBridge.anchorX,
+            anchorY: hoveredBridge.anchorY,
+          });
+        } else {
+          this.callbacks.onHoverBridge?.(null);
+        }
+      } else if (hoveredBridge) {
+        this.callbacks.onHoverBridge?.({
+          link: hoveredBridge.link,
+          anchorX: hoveredBridge.anchorX,
+          anchorY: hoveredBridge.anchorY,
+        });
+      }
+      if (hoveredBridge && allowCursorUpdate) {
+        el.style.cursor = "pointer";
+      }
+
+      if (!hoveredBridge && hit < 0 && clusterHit < 0) {
         if (this.data && this.data.nodeCount > 20_000) {
           const now = performance.now();
           if (now - this.lastHoverPickMs >= 32) {
@@ -8317,13 +9017,14 @@ export class NetworkGraphRenderer {
         this.hoveredIndex = hit;
         this.hoveredClusterId = clusterHit;
         if (allowCursorUpdate) {
-          el.style.cursor = bridge || hit >= 0 || clusterHit >= 0 ? "pointer" : "grab";
+          el.style.cursor = hoveredBridge || hit >= 0 || clusterHit >= 0 ? "pointer" : "grab";
         }
         this.labelsDirty = true;
         const cid = hit >= 0 ? (this.clusterIds[hit] ?? 0) : -1;
         this.callbacks.onHoverNode?.(hit, x, y, cid, cid >= 0 ? this.clusterLabelFor(cid) : "");
         if (clusterHit !== prevCluster) {
           if (clusterHit >= 0 && hoveredTopicBox) {
+            this.requestBridgeNeighborTopics(clusterHit);
             this.callbacks.onHoverCluster?.(
               clusterHit,
               hoveredTopicBox.x + hoveredTopicBox.w * 0.5,
@@ -8334,6 +9035,8 @@ export class NetworkGraphRenderer {
             this.callbacks.onHoverCluster?.(-1, 0, 0, 0);
           }
         }
+      } else if (!hoveredBridge && hit < 0 && clusterHit < 0 && allowCursorUpdate) {
+        el.style.cursor = "grab";
       }
     };
 
@@ -8394,7 +9097,6 @@ export class NetworkGraphRenderer {
     };
 
     const onPointerDown = (e: PointerEvent) => {
-      this.clearBridge();
       if (this.pointerLocked && this.is3D && this.flyMode3D) {
         if (e.button === 2) {
           this.exitPointerLock();
@@ -8453,8 +9155,12 @@ export class NetworkGraphRenderer {
       // Remember the exact visible pill or avatar pressed on pointerdown (visual top-to-bottom Z-order)
       const priorityLblBox = this.pickLabelBox(px, py, true);
       const topicBox = priorityLblBox ? null : this.pickClusterTopicBox(px, py);
-      const lblBox = priorityLblBox ?? (topicBox ? null : this.pickLabelBox(px, py, false));
-      const avEntry = !topicBox && !lblBox ? this.pickAvatarEntry(px, py) : null;
+      const bridgeHit =
+        priorityLblBox || topicBox
+          ? null
+          : this.pickBridgeArc(px, py, e.pointerType === "touch" ? 22 : 14);
+      const lblBox = priorityLblBox ?? (topicBox || bridgeHit ? null : this.pickLabelBox(px, py, false));
+      const avEntry = !topicBox && !bridgeHit && !lblBox ? this.pickAvatarEntry(px, py) : null;
       this.downHitIndex = lblBox ? lblBox.idx : avEntry ? avEntry.idx : -1;
       this.downHitClusterId = topicBox ? topicBox.clusterId : -1;
       this.downHitLiveEvent = lblBox?.liveOverlay?.eventContext ?? avEntry?.eventContext;
@@ -8740,6 +9446,13 @@ export class NetworkGraphRenderer {
           this.callbacks.onClickCluster?.(clickedClusterId);
           return;
         }
+        const clickedBridge = this.pickBridgeArc(px, py, e.pointerType === "touch" ? 22 : 14);
+        if (clickedBridge) {
+          this.clearHoveredBridge();
+          this.focusBridge(clickedBridge.link.a, clickedBridge.link.b);
+          this.callbacks.onClickBridge?.(clickedBridge.link);
+          return;
+        }
         const bgLabelBox = this.pickLabelBox(px, py, false);
         if (bgLabelBox) {
           handleNodeClick(
@@ -8751,11 +9464,6 @@ export class NetworkGraphRenderer {
         const avatarEntry = this.pickAvatarEntry(px, py);
         if (avatarEntry) {
           handleNodeClick(avatarEntry.idx, avatarEntry.eventContext ?? pressedLiveEvent);
-          return;
-        }
-        const bridge = this.pickBridge(px, py, e.pointerType === "touch" ? 9 : 5);
-        if (bridge) {
-          this.inspectBridge(bridge, px, py, true);
           return;
         }
         if (pressedHit >= 0) {
@@ -8799,7 +9507,6 @@ export class NetworkGraphRenderer {
     };
 
     const onWheel = (e: WheelEvent) => {
-      this.clearBridge();
       e.preventDefault();
       this.animatingCamera = false;
       this.lastCameraInputMs = performance.now();
@@ -8882,7 +9589,7 @@ export class NetworkGraphRenderer {
 
     const onContextMenu = (e: MouseEvent) => e.preventDefault();
     const onPointerLeave = () => {
-      if (!this.preview?.pinned) this.clearBridge();
+      this.clearHoveredBridge();
       if (this.pointerLocked) return;
       if (this.hoveredIndex !== -1 || this.hoveredLabelIndex !== -1 || this.hoveredClusterId !== -1) {
         this.hoveredIndex = -1;
@@ -9297,7 +10004,7 @@ export class NetworkGraphRenderer {
     this.viewportTopicTimer = setTimeout(() => {
       this.viewportTopicTimer = null;
       this.runViewportTopicScan(sig);
-    }, 320);
+    }, 220);
   }
 
   private runViewportTopicScan(expectedSig: string): void {
@@ -9335,7 +10042,7 @@ export class NetworkGraphRenderer {
       if (!proj || proj[2] < -1 || proj[2] > 1) continue;
       const [sx, sy, , cw] = proj;
       const screenRad = (info.radius * this.projMat[5] * this.height * 0.5) / Math.max(cw, 1);
-      if (screenRad < 18 || (info.parent && this.detailOpacity(info, cw) < 0.25)) continue;
+      if (screenRad < 18 || (info.parent && this.detailOpacity(info, cw) < 0.08)) continue;
       if (sx < -80 || sx > this.width + 80 || sy < -80 || sy > this.height + 80) continue;
       const item: ProjectedClusterBadgeInput = {
         id: info.id,
@@ -9386,7 +10093,7 @@ export class NetworkGraphRenderer {
 
     if (missingVisible.length === 0) return;
     missingVisible.sort((a, b) => b.screenRad - a.screenRad);
-    const batchIds = missingVisible.slice(0, 8).map((item) => item.id);
+    const batchIds = missingVisible.slice(0, 12).map((item) => item.id);
     this.markClusterTopicsRequested(batchIds);
     this.callbacks.onRequestClusterTopics(batchIds);
 

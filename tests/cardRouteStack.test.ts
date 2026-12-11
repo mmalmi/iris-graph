@@ -11,7 +11,7 @@ import {
   syncCardRouteStack,
   type CardRoute,
 } from "../src/utils/cardRouteStack";
-import { readClusterIdFromHistoryState } from "../src/utils/router";
+import { readBridgeFromHistoryState, readClusterIdFromHistoryState } from "../src/utils/router";
 
 const pk = (n: number) => n.toString(16).padStart(64, "0");
 const eid = (n: number) => `e${n.toString(16).padStart(63, "0")}`;
@@ -80,6 +80,11 @@ describe("cardRouteStack", () => {
     expect(readClusterIdFromHistoryState({ __irisClusterId: "3" })).toBeUndefined();
     expect(readClusterIdFromHistoryState(null)).toBeUndefined();
 
+    expect(readBridgeFromHistoryState({ __irisBridge: [2, 5] })).toEqual({ a: 2, b: 5 });
+    expect(readBridgeFromHistoryState({ __irisBridge: [2, 2] })).toBeUndefined();
+    expect(readBridgeFromHistoryState({ __irisBridge: [-1, 3] })).toBeUndefined();
+    expect(readBridgeFromHistoryState(null)).toBeUndefined();
+
     expect(decodeAppCardRoute({ paramTopicTag: "coffee" })).toEqual({
       kind: "topic",
       key: "topic:coffee",
@@ -89,6 +94,12 @@ describe("cardRouteStack", () => {
       kind: "cluster",
       key: "cluster:3",
       clusterId: 3,
+    });
+    expect(decodeAppCardRoute({ paramBridge: { a: 1, b: 4 } })).toEqual({
+      kind: "bridge",
+      key: "bridge:1:4",
+      clusterA: 1,
+      clusterB: 4,
     });
     expect(decodeAppCardRoute({})).toBeNull();
   });

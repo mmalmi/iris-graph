@@ -2631,23 +2631,44 @@ export class CompactSocialGraph {
       }
     }
 
+    const hasSelectedFollower = (gid: number): boolean => {
+      if (!hasFollowerDeltas && gid < baseN) {
+        const fs = followerOffsets[gid];
+        const fe = followerOffsets[gid + 1];
+        for (let p = fs; p < fe; p++) {
+          if (selectedIdx[followerSources[p]] !== -1) return true;
+        }
+        return false;
+      }
+      let found = false;
+      this.forEachFollowerId(gid, (fGid) => {
+        if (!found && selectedIdx[fGid] !== -1) found = true;
+      });
+      return found;
+    };
+
     reportProgress("Selecting nodes", pprData ? 0.3 : 0.12, true);
-    for (let d = 1; d <= maxDist; d++) {
-      const want = quotaPerDist[d - 1];
-      const eligibleLen = availablePerDist[d - 1];
-      if (want <= 0 || eligibleLen <= 0 || d > activeMaxDist) continue;
+    let anyPrevRingTruncated = false;
+    let carryover = 0;
+    const selectFromRing = (d: number, want: number, requireParent: boolean): number => {
+      if (want <= 0 || d > activeMaxDist || nodeCount >= nodeLimit) return 0;
       const start = activeOffsets[d];
       const end = activeOffsets[d + 1];
+      const eligibleLen = end - start;
+      if (eligibleLen <= 0) return 0;
       const applyPprGate =
         d > DEFAULT_PPR_BFS_WARMUP_DISTANCE && minPprScore > 0 && pprScores !== null;
 
-      if (eligibleLen <= want) {
+      if (eligibleLen <= want && !requireParent) {
+        let addedNow = 0;
         for (let i = start; i < end && nodeCount < nodeLimit; i++) {
           const gid = bfsOrder[i];
+          if (selectedIdx[gid] !== -1) continue;
           if (applyPprGate && pprScores![gid] < minPprScore) continue;
           addNode(gid);
+          addedNow++;
         }
-        continue;
+        return addedNow;
       }
 
       const candidates = new Uint32Array(eligibleLen);
@@ -2655,7 +2676,9 @@ export class CompactSocialGraph {
       let candCount = 0;
       for (let i = start; i < end; i++) {
         const gid = bfsOrder[i];
+        if (selectedIdx[gid] !== -1) continue;
         if (applyPprGate && pprScores![gid] < minPprScore) continue;
+        if (requireParent && !hasSelectedFollower(gid)) continue;
         const followers =
           !hasFollowerDeltas && gid < baseN
             ? followerOffsets[gid + 1] - followerOffsets[gid]
@@ -2688,7 +2711,16 @@ export class CompactSocialGraph {
         scores[candCount] = s;
         candCount++;
       }
-      if (candCount === 0) continue;
+      if (candCount === 0) return 0;
+
+      if (candCount <= want) {
+        let addedNow = 0;
+        for (let i = 0; i < candCount && nodeCount < nodeLimit; i++) {
+          addNode(candidates[i]);
+          addedNow++;
+        }
+        return addedNow;
+      }
 
       // O(N) 256-bin histogram top-K selection (immune to massive score ties on 1M+ graphs)
       let minScore = scores[0];
@@ -2699,10 +2731,12 @@ export class CompactSocialGraph {
         else if (s > maxScore) maxScore = s;
       }
       if (maxScore <= minScore) {
-        for (let i = 0; i < candCount && nodeCount < nodeLimit && i < want; i++) {
+        let addedNow = 0;
+        for (let i = 0; i < candCount && nodeCount < nodeLimit && addedNow < want; i++) {
           addNode(candidates[i]);
+          addedNow++;
         }
-        continue;
+        return addedNow;
       }
 
       const BINS = 256;
@@ -2742,7 +2776,28 @@ export class CompactSocialGraph {
         }
         for (let i = 0; i < needFromBoundary && i < boundaryIndices.length; i++) {
           addNode(candidates[boundaryIndices[i]]);
+          taken++;
         }
+      }
+      return taken;
+    };
+
+    for (let d = 1; d <= maxDist && nodeCount < nodeLimit; d++) {
+      const want = quotaPerDist[d - 1] + carryover;
+      const eligibleLen = availablePerDist[d - 1];
+      if (want <= 0 || eligibleLen <= 0 || d > activeMaxDist) continue;
+      const addedNow = selectFromRing(d, want, d >= 2 && anyPrevRingTruncated);
+      if (addedNow < eligibleLen) {
+        anyPrevRingTruncated = true;
+      }
+      carryover = Math.max(0, want - addedNow);
+    }
+
+    // Backfill any unused budget from remaining connected candidates in closer rings
+    // so truncated subgraphs still fill `nodeLimit` with zero disconnected orphan stars.
+    if (nodeCount < nodeLimit && anyPrevRingTruncated) {
+      for (let d = 1; d <= maxDist && nodeCount < nodeLimit; d++) {
+        selectFromRing(d, nodeLimit - nodeCount, d >= 2);
       }
     }
 
@@ -2904,10 +2959,16 @@ export class CompactSocialGraph {
 
     // Collect the induced graph in the same pass as the much sparser line
     // budget. The stamp array tests reciprocity in O(1), including live updates.
+    let totalFollowingSum = 0;
+    let totalFollowerSum = 0;
+    for (let i = 0; i < nodeCount; i++) {
+      totalFollowingSum += followingCounts[i];
+      totalFollowerSum += followerCounts[i];
+    }
     const capacity = Math.min(
-      nodeCount * (nodeCount - 1) / 2,
-      followingCounts.reduce((sum, count) => sum + count, 0),
-      followerCounts.reduce((sum, count) => sum + count, 0)
+      Math.floor((nodeCount * (nodeCount - 1)) / 2),
+      totalFollowingSum,
+      totalFollowerSum
     );
     const pairs = new Uint32Array(capacity * 2);
     const flags = new Uint8Array(capacity);
@@ -3025,9 +3086,10 @@ export class CompactSocialGraph {
       }
     }
 
+    const trimTopology = pairCount * 1.15 < capacity;
     const topology = {
-      edges: pairs.subarray(0, pairCount * 2),
-      edgeFlags: flags.subarray(0, pairCount),
+      edges: trimTopology ? pairs.slice(0, pairCount * 2) : pairs.subarray(0, pairCount * 2),
+      edgeFlags: trimTopology ? flags.slice(0, pairCount) : flags.subarray(0, pairCount),
     };
     this.lastVisualSelectedIdx = selectedIdx;
     reportProgress("Building edges", 1, true);

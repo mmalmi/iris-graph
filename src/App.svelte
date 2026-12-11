@@ -3,6 +3,7 @@
   import type { NostrEvent } from "nostr-pubsub";
   import { untrack } from "svelte";
   import type { MobileSheetState } from "./cards/NetworkGraph.svelte";
+  import BridgeCard, { type BridgeCardSummary } from "./cards/BridgeCard.svelte";
   import ClusterCard, {
     type ClusterCardSummary,
     type ProfileClusterBadge,
@@ -54,7 +55,13 @@
     buildReplyEventDraft,
     buildRepostEventDraft,
   } from "./utils/noteParser";
-  import { getRouteState, navigate, navigateToCluster, router } from "./utils/router";
+  import {
+    getRouteState,
+    navigate,
+    navigateToBridge,
+    navigateToCluster,
+    router,
+  } from "./utils/router";
   import { settingsStore } from "./utils/settings";
   import {
     appSettings,
@@ -148,8 +155,9 @@
   const paramSelectedUser = $derived($router.paramSelectedUser);
   const paramTopicTag = $derived($router.paramTopicTag);
   const paramClusterId = $derived($router.paramClusterId);
+  const paramBridge = $derived($router.paramBridge);
   const activeCardRoute = $derived(
-    decodeAppCardRoute({ paramSelectedUser, paramTopicTag, paramClusterId })
+    decodeAppCardRoute({ paramSelectedUser, paramTopicTag, paramClusterId, paramBridge })
   );
   const selectedUser = $derived(
     activeCardRoute?.kind === "profile" ? activeCardRoute.pubKey : null
@@ -159,6 +167,11 @@
   );
   const activeClusterRouteId = $derived(
     activeCardRoute?.kind === "cluster" ? activeCardRoute.clusterId : null
+  );
+  const activeBridgeRoute = $derived(
+    activeCardRoute?.kind === "bridge"
+      ? { a: activeCardRoute.clusterA, b: activeCardRoute.clusterB }
+      : null
   );
 
   let threadAuthorsById = $state<Record<string, string>>({});
@@ -198,6 +211,7 @@
   let canGoBackInCard = $state(false);
   let topicSummariesByTag = $state<Record<string, TopicViewSummary>>({});
   let clusterSummariesById = $state<Record<number, ClusterCardSummary>>({});
+  let bridgeSummariesByKey = $state<Record<string, BridgeCardSummary>>({});
   let lookupUserCluster = $state<(pubKey: string) => ProfileClusterBadge | null>(() => null);
 
   const historyTrail: { locationKey: string; routeKey: string | null }[] = [
@@ -221,6 +235,8 @@
   let centerSeq = 0;
   let focusClusterRequest = $state<{ clusterId: number; seq: number } | null>(null);
   let focusClusterSeq = 0;
+  let focusBridgeRequest = $state<{ a: number; b: number; seq: number } | null>(null);
+  let focusBridgeSeq = 0;
   let focusedPost = $state<FocusedPostRequest | null>(null);
   let focusPostSeq = 0;
   let menuPage = $state<MenuPage>("root");
@@ -773,6 +789,24 @@
     focusClusterRequest = { clusterId, seq: ++focusClusterSeq };
   }
 
+  function handleSelectBridge(clusterA: number, clusterB: number, focus = false) {
+    captureActiveCardScroll();
+    focusedPost = null;
+    if (focus) {
+      focusBridgeRequest = { a: clusterA, b: clusterB, seq: ++focusBridgeSeq };
+    }
+    if (
+      activeBridgeRoute &&
+      activeBridgeRoute.a === clusterA &&
+      activeBridgeRoute.b === clusterB
+    ) {
+      if (panelMode !== "card") sheetExpanded = false;
+      panelMode = "card";
+      return;
+    }
+    navigateToBridge(clusterA, clusterB);
+  }
+
   function handleOpenClusterFromProfile(clusterId: number) {
     handleFocusCluster(clusterId);
     handleSelectCluster(clusterId);
@@ -794,6 +828,12 @@
   function handleClusterSummaryChange(summary: ClusterCardSummary | null) {
     if (!summary) return;
     clusterSummariesById = { ...untrack(() => clusterSummariesById), [summary.id]: summary };
+  }
+
+  function handleBridgeSummaryChange(summary: BridgeCardSummary | null) {
+    if (!summary) return;
+    const key = `bridge:${summary.clusterA.id}:${summary.clusterB.id}`;
+    bridgeSummariesByKey = { ...untrack(() => bridgeSummariesByKey), [key]: summary };
   }
 
   function handleThreadAuthorResolved(eventId: string, pubKey: string) {
@@ -1524,8 +1564,10 @@
       selectedPubKey={activeGraphSelectedPubKey ?? ""}
       activeTopicTag={activeTopicRouteTag}
       activeClusterId={activeClusterRouteId}
+      activeBridge={activeBridgeRoute}
       {centerRequest}
       {focusClusterRequest}
+      {focusBridgeRequest}
       isDefaultRoot={isHomeRoot}
       layoutVersion={statusLayoutVersion}
       ready={statusReady}
@@ -1538,8 +1580,10 @@
       onFocusLivePost={handleFocusLivePost}
       onSelectUser={onSelect}
       onSelectCluster={handleSelectCluster}
+      onSelectBridge={(a, b) => handleSelectBridge(a, b, false)}
       onTopicSummaryChange={handleTopicSummaryChange}
       onClusterSummaryChange={handleClusterSummaryChange}
+      onBridgeSummaryChange={handleBridgeSummaryChange}
       onClusterLookupChange={(fn) => {
         lookupUserCluster = fn;
       }}
@@ -1713,7 +1757,9 @@
             ? "Topic details"
             : activeCardRoute?.kind === "cluster"
               ? "Cluster details"
-              : "Profile details"
+              : activeCardRoute?.kind === "bridge"
+                ? "Cluster connection"
+                : "Profile details"
         : menuPage === "root"
           ? "Menu"
           : MENU_PAGE_TITLES[menuPage]}
@@ -1853,6 +1899,18 @@
                 onSelectUser={onSelect}
                 onSelectAuthorPost={handleSelectTopicAuthorPost}
               />
+            {:else if entry.kind === "bridge"}
+              <BridgeCard
+                clusterA={entry.clusterA}
+                clusterB={entry.clusterB}
+                summary={bridgeSummariesByKey[entry.key] ?? null}
+                active={isActive}
+                onScrollEl={getCardScrollRef(entry.key)}
+                onBack={canGoBackInCard ? handleCardBack : undefined}
+                onClose={closePanel}
+                onSelectCluster={handleOpenClusterFromProfile}
+                onSelectUser={onSelect}
+              />
             {:else}
               <ClusterCard
                 clusterId={entry.clusterId}
@@ -1873,6 +1931,7 @@
                 onScrollEl={getCardScrollRef(entry.key)}
                 onBack={canGoBackInCard ? handleCardBack : undefined}
                 onClose={closePanel}
+                onSelectBridge={(a, b) => handleSelectBridge(a, b, true)}
                 onSelectUser={onSelect}
               />
             {/if}

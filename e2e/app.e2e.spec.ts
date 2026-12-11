@@ -1297,7 +1297,7 @@ test.describe("iris-graph web app E2E", () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test("opens a real pair from a bridge and a smaller community on zoom", async ({ browser }) => {
+  test("reveals and opens zoomable subgroups without cluttering overview with bridge cards", async ({ browser }) => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     await context.routeWebSocket(/.*/, (socket) => socket.close());
     await context.route("**/*", (route) =>
@@ -1305,54 +1305,60 @@ test.describe("iris-graph web app E2E", () => {
     );
     const page = await context.newPage();
 
-    // Observe real canvas geometry so the test works with different partitions
-    // and snapshot sizes, without hard-coding the location of a particular user.
-    type Point = { x: number; y: number };
-    type MapView = Window & { filament?: Point; subgroup?: Point };
+    // Observe drawn topic pill labels inside the viewport without hard-coding specific user positions.
+    type PillPoint = { x: number; y: number; label: string };
+    type MapView = Window & { pills?: PillPoint[] };
     await page.addInitScript(() => {
       localStorage.setItem("iris.graph.settings.v1", JSON.stringify({
         graphNodeLimit: 100_000, liveEnabled: false, liveFeedOpen: false,
         useHashtreeIndex: false, enableP2P: false, refreshProfiles: false, relayGraphUpdates: false,
       }));
       const view = window as MapView;
+      view.pills = [];
       const ctx = CanvasRenderingContext2D.prototype;
-      const gradient = ctx.createLinearGradient;
-      let longest = 0;
-      ctx.createLinearGradient = function (x, y, u, v) {
-        const length = Math.hypot(x - u, y - v);
-        if (this.globalCompositeOperation === "lighter" && length > longest && !view.subgroup) {
-          longest = length;
-          view.filament = { x: (x + u) / 2, y: (y + v) / 2 };
-        }
-        return gradient.call(this, x, y, u, v);
+      const clear = ctx.clearRect;
+      ctx.clearRect = function (...args) {
+        view.pills = [];
+        return clear.apply(this, args);
       };
       const text = ctx.fillText;
       ctx.fillText = function (label, x, y, maxWidth) {
-        if (/ · [0-9,]+$/.test(label) && x > 100 && x < innerWidth - 150 && y > 115 && y < innerHeight - 100) {
-          view.subgroup = { x: x + 5, y };
+        if (
+          typeof label === "string" &&
+          label.length >= 2 &&
+          this.globalAlpha >= 0.2 &&
+          x > 100 &&
+          x < innerWidth - 150 &&
+          y > 115 &&
+          y < innerHeight - 100
+        ) {
+          view.pills!.push({ x: x + 12, y, label });
         }
         text.call(this, label, x, y, maxWidth);
       };
     });
 
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
-    const mid = await (await page.waitForFunction(() => (window as MapView).filament!)).jsonValue();
-    await page.mouse.move(mid.x, mid.y);
-    const bridge = page.getByTestId("community-bridge");
-    await expect(bridge).toContainText(/linked pairs.*mutual/);
-    await page.mouse.click(mid.x, mid.y);
-    await expect(bridge.getByRole("button", { name: "Close bridge" })).toBeVisible();
-    await bridge.getByRole("button").nth(1).click();
-    await page.getByRole("button", { name: "Close profile" }).click();
+    await page.waitForFunction(() => document.body.innerText.includes("clusters"), null, { timeout: 20_000 });
+    await expect(page.getByTestId("community-bridge")).toHaveCount(0);
 
     for (let i = 0; i < 4; i++) await page.getByLabel("Zoom in").click();
     const tooltip = page.getByTestId("cluster-hover-preview");
     await expect(async () => {
-      const p = await page.evaluate(() => (window as MapView).subgroup);
-      expect(p).toBeDefined();
-      await page.mouse.move(p!.x, p!.y);
-      await expect(tooltip).toContainText("Subgroup of", { timeout: 500 });
-    }).toPass({ timeout: 8000 });
+      const pills = await page.evaluate(() => (window as MapView).pills ?? []);
+      expect(pills.length).toBeGreaterThan(0);
+      let foundSubgroup = false;
+      for (const p of pills.slice(0, 14)) {
+        await page.mouse.move(p.x, p.y);
+        await page.waitForTimeout(80);
+        const txt = await tooltip.innerText().catch(() => "");
+        if (txt.includes("Subgroup of")) {
+          foundSubgroup = true;
+          break;
+        }
+      }
+      expect(foundSubgroup).toBe(true);
+    }).toPass({ timeout: 12_000 });
     await tooltip.click({ position: { x: 25, y: 30 }, timeout: 3000 });
     await expect(page.getByTestId("cluster-topic-card")).toContainText("Subgroup of");
     await context.close();
@@ -1388,6 +1394,22 @@ test.describe("iris-graph web app E2E", () => {
     await expect(profileClusterBadge).toBeVisible();
     await profileClusterBadge.click();
     await expect(page).toHaveURL(/\/$/);
+    await expect(
+      page.locator('[data-card-active="true"] [data-testid="cluster-topic-card"]')
+    ).toBeVisible();
+    // Clicking a connected cluster chip inside ClusterCard opens BridgeCard with real pairs and Back returns to ClusterCard
+    const connChip = page
+      .locator('[data-card-active="true"] [data-testid="cluster-connection-chip"]')
+      .first();
+    await expect(connChip).toBeVisible();
+    await connChip.click();
+    await expect(page).toHaveURL(/\/$/);
+    const bridgeCard = page.locator('[data-card-active="true"] [data-testid="bridge-card"]');
+    await expect(bridgeCard).toBeVisible();
+    await expect(bridgeCard.locator('[data-testid="bridge-pair-row"]').first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await activeBackBtn.click();
     await expect(
       page.locator('[data-card-active="true"] [data-testid="cluster-topic-card"]')
     ).toBeVisible();
