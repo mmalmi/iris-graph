@@ -1111,6 +1111,10 @@ describe("spotlight background dimming & graph stability invariants", () => {
     expect(profileCardSrc).toContain("const affectsRoot = pk === normalizedCurrentUser;");
     expect(profileCardSrc).toContain("applyEvents([event], affectsRoot)");
 
+    // ProfileCard scroll container must NOT be flex-col directly (otherwise flex-shrink crushes
+    // wrapped relationship badges like "← Follows you" on top of the Tip/Share button row)
+    expect(profileCardSrc).not.toMatch(/data-testid="profile-scroll-body"[^>]*flex-col/s);
+
     // layoutWorker patch must strictly pin existing nodes (pinnedMask[i] === 1) instead of drifting them
     expect(layoutWorkerSrc).toContain("if (!hasUnpinned || !msg.hasChanges || N <= 1)");
     expect(layoutWorkerSrc).not.toContain("isWarmExisting");

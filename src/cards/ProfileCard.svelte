@@ -768,9 +768,10 @@
     bind:this={internalScrollEl}
     data-testid="profile-scroll-body"
     class={embedded
-      ? "flex-1 min-h-0 overflow-y-auto overscroll-contain [overflow-anchor:auto] px-4 py-3 flex flex-col gap-3"
-      : "flex flex-col gap-4"}
+      ? "flex-1 min-h-0 overflow-y-auto overscroll-contain [overflow-anchor:auto] px-4 py-3"
+      : ""}
   >
+    <div class={embedded ? "flex flex-col gap-3" : "flex flex-col gap-4"}>
     <div class="flex flex-col gap-1.5 select-none">
       <div class="flex items-center gap-2 flex-wrap">
         {#if showFollowButton}
@@ -1322,6 +1323,7 @@
       {lastPaidZap}
       {onRequireSignIn}
     />
+    </div>
   </div>
 
   <MediaModal
