@@ -11,11 +11,16 @@ import {
   type ClusterTopicLabel,
   type ClusterTopicLabelSession,
 } from "../utils/clusterTopicLabeler";
-import { closeLiveUserFetcher, setDefaultLiveRelays, type SampledAuthorPost } from "../utils/liveNostr";
+import {
+  closeLiveUserFetcher,
+  setDefaultHashtreeIndexEnabled,
+  setDefaultLiveRelays,
+  type SampledAuthorPost,
+} from "../utils/liveNostr";
 import { startTopicPostSearch } from "../utils/topicSearch";
 
 export type TopicWorkerIn =
-  | { type: "setRelays"; relays: string[] }
+  | { type: "setRelays"; relays: string[]; useHashtreeIndex?: boolean }
   | { type: "startSession"; sessionId: number; updateIntervalMs?: number }
   | { type: "addClusters"; sessionId: number; clusters: ClusterSampleRequest[] }
   | { type: "cancelSession"; sessionId: number }
@@ -63,6 +68,9 @@ self.onmessage = (event: MessageEvent<TopicWorkerIn>) => {
   switch (msg.type) {
     case "setRelays": {
       setDefaultLiveRelays(msg.relays);
+      if (typeof msg.useHashtreeIndex === "boolean") {
+        setDefaultHashtreeIndexEnabled(msg.useHashtreeIndex);
+      }
       break;
     }
     case "startSession": {

@@ -7,11 +7,14 @@
   import ZapModal, { type ZapModalTarget } from "../ui/ZapModal.svelte";
   import {
     getKnownEvent,
+    getKnownEventByAddress,
     primeKnownEvent,
     primeKnownEvents,
+    type NostrAddressCoord,
   } from "../utils/cardRouteStack";
   import { resolveDisplayName } from "../utils/coolName";
   import {
+    fetchEventByAddress,
     fetchEventById,
     fetchNoteEngagementEvents,
     requestMissingProfiles,
@@ -105,6 +108,7 @@
 
   interface Props {
     eventId: string;
+    address?: NostrAddressCoord;
     authorHint?: string;
     relaysHint?: readonly string[];
     active?: boolean;
@@ -134,6 +138,7 @@
 
   let {
     eventId,
+    address = undefined,
     authorHint = undefined,
     relaysHint = undefined,
     active = true,
@@ -158,28 +163,45 @@
   }: Props = $props();
 
   const normalizedEventId = $derived(eventId.toLowerCase());
+  const routeIdentity = $derived(
+    address
+      ? `addr:${address.kind}:${address.pubkey.toLowerCase()}:${address.identifier}`
+      : normalizedEventId
+  );
   const normalizedViewer = $derived(signedInPubKey?.toLowerCase() ?? null);
 
-  function computeSeed(evId: string, hint: string | undefined) {
-    const known = getKnownEvent(evId);
+  function computeSeed(
+    evId: string,
+    addr: NostrAddressCoord | undefined,
+    hint: string | undefined
+  ) {
+    const known = addr
+      ? getKnownEventByAddress(addr.kind, addr.pubkey, addr.identifier)
+      : evId
+        ? getKnownEvent(evId)
+        : null;
+    const knownId = known?.id.toLowerCase() ?? evId;
     const knownAncestors = seedKnownAncestors(known);
-    const cachedEng = getCachedNoteEngagement(evId);
+    const cachedEng = knownId ? getCachedNoteEngagement(knownId) : null;
     const seededAuthors = seedCachedAuthors([
       hint,
+      addr?.pubkey,
       known?.pubkey,
       ...knownAncestors.map((ev) => ev.pubkey),
       ...(cachedEng?.replyEvents.map((ev) => ev.pubkey) ?? []),
     ]);
-    return { known, knownAncestors, cachedEng, seededAuthors };
+    return { known, knownId, knownAncestors, cachedEng, seededAuthors };
   }
 
-  const initialSeed = untrack(() => computeSeed(eventId.toLowerCase(), authorHint));
+  const initialSeed = untrack(() => computeSeed(eventId.toLowerCase(), address, authorHint));
 
   let mainEvent = $state<NostrEvent | null>(initialSeed.known);
   let loadingMain = $state<boolean>(!initialSeed.known);
   let ancestors = $state<NostrEvent[]>(initialSeed.knownAncestors);
   let engagements = $state<Record<string, NoteEngagementSummary>>(
-    initialSeed.cachedEng ? { [untrack(() => eventId.toLowerCase())]: initialSeed.cachedEng } : {}
+    initialSeed.cachedEng && initialSeed.knownId
+      ? { [initialSeed.knownId]: initialSeed.cachedEng }
+      : {}
   );
   let resolvedAuthors = $state<Record<string, ThreadAuthorMeta>>(initialSeed.seededAuthors.authors);
   let replyDraft = $state("");
@@ -197,7 +219,11 @@
   let replyListEl = $state<HTMLDivElement | null>(null);
   let replyInputEl = $state<HTMLInputElement | null>(null);
 
-  let prevEventId = untrack(() => eventId.toLowerCase());
+  let prevRouteIdentity = untrack(() =>
+    address
+      ? `addr:${address.kind}:${address.pubkey.toLowerCase()}:${address.identifier}`
+      : eventId.toLowerCase()
+  );
   let anchorBottomReserve = 0;
   let resolvedAuthorKeys = new Set<string>(initialSeed.seededAuthors.fullKeys);
   const requestedAuthorPks = new Set<string>();
@@ -218,19 +244,24 @@
     };
   });
 
-  const effectiveRelays = $derived.by(() => {
+  // Only pass explicit relays when NIP-19 relay hints exist so default queries use the shared runtime + Hashtree index.
+  const relaysOverride = $derived.by(() => {
+    if (!relaysHint || relaysHint.length === 0) return undefined;
     const activeRelays = settingsStore.getActiveRelays();
-    if (!relaysHint || relaysHint.length === 0) return activeRelays;
     return Array.from(new Set([...relaysHint, ...activeRelays])).slice(0, 8);
   });
 
-  // Reset per-thread state ONLY if eventId changes on a reused instance.
+  const effectiveEventId = $derived(mainEvent?.id.toLowerCase() ?? normalizedEventId);
+
+  // Reset per-thread state ONLY if route identity changes on a reused instance.
   $effect(() => {
     const id = normalizedEventId;
+    const addr = address;
+    const identity = routeIdentity;
     const hint = authorHint;
-    if (prevEventId === id) return;
-    prevEventId = id;
-    const seed = computeSeed(id, hint);
+    if (prevRouteIdentity === identity) return;
+    prevRouteIdentity = identity;
+    const seed = computeSeed(id, addr, hint);
     resolvedAuthorKeys = new Set(seed.seededAuthors.fullKeys);
     requestedAuthorPks.clear();
     anchorBottomReserve = 0;
@@ -240,7 +271,7 @@
     mainEvent = seed.known;
     loadingMain = !seed.known;
     ancestors = seed.knownAncestors;
-    engagements = seed.cachedEng ? { [id]: seed.cachedEng } : {};
+    engagements = seed.cachedEng && seed.knownId ? { [seed.knownId]: seed.cachedEng } : {};
     resolvedAuthors = seed.seededAuthors.authors;
     replyDraft = "";
     mediaModal = null;
@@ -323,7 +354,7 @@
   }
 
   const resolvedMainAuthor = $derived(
-    mainEvent?.pubkey?.toLowerCase() ?? authorHint?.toLowerCase() ?? null
+    mainEvent?.pubkey?.toLowerCase() ?? address?.pubkey?.toLowerCase() ?? authorHint?.toLowerCase() ?? null
   );
 
   // Notify parent of author pubkey so the graph star stays selected.
@@ -348,19 +379,33 @@
   // Fetch main note if not already cached.
   $effect(() => {
     const id = normalizedEventId;
-    const relays = effectiveRelays;
-    const known = getKnownEvent(id);
+    const addr = address;
+    const relays = relaysOverride;
+    const known = addr
+      ? getKnownEventByAddress(addr.kind, addr.pubkey, addr.identifier)
+      : id
+        ? getKnownEvent(id)
+        : null;
     if (known) {
       mainEvent = known;
       loadingMain = false;
       return;
     }
+    if (!addr && !id) {
+      loadingMain = false;
+      return;
+    }
     let cancelled = false;
     loadingMain = true;
-    const req = fetchEventById(id, {
-      relays,
-      timeoutMs: 4_500,
-    });
+    const req = addr
+      ? fetchEventByAddress(addr, {
+          ...(relays ? { relays } : {}),
+          timeoutMs: 4_500,
+        })
+      : fetchEventById(id, {
+          ...(relays ? { relays } : {}),
+          timeoutMs: 4_500,
+        });
     void req.promise.then((ev) => {
       if (cancelled) return;
       if (ev) {
@@ -378,7 +423,7 @@
   // Walk parent / ancestor chain upward from mainEvent, hydrating authors & committing with viewport anchor.
   $effect(() => {
     const ev = mainEvent;
-    const relays = effectiveRelays;
+    const relays = relaysOverride;
     const isActive = active;
     if (!ev) return;
     let cancelled = false;
@@ -415,7 +460,7 @@
         let parentEv = getKnownEvent(targetId);
         if (!parentEv) {
           const req = fetchEventById(targetId, {
-            relays,
+            ...(relays ? { relays } : {}),
             timeoutMs: 3_500,
           });
           activeCancels.push(req.cancel);
@@ -430,7 +475,7 @@
             let rootEv = getKnownEvent(rootFallback);
             if (!rootEv) {
               const req = fetchEventById(rootFallback, {
-                relays,
+                ...(relays ? { relays } : {}),
                 timeoutMs: 3_500,
               });
               activeCancels.push(req.cancel);
@@ -520,13 +565,13 @@
 
   // Fetch main note engagements (replies, reactions, reposts, zaps) filtered by social graph.
   $effect(() => {
-    const id = normalizedEventId;
+    const id = effectiveEventId;
     const viewer = normalizedViewer;
     const _cu = currentUser;
     const _gv = graphVersion;
     void _cu;
     void _gv;
-    if (!ready) return;
+    if (!ready || !id) return;
     let cancelled = false;
 
     const applyRaw = async (rawEvents: NostrEvent[]) => {
@@ -580,11 +625,13 @@
     };
   });
 
-  const mainEngagement = $derived(engagements[normalizedEventId] ?? EMPTY_NOTE_ENGAGEMENT);
+  const mainEngagement = $derived(
+    effectiveEventId ? (engagements[effectiveEventId] ?? EMPTY_NOTE_ENGAGEMENT) : EMPTY_NOTE_ENGAGEMENT
+  );
 
   // Clear sub-engagement queried set when thread or graph changes.
   $effect(() => {
-    void normalizedEventId;
+    void effectiveEventId;
     void currentUser;
     void graphVersion;
     queriedSubEngagementIds.clear();
@@ -592,7 +639,7 @@
 
   // Fetch engagement stats for ancestor & reply cards so every card shows live counts.
   $effect(() => {
-    const id = normalizedEventId;
+    const id = effectiveEventId;
     const viewer = normalizedViewer;
     const ancList = ancestors;
     const replyList = mainEngagement.replyEvents;
@@ -832,7 +879,7 @@
   }
 
   function handleReplyButtonClick(targetEvent: NostrEvent) {
-    if (targetEvent.id.toLowerCase() === normalizedEventId) {
+    if (targetEvent.id.toLowerCase() === effectiveEventId) {
       if (canWrite) {
         replyInputEl?.focus();
       } else {
@@ -858,14 +905,15 @@
       const signed = await onReplyPost(mainEvent, trimmed);
       if (signed) {
         primeKnownEvent(signed);
-        const merged = updateSharedNoteEngagement(normalizedEventId, {
+        const targetId = mainEvent.id.toLowerCase();
+        const merged = updateSharedNoteEngagement(targetId, {
           ...EMPTY_NOTE_ENGAGEMENT,
           replyCount: 1,
           replyEvents: [signed],
         });
         engagements = {
           ...engagements,
-          [normalizedEventId]: mergeNoteEngagement(engagements[normalizedEventId], merged),
+          [targetId]: mergeNoteEngagement(engagements[targetId], merged),
         };
       }
     } catch {
@@ -882,6 +930,17 @@
 
   const irisFallbackUrl = $derived.by(() => {
     if (mainEvent) return buildIrisNoteUrl(mainEvent);
+    if (address) {
+      try {
+        return `https://social.iris.to/${nip19.naddrEncode({
+          kind: address.kind,
+          pubkey: address.pubkey,
+          identifier: address.identifier,
+        })}`;
+      } catch {
+        return "https://social.iris.to/";
+      }
+    }
     try {
       return `https://social.iris.to/${nip19.noteEncode(normalizedEventId)}`;
     } catch {
@@ -1019,6 +1078,7 @@
             {onToggleFollow}
             {onToggleMute}
             {onRequireSignIn}
+            {onOpenThread}
             onReplyClick={handleReplyButtonClick}
             onLike={handleLike}
             onRepost={handleRepost}

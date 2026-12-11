@@ -219,6 +219,9 @@
         {#each chunk.tiles as tile, localIdx (tile.key)}
           {@const globalIdx = chunk.startTileIndex + localIdx}
           {@const isVideo = tile.primary.kind === "video"}
+          {@const isYouTube = tile.primary.kind === "youtube"}
+          {@const isAudio = tile.primary.kind === "audio"}
+          {@const isHashtreeImage = tile.primary.kind === "image" && Boolean(tile.primary.isHashtree)}
           {@const videoPoster =
             isVideo && tile.primary.blurhash
               ? blurhashToDataUrl(tile.primary.blurhash, tile.primary.width, tile.primary.height)
@@ -227,7 +230,13 @@
             type="button"
             data-testid="media-feed-tile"
             data-post-id={tile.event.id.toLowerCase()}
-            aria-label={isVideo ? "Open video" : tile.primary.alt || "Open image"}
+            aria-label={isVideo
+              ? "Open video"
+              : isYouTube
+                ? "Open YouTube video"
+                : isAudio
+                  ? "Open audio"
+                  : tile.primary.alt || "Open image"}
             onclick={() => handleTileClick(globalIdx, tile)}
             class="group relative aspect-square min-w-0 w-full overflow-hidden bg-slate-900/75 p-0 border-0 text-left cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-400"
           >
@@ -253,6 +262,39 @@
                   </svg>
                 </span>
               </span>
+            {:else if isYouTube}
+              <div class="w-full h-full bg-gradient-to-br from-rose-950/80 via-slate-900/95 to-slate-950"></div>
+              <span
+                data-testid="media-grid-youtube-badge"
+                aria-hidden="true"
+                class="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/15 group-hover:bg-black/25 transition-colors"
+              >
+                <span class="grid h-8 w-8 place-items-center rounded-full bg-rose-600/90 text-white shadow">
+                  <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4 translate-x-[1px]">
+                    <path d="M6.3 2.84A1.5 1.5 0 0 0 4 4.11v11.78a1.5 1.5 0 0 0 2.3 1.27l9.344-5.891a1.5 1.5 0 0 0 0-2.538L6.3 2.841Z" />
+                  </svg>
+                </span>
+                <span class="text-[9.5px] font-semibold text-slate-200/90 tracking-tight">YouTube</span>
+              </span>
+            {:else if isAudio}
+              <div class="w-full h-full bg-gradient-to-br from-violet-950/75 via-slate-900/95 to-slate-950"></div>
+              <span
+                data-testid="media-grid-audio-badge"
+                aria-hidden="true"
+                class="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/15 group-hover:bg-black/25 transition-colors"
+              >
+                <span class="grid h-8 w-8 place-items-center rounded-full bg-violet-500/80 text-white shadow">
+                  <svg viewBox="0 0 20 20" fill="currentColor" class="w-4 h-4">
+                    <path d="M10.5 3.75a.75.75 0 0 0-1.264-.546L5.203 7H2.667a.75.75 0 0 0-.7.48A6.985 6.985 0 0 0 1.5 10c0 .887.165 1.737.468 2.52.111.29.39.48.7.48h2.535l4.033 3.796a.75.75 0 0 0 1.264-.546V3.75Z" />
+                    <path d="M14.432 5.468a.75.75 0 1 0-1.06 1.06 5.25 5.25 0 0 1 0 7.425.75.75 0 1 0 1.06 1.06 6.75 6.75 0 0 0 0-9.545Z" />
+                  </svg>
+                </span>
+                <span class="text-[9.5px] font-semibold text-slate-200/90 tracking-tight">Audio</span>
+              </span>
+            {:else if isHashtreeImage}
+              <div class="w-full h-full bg-gradient-to-br from-slate-800/90 to-slate-950/95 grid place-items-center text-[10px] font-medium text-slate-300 px-2 text-center">
+                <span class="truncate max-w-full">{tile.primary.filename ?? "Image"}</span>
+              </div>
             {:else}
               <ProxyImg
                 src={tile.primary.url}

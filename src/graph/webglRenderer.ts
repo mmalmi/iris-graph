@@ -1,6 +1,12 @@
-import type { SpotlightConnectionsResult, VisualGraphPayload } from "../worker/protocol";
+import type {
+  RelationsPage,
+  RelationUserItem,
+  SpotlightConnectionsResult,
+  VisualGraphPayload,
+} from "../worker/protocol";
 import type { ClusterSampleRequest, ClusterTopicLabel } from "../utils/clusterTopicLabeler";
 import { formatDisplayName, hasRealDisplayName } from "../utils/coolName";
+import { deterministicShuffleUint32InPlace } from "../utils/seededShuffle";
 import { getSocialDistanceIndicator, type SocialDistanceIndicator } from "../ui/badge";
 import { AvatarCache, type CachedAvatarSprite } from "./avatarCache";
 import { computeRootClusterShares } from "./community";
@@ -1708,6 +1714,7 @@ export class NetworkGraphRenderer {
   private cachedClusterCoreScore: Float32Array | null = null;
   private cachedClusterMemberOffsets: Int32Array | null = null;
   private cachedClusterMembers: Uint32Array | null = null;
+  private cachedClusterOrderedMembers = new Map<string, Uint32Array>();
   private topicHighlightIndices: Set<number> | null = null;
   private showAvatars = true;
   private yaw = 0;
@@ -2165,6 +2172,7 @@ export class NetworkGraphRenderer {
     this.cachedClusterCoreScore = null;
     this.cachedClusterMemberOffsets = null;
     this.cachedClusterMembers = null;
+    this.cachedClusterOrderedMembers.clear();
     this.topicHighlightIndices = null;
     this.activeTwinkles = [];
     this.activeComets = [];
@@ -2656,6 +2664,7 @@ export class NetworkGraphRenderer {
     this.cachedClusterCoreScore = null;
     this.cachedClusterMemberOffsets = null;
     this.cachedClusterMembers = null;
+    this.cachedClusterOrderedMembers.clear();
     this.drawnClusterTopicBoxes.length = 0;
     this.hoveredClusterId = -1;
 
@@ -3766,6 +3775,105 @@ export class NetworkGraphRenderer {
   getClusterFeedAuthors(clusterId: number, maxAuthors = 160): string[] {
     const reqs = this.getClusterSampleRequestsForIds([clusterId], maxAuthors);
     return reqs[0]?.authors ?? [];
+  }
+
+  /**
+   * Paginate ALL visible members of `clusterId` for infinite horizontal People strips.
+   * `shuffleSeed === 0` orders by real display name + cluster core score descending;
+   * non-zero seeds apply a deterministic seeded shuffle cached per `(clusterId, seed)`.
+   */
+  getClusterPeoplePage(
+    clusterId: number,
+    offset = 0,
+    limit = 24,
+    shuffleSeed = 0
+  ): RelationsPage {
+    const coreScore = this.ensureClusterCoreScores();
+    const offsets = this.cachedClusterMemberOffsets;
+    const members = this.cachedClusterMembers;
+    const data = this.data;
+    if (!data || !coreScore || !offsets || !members || clusterId < 0 || clusterId + 1 >= offsets.length) {
+      return { items: [], total: 0, hasMore: false };
+    }
+
+    const normalizedSeed = Math.trunc(shuffleSeed) >>> 0;
+    const cacheKey = `${clusterId}:${normalizedSeed}`;
+    let ordered = this.cachedClusterOrderedMembers.get(cacheKey);
+    if (!ordered) {
+      const start = offsets[clusterId]!;
+      const end = offsets[clusterId + 1]!;
+      const includeRoot =
+        data.rootIndex >= 0 &&
+        data.rootIndex < this.clusterIds.length &&
+        this.clusterIds[data.rootIndex] === clusterId;
+      const count = end - start + (includeRoot ? 1 : 0);
+      if (count <= 0) {
+        return { items: [], total: 0, hasMore: false };
+      }
+
+      const buf = new Uint32Array(count);
+      let cursor = 0;
+      if (includeRoot) buf[cursor++] = data.rootIndex;
+      for (let k = start; k < end; k++) {
+        buf[cursor++] = members[k]!;
+      }
+
+      if (normalizedSeed !== 0) {
+        deterministicShuffleUint32InPlace(buf, normalizedSeed);
+      } else {
+        const followings = data.followingCounts;
+        const tierOf = (idx: number): number => {
+          if (idx === data.rootIndex) return 0;
+          const active = followings[idx]! > 0;
+          const rawName = data.names[idx]?.trim() ?? "";
+          const isDeletedName = /^deleted\b/i.test(rawName);
+          if (active && !isDeletedName && hasRealDisplayName(data.names[idx], data.nip05s[idx])) {
+            return 0;
+          }
+          if (active && !isDeletedName) return 1;
+          return 2;
+        };
+        buf.sort((a, b) => {
+          const ta = tierOf(a);
+          const tb = tierOf(b);
+          if (ta !== tb) return ta - tb;
+          const diff = coreScore[b]! - coreScore[a]!;
+          if (diff !== 0) return diff;
+          return data.followerCounts[b]! - data.followerCounts[a]!;
+        });
+      }
+
+      if (this.cachedClusterOrderedMembers.size >= 16) {
+        const oldest = this.cachedClusterOrderedMembers.keys().next().value;
+        if (oldest !== undefined) this.cachedClusterOrderedMembers.delete(oldest);
+      }
+      this.cachedClusterOrderedMembers.set(cacheKey, buf);
+      ordered = buf;
+    }
+
+    const total = ordered.length;
+    const safeOffset = Math.max(0, Math.trunc(offset));
+    const safeLimit = Math.max(1, Math.trunc(limit));
+    if (safeOffset >= total) {
+      return { items: [], total, hasMore: false };
+    }
+    const endIdx = Math.min(total, safeOffset + safeLimit);
+    const items: RelationUserItem[] = [];
+    for (let j = safeOffset; j < endIdx; j++) {
+      const idx = ordered[j]!;
+      const pk = data.pubKeys[idx]?.toLowerCase();
+      if (!pk) continue;
+      items.push({
+        pubKey: pk,
+        name: data.names[idx] ?? "",
+        nip05: data.nip05s[idx] || undefined,
+        picture: data.pictures[idx],
+        distance: data.distances[idx] ?? 1000,
+        followedByFriendsCount: data.mutualFriendCounts[idx] ?? 0,
+        followerCount: data.followerCounts[idx] ?? 0,
+      });
+    }
+    return { items, total, hasMore: endIdx < total };
   }
 
   setExternalHoverPubKey(pubKey: string | null): void {

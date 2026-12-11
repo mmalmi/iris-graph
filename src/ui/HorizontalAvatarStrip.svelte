@@ -49,6 +49,7 @@
 
   interface Props {
     headerLeft: Snippet;
+    headerRight?: Snippet;
     totalCount: number;
     resetKey: string;
     ready: boolean;
@@ -59,6 +60,7 @@
     avatarSize?: number;
     selectedPubKey?: string;
     showDistancePillOn3Plus?: boolean;
+    showNames?: boolean;
     includeBioInTitle?: boolean;
     className?: string;
     headerClassName?: string;
@@ -68,6 +70,7 @@
 
   let {
     headerLeft,
+    headerRight = undefined,
     totalCount,
     resetKey,
     ready,
@@ -78,6 +81,7 @@
     avatarSize = 34,
     selectedPubKey = undefined,
     showDistancePillOn3Plus = true,
+    showNames = false,
     includeBioInTitle = true,
     className = "flex flex-col gap-1",
     headerClassName = "flex items-center justify-between gap-2 min-h-[18px] w-full overflow-hidden",
@@ -200,6 +204,15 @@
     // Only reset scroll & list when resetKey genuinely changes (or recovering from 0 items),
     // NOT when totalCount drifts slightly from live graph activity while scrolling.
     if (rk === lastLoadedResetKey && untrack(() => items.length > 0 || loadingFlag)) {
+      if (!loadingFlag && tc > offsetVal && !hasMoreFlag) {
+        hasMoreFlag = true;
+        hasMore = true;
+        if (offsetVal < pageSize) {
+          untrack(() => {
+            void loadMore(false, rk);
+          });
+        }
+      }
       return;
     }
     lastLoadedResetKey = rk;
@@ -280,6 +293,11 @@
         />
       </div>
     {/if}
+    {#if headerRight}
+      <div class="shrink-0 flex items-center">
+        {@render headerRight()}
+      </div>
+    {/if}
   </div>
 
   {#if totalCount > 0}
@@ -310,28 +328,42 @@
             graphClient.prefetchProfileCard(user.pubKey);
           }}
           onpointerdown={() => graphClient.prefetchProfileCard(user.pubKey)}
-          class={`relative shrink-0 rounded-full transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-400 ${
-            isActive ? "ring-2 ring-violet-400 ring-offset-1 ring-offset-[#0d1220]" : ""
-          }`}
+          class={showNames
+            ? `group shrink-0 w-[56px] flex flex-col items-center gap-1 rounded-xl p-1 hover:bg-white/10 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-400 ${
+                isActive ? "ring-2 ring-violet-400/80 bg-white/5" : ""
+              }`
+            : `relative shrink-0 rounded-full transition-transform hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-400 ${
+                isActive ? "ring-2 ring-violet-400 ring-offset-1 ring-offset-[#0d1220]" : ""
+              }`}
         >
-          <Avatar
-            width={avatarSize}
-            pubKey={user.pubKey}
-            name={user.name}
-            nip05={user.nip05}
-            picture={user.picture}
-            distance={user.distance}
-            followedByFriendsCount={user.followedByFriendsCount}
-            showBadge={user.distance <= 2}
-            showTooltip={false}
-          />
-          {#if showDistancePillOn3Plus && user.distance >= 3 && user.distance < 1000}
-            <span
-              class="pointer-events-none absolute -top-0.5 -right-0.5 z-10 inline-flex items-center justify-center h-[14px] min-w-[14px] px-0.5 rounded-full text-[8.5px] font-bold text-slate-950 shadow-sm leading-none"
-              style={`background-color:${DISTANCE_PALETTE_CSS[Math.min(user.distance, 5)]}`}
-            >
-              {user.distance}°
-            </span>
+          <span class="relative block shrink-0">
+            <Avatar
+              width={avatarSize}
+              pubKey={user.pubKey}
+              name={user.name}
+              nip05={user.nip05}
+              picture={user.picture}
+              distance={user.distance}
+              followedByFriendsCount={user.followedByFriendsCount}
+              showBadge={user.distance <= 2}
+              showTooltip={false}
+            />
+            {#if showDistancePillOn3Plus && user.distance >= 3 && user.distance < 1000}
+              <span
+                class="pointer-events-none absolute -top-0.5 -right-0.5 z-10 inline-flex items-center justify-center h-[14px] min-w-[14px] px-0.5 rounded-full text-[8.5px] font-bold text-slate-950 shadow-sm leading-none"
+                style={`background-color:${DISTANCE_PALETTE_CSS[Math.min(user.distance, 5)]}`}
+              >
+                {user.distance}°
+              </span>
+            {/if}
+          </span>
+          {#if showNames}
+            <UserName
+              pubKey={user.pubKey}
+              name={user.name}
+              nip05={user.nip05}
+              className="w-full text-center text-[10px] font-medium text-slate-200 group-hover:text-white truncate leading-tight"
+            />
           {/if}
         </a>
       {/each}

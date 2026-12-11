@@ -1,12 +1,16 @@
 import type { NostrEvent } from "nostr-pubsub";
 
 export interface MediaModalItem {
-  kind: "image" | "video";
+  kind: "image" | "video" | "youtube" | "audio";
   url: string;
+  embedUrl?: string;
+  label?: string;
   alt?: string;
   blurhash?: string;
   width?: number;
   height?: number;
+  isHashtree?: boolean;
+  filename?: string;
   /** Optional source post event so lightbox viewers (e.g. from Media Grid) can open the thread. */
   event?: NostrEvent;
 }

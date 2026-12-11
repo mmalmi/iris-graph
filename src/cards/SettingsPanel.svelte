@@ -378,6 +378,25 @@
       <div class={SECTION_BOX}>
         <label class="px-3 py-2.5 flex items-start justify-between gap-3 cursor-pointer">
           <span class="min-w-0">
+            <span class="block text-xs font-medium text-slate-100">Hashtree Nostr index</span>
+            <span class="block mt-0.5 text-[11px] text-slate-400">
+              Query signed Hashtree event archive over Blossom (works even with no relays connected).
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            data-testid="settings-hashtree-index-toggle"
+            checked={$appSettings.useHashtreeIndex}
+            onchange={(e) =>
+              settingsStore.update({
+                useHashtreeIndex: (e.currentTarget as HTMLInputElement).checked,
+              })}
+            class="mt-0.5 h-4 w-4 accent-violet-500 cursor-pointer shrink-0"
+          />
+        </label>
+
+        <label class="px-3 py-2.5 flex items-start justify-between gap-3 cursor-pointer">
+          <span class="min-w-0">
             <span class="flex items-center gap-1.5 text-xs font-medium text-slate-100">
               <span
                 aria-hidden="true"

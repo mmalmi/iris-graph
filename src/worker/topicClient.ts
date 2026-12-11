@@ -66,10 +66,15 @@ class TopicWorkerClient {
   private syncRelays(): void {
     if (!this.worker) return;
     const relays = settingsStore.getActiveRelays();
-    const key = relays.join(",");
+    const useHashtreeIndex = settingsStore.getState().useHashtreeIndex;
+    const key = `${useHashtreeIndex ? 1 : 0}|${relays.join(",")}`;
     if (key === this.lastRelaysKey) return;
     this.lastRelaysKey = key;
-    this.worker.postMessage({ type: "setRelays", relays } satisfies TopicWorkerIn);
+    this.worker.postMessage({
+      type: "setRelays",
+      relays,
+      useHashtreeIndex,
+    } satisfies TopicWorkerIn);
   }
 
   private handleMessage(msg: TopicWorkerOut): void {
@@ -103,7 +108,9 @@ class TopicWorkerClient {
   }
 
   createSession(options: SessionHandlers & { updateIntervalMs?: number }): ClusterTopicLabelSession {
-    const w = this.ensureWorker();
+    const noRelaysHashtree =
+      settingsStore.getActiveRelays().length === 0 && settingsStore.getState().useHashtreeIndex;
+    const w = noRelaysHashtree ? null : this.ensureWorker();
     if (!w) {
       return createClusterTopicLabelSession(options);
     }
@@ -143,7 +150,9 @@ class TopicWorkerClient {
       timeoutMs?: number;
     }
   ): () => void {
-    const w = this.ensureWorker();
+    const noRelaysHashtree =
+      settingsStore.getActiveRelays().length === 0 && settingsStore.getState().useHashtreeIndex;
+    const w = noRelaysHashtree ? null : this.ensureWorker();
     if (!w) {
       return startTopicGraphSearch(rawTag, pubKeyToIndex, options);
     }

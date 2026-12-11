@@ -16,9 +16,9 @@
   import type { MediaModalItem } from "../utils/mediaModal";
   import type { PostAuthorMeta } from "../utils/noteEngagementCache";
   import {
-    extractImetaMedia,
     formatRelativeNoteTime,
-    mergeNoteMedia,
+    getEventMedia,
+    getSensitiveMediaWarning,
     parseNoteContent,
     type EngagementNostrEvent,
   } from "../utils/noteParser";
@@ -27,15 +27,23 @@
   interface Props {
     event: EngagementNostrEvent;
     author?: PostAuthorMeta;
+    active?: boolean;
     onOpenMedia?: (items: MediaModalItem[], index: number) => void;
     onOpenThread?: (event: NostrEvent) => void;
   }
 
-  let { event, author = undefined, onOpenMedia = undefined, onOpenThread = undefined }: Props =
-    $props();
+  let {
+    event,
+    author = undefined,
+    active = true,
+    onOpenMedia = undefined,
+    onOpenThread = undefined,
+  }: Props = $props();
 
   const parsed = $derived(parseNoteContent(event.content, event.tags));
-  const replyMedia = $derived(mergeNoteMedia(parsed.media, extractImetaMedia(event.tags)));
+  const replyMedia = $derived(getEventMedia(event));
+  const sensitiveWarning = $derived(getSensitiveMediaWarning(event));
+  const quoteTrail = $derived([event.id.toLowerCase()]);
   const threadPath = $derived(encodeThreadRoutePath(event));
   const timeLabel = $derived(formatRelativeNoteTime(event.created_at));
   const authorPubKey = $derived(event.pubkey.toLowerCase());
@@ -110,14 +118,25 @@
     <div
       class="text-[11.5px] leading-[17px] text-slate-200/90 whitespace-pre-wrap break-words [overflow-wrap:anywhere] pl-6"
     >
-      <NoteRichSegments segments={parsed.segments} compact={true} />
+      <NoteRichSegments
+        segments={parsed.segments}
+        compact={true}
+        showNoteEmbeds={true}
+        {active}
+        {quoteTrail}
+        {onOpenMedia}
+        {onOpenThread}
+      />
     </div>
   {/if}
 
   <NoteMediaGrid
     media={replyMedia}
+    {active}
     {onOpenMedia}
     compact={true}
+    {sensitiveWarning}
+    eventId={event.id}
     className="pl-6"
     imageTestId="reply-media-image"
     videoExpandTestId="reply-media-video-expand"

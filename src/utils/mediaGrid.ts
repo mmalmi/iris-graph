@@ -70,13 +70,29 @@ export function saveStoredFeedViewMode(scope: string, mode: FeedViewMode): void 
   }
 }
 
-/** Prefer an image over a video as the square tile thumbnail when a post mixes both. */
+const GRID_MEDIA_PRIORITY: Record<NoteMedia["kind"], number> = {
+  image: 0,
+  video: 1,
+  youtube: 2,
+  audio: 3,
+  file: 4,
+};
+
+/** Prefer visual media (image > video > youtube > audio) for square grid tiles. */
 export function selectPrimaryNoteMedia(media: readonly NoteMedia[]): NoteMedia | null {
-  if (media.length === 0) return null;
+  let best: NoteMedia | null = null;
+  let bestRank = Number.POSITIVE_INFINITY;
   for (let i = 0; i < media.length; i++) {
-    if (media[i]!.kind === "image") return media[i]!;
+    const candidate = media[i]!;
+    if (candidate.kind === "file") continue;
+    const rank = GRID_MEDIA_PRIORITY[candidate.kind];
+    if (rank < bestRank) {
+      best = candidate;
+      bestRank = rank;
+      if (rank === 0) return best;
+    }
   }
-  return media[0]!;
+  return best;
 }
 
 /**
@@ -92,7 +108,7 @@ export function projectMediaGridTiles(
     const item = items[i]!;
     const eid = item.event.id.toLowerCase();
     if (seenEventIds.has(eid)) continue;
-    const media = getEventMedia(item.event);
+    const media = getEventMedia(item.event).filter((m) => m.kind !== "file");
     const primary = selectPrimaryNoteMedia(media);
     if (!primary) continue;
     seenEventIds.add(eid);
@@ -108,7 +124,7 @@ export function projectMediaGridTiles(
 
 /**
  * Build a flattened lightbox carousel snapshot for all loaded grid tiles so swiping
- * or arrow keys browse cleanly across photos/videos while preserving each item's source post.
+ * or arrow keys browse cleanly across photos/videos/embeds while preserving each item's source post.
  */
 export function buildGridLightboxPayload(
   tiles: readonly MediaGridTile[],
@@ -121,6 +137,18 @@ export function buildGridLightboxPayload(
     if (i === clickedTileIndex) startIndex = items.length;
     for (let j = 0; j < tile.media.length; j++) {
       const m = tile.media[j]!;
+      if (m.kind === "file") continue;
+      if (m.kind === "youtube") {
+        items.push({
+          kind: "youtube",
+          url: m.url,
+          embedUrl: m.embedUrl,
+          label: m.label,
+          alt: m.alt,
+          event: tile.event,
+        });
+        continue;
+      }
       items.push({
         kind: m.kind,
         url: m.url,
@@ -128,6 +156,8 @@ export function buildGridLightboxPayload(
         blurhash: m.blurhash,
         width: m.width,
         height: m.height,
+        isHashtree: m.isHashtree,
+        filename: m.filename,
         event: tile.event,
       });
     }

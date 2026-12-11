@@ -1,5 +1,10 @@
 import { encodeNote } from "@iris/nostr-content/bech32";
-import { createNoteEmbedFromImeta, formatLinkLabel as formatSharedLinkLabel } from "@iris/nostr-content/embeds";
+import {
+  createNoteEmbedFromImeta,
+  formatLinkLabel as formatSharedLinkLabel,
+  safeExternalUrl,
+  type NoteEmbed,
+} from "@iris/nostr-content/embeds";
 import {
   extractCustomEmojiMap,
   extractReactionDisplay,
@@ -14,20 +19,48 @@ export { extractCustomEmojiMap, extractReactionDisplay, type ReactionDisplay };
 export type NoteSegment =
   | { type: "text"; text: string }
   | { type: "mention"; pubkey: string; bech32: string }
-  | { type: "event-ref"; bech32: string; irisUrl: string; label: string }
+  | {
+      type: "event-ref";
+      bech32: string;
+      entityType: "note" | "nevent" | "naddr";
+      eventId?: string;
+      pubkey?: string;
+      kind?: number;
+      identifier?: string;
+      author?: string;
+      relays?: string[];
+      irisUrl: string;
+      label: string;
+    }
   | { type: "link"; url: string; label: string }
   | { type: "hashtag"; tag: string }
   | { type: "custom-emoji"; shortcode: string; url: string };
 
 export interface NoteMediaMetadata {
+  sha256?: string;
+  fallbackUrls?: string[];
   blurhash?: string;
   width?: number;
   height?: number;
   alt?: string;
+  isHashtree?: boolean;
+  filename?: string;
 }
 
 export type NoteMedia = NoteMediaMetadata &
-  ({ kind: "image"; url: string } | { kind: "video"; url: string });
+  (
+    | { kind: "image"; url: string }
+    | { kind: "video"; url: string }
+    | { kind: "audio"; url: string }
+    | { kind: "youtube"; url: string; embedUrl: string; label: string }
+    | { kind: "file"; url: string; filename: string; isHashtree: true }
+  );
+
+export interface LongformMetadata {
+  title: string;
+  summary: string | null;
+  image: string | null;
+}
 
 export interface ParsedNoteContent {
   segments: NoteSegment[];
@@ -35,8 +68,52 @@ export interface ParsedNoteContent {
 }
 
 export interface ParseNoteContentOptions {
-  /** Lift inline image/video URLs into `media` (default `true`; `false` for profile bios). */
+  /** Lift inline media/embed URLs into `media` (default `true`; `false` for profile bios). */
   liftMedia?: boolean;
+}
+
+const MAX_NOTE_MEDIA = 6;
+const LONGFORM_KINDS = new Set([30023, 30024]);
+const NSFW_HASHTAG_RE = /(?:^|[^\p{L}\p{N}_])#nsfw(?![\p{L}\p{N}_])/iu;
+
+function noteEmbedToMedia(embed: NoteEmbed): NoteMedia {
+  const meta: NoteMediaMetadata = {
+    ...(embed.sha256 ? { sha256: embed.sha256 } : {}),
+    ...(embed.fallbackUrls && embed.fallbackUrls.length > 0
+      ? { fallbackUrls: embed.fallbackUrls }
+      : {}),
+    ...(embed.blurhash ? { blurhash: embed.blurhash } : {}),
+    ...(embed.width !== undefined && embed.height !== undefined
+      ? { width: embed.width, height: embed.height }
+      : {}),
+    ...(embed.kind !== "youtube" && embed.label ? { alt: embed.label } : {}),
+    ...(embed.isHashtree ? { isHashtree: true } : {}),
+    ...(embed.filename ? { filename: embed.filename } : {}),
+  };
+
+  if (embed.kind === "youtube") {
+    return {
+      ...meta,
+      kind: "youtube",
+      url: embed.url,
+      embedUrl: embed.embedUrl,
+      label: embed.label,
+    };
+  }
+  if (embed.kind === "file") {
+    return {
+      ...meta,
+      kind: "file",
+      url: embed.url,
+      filename: embed.filename,
+      isHashtree: true,
+    };
+  }
+  return {
+    ...meta,
+    kind: embed.kind,
+    url: embed.url,
+  };
 }
 
 export function parseNoteContent(
@@ -62,7 +139,7 @@ export function parseNoteContent(
   const tokens = tokenizeNostrContent(content, {
     tags,
     allowBareReferences: false,
-    allowHashtreeAttachments: false,
+    allowHashtreeAttachments: liftMedia,
     allowCustomEmoji: true,
     allowHashtags: true,
   });
@@ -73,24 +150,26 @@ export function parseNoteContent(
     } else if (token.type === "mention") {
       segments.push({ type: "mention", pubkey: token.pubkey, bech32: token.bech32 });
     } else if (token.type === "event-ref") {
-      const normalized =
+      const irisTarget =
         token.entityType === "nevent" && token.eventId ? encodeNote(token.eventId) : token.bech32;
       segments.push({
         type: "event-ref",
-        bech32: normalized,
-        irisUrl: `https://social.iris.to/${normalized}`,
-        label: shortenNostrBech32(normalized, 10, 6),
+        bech32: token.bech32,
+        entityType: token.entityType,
+        ...(token.eventId ? { eventId: token.eventId } : {}),
+        ...(token.pubkey ? { pubkey: token.pubkey } : {}),
+        ...(token.kind !== undefined ? { kind: token.kind } : {}),
+        ...(token.identifier !== undefined ? { identifier: token.identifier } : {}),
+        ...(token.author ? { author: token.author } : {}),
+        ...(token.relays && token.relays.length > 0 ? { relays: token.relays } : {}),
+        irisUrl: `https://social.iris.to/${irisTarget}`,
+        label: shortenNostrBech32(irisTarget, 10, 6),
       });
     } else if (token.type === "url") {
-      if (
-        liftMedia &&
-        token.embed &&
-        (token.embed.kind === "image" || token.embed.kind === "video") &&
-        media.length < 4
-      ) {
+      if (liftMedia && token.embed && media.length < MAX_NOTE_MEDIA) {
         if (!seenMedia.has(token.url)) {
           seenMedia.add(token.url);
-          media.push({ kind: token.embed.kind, url: token.url });
+          media.push(noteEmbedToMedia(token.embed));
         }
       } else {
         segments.push({
@@ -152,8 +231,8 @@ export function isReplyEvent(tags: readonly string[][] | undefined): boolean {
 const HEX_64 = /^[0-9a-f]{64}$/i;
 
 /**
- * Extract image/video media URLs + NIP-92 metadata (`blurhash`, `dim`, `alt`) from `imeta` tags
- * (supports both standard multi-field and compact single-field forms).
+ * Extract media embeds + NIP-92 metadata (`blurhash`, `dim`, `alt`, `x`/sha256, `fallback`)
+ * from `imeta` tags (supports standard multi-field, compact single-field, and Hashtree attachments).
  */
 export function extractImetaMedia(tags: readonly string[][] | undefined): NoteMedia[] {
   if (!Array.isArray(tags)) return [];
@@ -161,45 +240,53 @@ export function extractImetaMedia(tags: readonly string[][] | undefined): NoteMe
   const seen = new Set<string>();
   for (const tag of tags) {
     const embed = createNoteEmbedFromImeta(tag);
-    if (!embed || (embed.kind !== "image" && embed.kind !== "video") || embed.isHashtree) continue;
-    if (!/^https?:\/\//i.test(embed.url) || seen.has(embed.url)) continue;
+    if (!embed) continue;
+    if (!embed.isHashtree && !/^https?:\/\//i.test(embed.url)) continue;
+    if (seen.has(embed.url)) continue;
     seen.add(embed.url);
-    media.push({
-      kind: embed.kind,
-      url: embed.url,
-      ...(embed.blurhash ? { blurhash: embed.blurhash } : {}),
-      ...(embed.width !== undefined && embed.height !== undefined
-        ? { width: embed.width, height: embed.height }
-        : {}),
-      ...(embed.label ? { alt: embed.label } : {}),
-    });
-    if (media.length >= 4) break;
+    media.push(noteEmbedToMedia(embed));
+    if (media.length >= MAX_NOTE_MEDIA) break;
   }
   return media;
 }
 
 export function mergeNoteMedia(primary: NoteMedia[], extra: NoteMedia[]): NoteMedia[] {
   if (extra.length === 0) return primary;
-  if (primary.length === 0) return extra.slice(0, 4);
+  if (primary.length === 0) return extra.slice(0, MAX_NOTE_MEDIA);
   const extraByUrl = new Map<string, NoteMedia>();
   for (const item of extra) {
     if (!extraByUrl.has(item.url)) extraByUrl.set(item.url, item);
   }
   const seen = new Set<string>();
-  const out: NoteMedia[] = primary.map((item) => {
+  const out: NoteMedia[] = primary.map((item): NoteMedia => {
     seen.add(item.url);
     const meta = extraByUrl.get(item.url);
     if (!meta) return item;
-    return {
-      ...item,
+    const sharedMeta = {
+      sha256: item.sha256 ?? meta.sha256,
+      fallbackUrls: item.fallbackUrls ?? meta.fallbackUrls,
       blurhash: item.blurhash ?? meta.blurhash,
       width: item.width ?? meta.width,
       height: item.height ?? meta.height,
       alt: item.alt ?? meta.alt,
     };
+    if (item.kind === "file") {
+      return {
+        ...item,
+        ...sharedMeta,
+        filename: item.filename,
+        isHashtree: true,
+      };
+    }
+    return {
+      ...item,
+      ...sharedMeta,
+      isHashtree: item.isHashtree ?? meta.isHashtree,
+      filename: item.filename ?? meta.filename,
+    };
   });
   for (const item of extra) {
-    if (out.length >= 4) break;
+    if (out.length >= MAX_NOTE_MEDIA) break;
     if (!seen.has(item.url)) {
       seen.add(item.url);
       out.push(item);
@@ -208,27 +295,85 @@ export function mergeNoteMedia(primary: NoteMedia[], extra: NoteMedia[]): NoteMe
   return out;
 }
 
+export function isLongformEvent(event: { kind?: number } | null | undefined): boolean {
+  return typeof event?.kind === "number" && LONGFORM_KINDS.has(event.kind);
+}
+
+export function getLongformMetadata(
+  event: { kind?: number; tags?: readonly string[][] } | null | undefined
+): LongformMetadata | null {
+  if (!event || !isLongformEvent(event)) return null;
+  const findTag = (name: string): string | null => {
+    if (!Array.isArray(event.tags)) return null;
+    for (const tag of event.tags) {
+      if (tag[0] === name && typeof tag[1] === "string" && tag[1].trim()) {
+        return tag[1].trim();
+      }
+    }
+    return null;
+  };
+  const title = findTag("title") || "Longform post";
+  const summary = findTag("summary");
+  const rawImage = findTag("image");
+  const image = rawImage && safeExternalUrl(rawImage) ? rawImage : null;
+  return { title, summary, image };
+}
+
+export function getSensitiveMediaWarning(
+  event: { content?: string; tags?: readonly string[][] } | null | undefined
+): string | null {
+  if (!event) return null;
+  if (Array.isArray(event.tags)) {
+    for (const tag of event.tags) {
+      if (tag[0]?.toLowerCase() === "content-warning") {
+        return tag[1]?.trim() || "Sensitive media";
+      }
+    }
+    for (const tag of event.tags) {
+      if (tag[0]?.toLowerCase() === "t" && tag[1]?.trim().toLowerCase() === "nsfw") {
+        return "Sensitive media";
+      }
+    }
+  }
+  if (typeof event.content === "string" && NSFW_HASHTAG_RE.test(event.content)) {
+    return "Sensitive media";
+  }
+  return null;
+}
+
 const eventMediaCache = new WeakMap<object, readonly NoteMedia[]>();
 
 /**
- * Extract and cache deduplicated image/video media items for a Nostr event
- * (combining lifted content URLs and NIP-92 `imeta` metadata).
+ * Extract and cache deduplicated media embeds for a Nostr event
+ * (combining lifted content URLs, YouTube, audio, Hashtree attachments, NIP-92 `imeta`
+ * metadata, and NIP-23 longform cover images).
  */
 export function getEventMedia(event: {
   content: string;
   tags?: readonly string[][];
+  kind?: number;
 }): readonly NoteMedia[] {
   const cached = eventMediaCache.get(event);
   if (cached !== undefined) return cached;
-  const media = mergeNoteMedia(
-    parseNoteContent(event.content, event.tags).media,
-    extractImetaMedia(event.tags)
-  );
+  const parsed = parseNoteContent(event.content, event.tags);
+  const longform = getLongformMetadata(event);
+  const primary: NoteMedia[] =
+    longform?.image && !parsed.media.some((m) => m.url === longform.image)
+      ? ([{ kind: "image" as const, url: longform.image, alt: longform.title }, ...parsed.media]).slice(
+          0,
+          MAX_NOTE_MEDIA
+        )
+      : parsed.media;
+  const media = mergeNoteMedia(primary, extractImetaMedia(event.tags));
   eventMediaCache.set(event, media);
   return media;
 }
 
-export function eventHasMedia(event: { content: string; tags?: readonly string[][] }): boolean {
+export function eventHasMedia(event: {
+  content: string;
+  tags?: readonly string[][];
+  kind?: number;
+}): boolean {
   return getEventMedia(event).length > 0;
 }
 

@@ -84,6 +84,7 @@ export function defaultGraphNodeLimit(env?: {
 export interface GraphAppSettings {
   relays: string[];
   disabledRelays: string[];
+  useHashtreeIndex: boolean;
   enableP2P: boolean;
   refreshProfiles: boolean;
   relayGraphUpdates: boolean;
@@ -109,6 +110,7 @@ export interface GraphAppSettings {
 export const DEFAULT_APP_SETTINGS: GraphAppSettings = {
   relays: [...DEFAULT_GRAPH_RELAYS],
   disabledRelays: [],
+  useHashtreeIndex: true,
   enableP2P: true,
   refreshProfiles: true,
   relayGraphUpdates: true,
@@ -213,6 +215,7 @@ export function normalizeAppSettings(raw: unknown): GraphAppSettings {
   return {
     relays,
     disabledRelays,
+    useHashtreeIndex: obj.useHashtreeIndex !== false,
     enableP2P: obj.enableP2P !== false,
     refreshProfiles: obj.refreshProfiles !== false,
     relayGraphUpdates: obj.relayGraphUpdates !== false,
@@ -240,6 +243,7 @@ function cloneSettings(s: GraphAppSettings): GraphAppSettings {
   return {
     relays: [...s.relays],
     disabledRelays: [...s.disabledRelays],
+    useHashtreeIndex: s.useHashtreeIndex,
     enableP2P: s.enableP2P,
     refreshProfiles: s.refreshProfiles,
     relayGraphUpdates: s.relayGraphUpdates,

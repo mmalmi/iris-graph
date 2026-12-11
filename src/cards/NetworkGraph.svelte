@@ -1737,6 +1737,8 @@
     const summary = clusterSummaryById.get(cid);
     if (!topic && !summary) return null;
     const feedSource = activeClusterFeedSource?.cid === cid ? activeClusterFeedSource : null;
+    const r = renderer;
+    const peopleRevision = `${graphDataRevision}:${clustersRevision}`;
     return {
       id: cid,
       title: topic?.label || summary?.label || `Cluster ${cid + 1}`,
@@ -1744,6 +1746,11 @@
       colorCss: summary?.colorCss ?? "#a78bfa",
       topic,
       users: resolveClusterUsers(cid, 12),
+      peopleRevision,
+      getPeoplePage: r
+        ? (offset: number, limit: number, shuffleSeed = 0) =>
+            r.getClusterPeoplePage(cid, offset, limit, shuffleSeed)
+        : undefined,
       feedAuthors: feedSource?.feedAuthors ?? [],
       authorHints: feedSource?.authorHints,
     };
@@ -1760,27 +1767,42 @@
 
     const clusterCounts = new Map<number, number>();
     const authors: TopicViewAuthor[] = [];
+    const authorHints = new Map<string, PostAuthorMeta>();
 
     if (state && d) {
       for (let i = 0; i < state.authors.length; i++) {
-        const m = state.authors[i];
+        const m = state.authors[i]!;
         const cid = r ? r.getClusterIdForNode(m.nodeIdx) : -1;
         if (cid >= 0) {
           clusterCounts.set(cid, (clusterCounts.get(cid) ?? 0) + 1);
         }
-        if (authors.length < 36) {
-          authors.push({
-            pubKey: m.pubKey,
-            nodeIdx: m.nodeIdx,
-            name: d.names[m.nodeIdx] ?? "",
-            nip05: d.nip05s[m.nodeIdx] ?? "",
-            picture: d.pictures[m.nodeIdx],
-            distance: d.distances[m.nodeIdx] ?? 1000,
-            snippet: stripSnippetUrls(m.post.content),
-            createdAt: m.post.created_at,
-            eventId: m.post.id,
-          });
-        }
+        const pk = m.pubKey.toLowerCase();
+        const name = d.names[m.nodeIdx] ?? "";
+        const nip05 = d.nip05s[m.nodeIdx] ?? "";
+        const picture = d.pictures[m.nodeIdx];
+        const distance = d.distances[m.nodeIdx] ?? 1000;
+        const mutualCount = d.mutualFriendCounts[m.nodeIdx] ?? 0;
+        const followerCount = d.followerCounts[m.nodeIdx] ?? 0;
+        authors.push({
+          pubKey: pk,
+          nodeIdx: m.nodeIdx,
+          name,
+          nip05,
+          picture,
+          distance,
+          mutualCount,
+          followerCount,
+          snippet: stripSnippetUrls(m.post.content),
+          createdAt: m.post.created_at,
+          eventId: m.post.id,
+        });
+        authorHints.set(pk, {
+          name,
+          nip05: nip05 || undefined,
+          picture,
+          distance,
+          mutualCount,
+        });
       }
     }
 
@@ -1804,6 +1826,7 @@
       totalAuthors: state?.authors.length ?? 0,
       topClusters,
       authors,
+      authorHints,
     };
   });
 

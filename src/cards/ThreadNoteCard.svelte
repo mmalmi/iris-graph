@@ -12,6 +12,7 @@
   import type { NostrEvent } from "nostr-pubsub";
   import Avatar from "../ui/Avatar.svelte";
   import DistancePill from "../ui/DistancePill.svelte";
+  import LongformHeader from "../ui/LongformHeader.svelte";
   import NoteActionsMenu from "../ui/NoteActionsMenu.svelte";
   import NoteEngagementBar from "../ui/NoteEngagementBar.svelte";
   import NoteMediaGrid from "../ui/NoteMediaGrid.svelte";
@@ -30,9 +31,9 @@
   import {
     EMPTY_NOTE_ENGAGEMENT,
     buildIrisNoteUrl,
-    extractImetaMedia,
     formatRelativeNoteTime,
-    mergeNoteMedia,
+    getEventMedia,
+    getSensitiveMediaWarning,
     parseNoteContent,
     type NoteEngagementSummary,
   } from "../utils/noteParser";
@@ -99,7 +100,9 @@
   }: Props = $props();
 
   const parsed = $derived(parseNoteContent(event.content, event.tags));
-  const media = $derived(mergeNoteMedia(parsed.media, extractImetaMedia(event.tags)));
+  const media = $derived(getEventMedia(event));
+  const sensitiveWarning = $derived(getSensitiveMediaWarning(event));
+  const quoteTrail = $derived([event.id.toLowerCase()]);
   const irisUrl = $derived(buildIrisNoteUrl(event));
   const threadPath = $derived(encodeThreadRoutePath(event));
   const authorPubKey = $derived(event.pubkey.toLowerCase());
@@ -230,6 +233,8 @@
       </div>
     </div>
 
+    <LongformHeader {event} />
+
     <!-- Content -->
     {#if parsed.segments.length > 0}
       <div
@@ -237,13 +242,27 @@
           variant === "main" ? "leading-[21px] text-slate-100" : "leading-[19px] text-slate-200/95"
         } whitespace-pre-wrap break-words [overflow-wrap:anywhere]`}
       >
-        <NoteRichSegments segments={parsed.segments} />
+        <NoteRichSegments
+          segments={parsed.segments}
+          {active}
+          showNoteEmbeds={showEmbeds}
+          {quoteTrail}
+          {onOpenMedia}
+          {onOpenThread}
+        />
       </div>
     {/if}
 
     <!-- Media -->
     {#if showEmbeds && media.length > 0}
-      <NoteMediaGrid {media} {onOpenMedia} />
+      <NoteMediaGrid
+        {media}
+        {active}
+        large={variant === "main"}
+        {sensitiveWarning}
+        eventId={event.id}
+        {onOpenMedia}
+      />
     {/if}
 
     {#if variant === "main" && fullTimeLabel}

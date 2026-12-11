@@ -1,4 +1,6 @@
 <script lang="ts" module>
+  import type { PostAuthorMeta } from "../utils/noteEngagementCache";
+
   export interface TopicViewAuthor {
     pubKey: string;
     nodeIdx: number;
@@ -6,6 +8,8 @@
     nip05: string;
     picture?: string;
     distance: number;
+    mutualCount?: number;
+    followerCount?: number;
     snippet: string;
     createdAt: number;
     eventId: string;
@@ -24,43 +28,82 @@
     totalAuthors: number;
     topClusters: TopicViewCluster[];
     authors: TopicViewAuthor[];
+    authorHints?: ReadonlyMap<string, PostAuthorMeta>;
   }
 </script>
 
 <script lang="ts">
+  import type { NostrEvent } from "nostr-pubsub";
   import { copyToClipboard } from "@iris/svelte-ui/clipboard";
-  import Avatar from "../ui/Avatar.svelte";
   import CardHeader from "../ui/CardHeader.svelte";
-  import UserName from "../ui/UserName.svelte";
-  import { clearHoveredGraphUser, setHoveredGraphUser } from "../utils/hoverHighlight";
+  import HorizontalAvatarStrip from "../ui/HorizontalAvatarStrip.svelte";
+  import MediaModal from "../ui/MediaModal.svelte";
+  import UserPostsFeed from "../ui/UserPostsFeed.svelte";
+  import ZapModal, { type ZapModalTarget } from "../ui/ZapModal.svelte";
+  import type { MediaModalItem } from "../utils/mediaModal";
   import { encodeTopicRoutePath } from "../utils/router";
-  import { graphClient } from "../worker/graphClient";
+  import { nextShuffleSeed, paginateRelationItems } from "../utils/seededShuffle";
+  import type { RelationUserItem } from "../worker/protocol";
 
   interface Props {
     tag: string;
     summary: TopicViewSummary | null;
     active?: boolean;
+    currentUser?: string;
+    signedInPubKey?: string | null;
+    canWrite?: boolean;
+    viewerFollowedSet?: ReadonlySet<string>;
+    viewerMutedSet?: ReadonlySet<string>;
+    onToggleFollow?: (targetPubKey: string, shouldFollow: boolean) => void;
+    onToggleMute?: (targetPubKey: string, shouldMute: boolean) => void;
+    onLikePost?: (
+      target: NostrEvent,
+      content?: string,
+      emojiTag?: string[]
+    ) => Promise<NostrEvent | null>;
+    onRepostPost?: (target: NostrEvent) => Promise<NostrEvent | null>;
+    onReplyPost?: (target: NostrEvent, content: string) => Promise<NostrEvent | null>;
+    onOpenThread?: (event: NostrEvent) => void;
+    onRequireSignIn?: () => void;
     onScrollEl?: (el: HTMLDivElement | null) => void;
     onBack?: () => void;
     onClose?: () => void;
     onFocusCluster?: (clusterId: number) => void;
-    onSelectAuthorPost: (item: TopicViewAuthor) => void;
+    onSelectUser?: (pubKey: string) => void;
+    onSelectAuthorPost?: (item: TopicViewAuthor) => void;
   }
 
   let {
     tag,
     summary = null,
     active = true,
+    currentUser = "",
+    signedInPubKey = null,
+    canWrite = false,
+    viewerFollowedSet = undefined,
+    viewerMutedSet = undefined,
+    onToggleFollow = undefined,
+    onToggleMute = undefined,
+    onLikePost = undefined,
+    onRepostPost = undefined,
+    onReplyPost = undefined,
+    onOpenThread = undefined,
+    onRequireSignIn = undefined,
     onScrollEl = undefined,
     onBack = undefined,
     onClose = undefined,
     onFocusCluster = undefined,
-    onSelectAuthorPost,
+    onSelectUser: _onSelectUser = undefined,
+    onSelectAuthorPost: _onSelectAuthorPost = undefined,
   }: Props = $props();
 
   let localScrollEl = $state<HTMLDivElement | null>(null);
   let linkCopied = $state(false);
   let linkCopiedTimer: ReturnType<typeof setTimeout> | null = null;
+  let shuffleSeed = $state(0);
+  let mediaModal = $state<{ items: MediaModalItem[]; index: number } | null>(null);
+  let zapTarget = $state<ZapModalTarget | null>(null);
+  let lastPaidZap = $state<{ noteId: string; amountSats: number; seq: number } | null>(null);
 
   const isTouchDevice =
     typeof window !== "undefined" &&
@@ -78,6 +121,68 @@
         }
   );
 
+  const topicPeople = $derived<RelationUserItem[]>(
+    displaySummary.authors.map((a) => ({
+      pubKey: a.pubKey,
+      name: a.name,
+      nip05: a.nip05 || undefined,
+      picture: a.picture,
+      distance: a.distance,
+      followedByFriendsCount: a.mutualCount ?? 0,
+      followerCount: a.followerCount ?? 0,
+    }))
+  );
+
+  // Key changes when the tag, shuffle seed, or initial empty->non-empty transition occurs;
+  // avoids snapping scroll back to 0 while the user is browsing as late topic matches stream in.
+  const topicPeopleResetKey = $derived(
+    `topic:${displaySummary.tag}:${topicPeople.length > 0 ? 1 : 0}:${shuffleSeed}`
+  );
+
+  const topicFeedKey = $derived(`topic:${displaySummary.tag.toLowerCase()}`);
+
+  function formatCompact(n: number): string {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1)}k`;
+    return String(n);
+  }
+
+  function handleShufflePeople() {
+    shuffleSeed = nextShuffleSeed(shuffleSeed);
+  }
+
+  function handleOpenMedia(items: MediaModalItem[], index: number) {
+    if (items.length === 0) return;
+    mediaModal = { items, index };
+  }
+
+  function handleCloseMedia() {
+    mediaModal = null;
+  }
+
+  function handleMediaIndexChange(index: number) {
+    if (mediaModal) mediaModal = { ...mediaModal, index };
+  }
+
+  function handleOpenZap(target: ZapModalTarget) {
+    zapTarget = target;
+  }
+
+  function handleCloseZap() {
+    zapTarget = null;
+  }
+
+  function handleZapPaid(amountSats: number, paidTarget: ZapModalTarget) {
+    if (paidTarget.targetEvent?.id) {
+      const noteId = paidTarget.targetEvent.id.toLowerCase();
+      lastPaidZap = {
+        noteId,
+        amountSats,
+        seq: (lastPaidZap?.seq ?? 0) + 1,
+      };
+    }
+  }
+
   $effect(() => {
     onScrollEl?.(localScrollEl);
     return () => {
@@ -88,6 +193,9 @@
   $effect(() => {
     void tag;
     linkCopied = false;
+    shuffleSeed = 0;
+    mediaModal = null;
+    zapTarget = null;
     if (linkCopiedTimer) {
       clearTimeout(linkCopiedTimer);
       linkCopiedTimer = null;
@@ -107,15 +215,6 @@
     if (!active || typeof document === "undefined") return;
     document.title = `#${tag} — Nostr Social Graph`;
   });
-
-  function formatRelativeShort(tsSec: number): string {
-    if (!tsSec) return "";
-    const diff = Math.max(0, Math.floor(Date.now() / 1000) - tsSec);
-    if (diff < 60) return "now";
-    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
-    return `${Math.floor(diff / 86400)}d`;
-  }
 
   function buildTopicShareUrl(t: string): string {
     const routePath = encodeTopicRoutePath(t);
@@ -190,9 +289,9 @@
         <div class="text-[11px] text-slate-400 leading-tight flex items-center gap-1.5">
           {#if displaySummary.loading}
             <span class="loading loading-spinner loading-xs text-amber-300"></span>
-            <span>Finding authors ({displaySummary.totalAuthors})…</span>
+            <span>Finding people ({displaySummary.totalAuthors})…</span>
           {:else}
-            <span>{displaySummary.totalAuthors} authors in graph</span>
+            <span>{formatCompact(displaySummary.totalAuthors)} people in graph</span>
           {/if}
         </div>
       </div>
@@ -234,77 +333,118 @@
     {/snippet}
   </CardHeader>
 
-  {#if displaySummary.topClusters.length > 0}
-    <div class="shrink-0 px-3.5 py-2 border-b border-white/10 flex flex-wrap gap-1.5">
-      {#each displaySummary.topClusters as cl (cl.id)}
-        <button
-          type="button"
-          onclick={() => onFocusCluster?.(cl.id)}
-          class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] text-slate-200 transition-colors cursor-pointer"
-          title={`Zoom to ${cl.label}`}
-        >
-          <span class="w-2 h-2 rounded-full shrink-0" style:background-color={cl.colorCss}></span>
-          <span class="truncate max-w-[140px]">{cl.label}</span>
-          <span class="text-slate-400 tabular-nums">{cl.count}</span>
-        </button>
-      {/each}
-    </div>
-  {/if}
-
   <div
     bind:this={localScrollEl}
     data-testid="topic-scroll-body"
-    class="flex-1 min-h-0 overflow-y-auto overscroll-contain px-2 py-1.5"
+    class="flex-1 min-h-0 overflow-y-auto overscroll-contain [overflow-anchor:auto] px-3.5 py-2.5 space-y-3"
   >
-    {#if displaySummary.authors.length === 0 && !displaySummary.loading}
-      <div class="px-2 py-5 text-center text-xs text-slate-400">
-        No recent posts matching #{displaySummary.tag} found among visible users.
+    {#if displaySummary.topClusters.length > 0}
+      <div class="flex flex-wrap gap-1.5">
+        {#each displaySummary.topClusters as cl (cl.id)}
+          <button
+            type="button"
+            onclick={() => onFocusCluster?.(cl.id)}
+            class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] text-slate-200 transition-colors cursor-pointer"
+            title={`Zoom to ${cl.label}`}
+          >
+            <span class="w-2 h-2 rounded-full shrink-0" style:background-color={cl.colorCss}></span>
+            <span class="truncate max-w-[140px]">{cl.label}</span>
+            <span class="text-slate-400 tabular-nums">{cl.count}</span>
+          </button>
+        {/each}
       </div>
-    {:else}
-      {#each displaySummary.authors as item (item.pubKey)}
-        <button
-          type="button"
-          onmouseenter={() => {
-            setHoveredGraphUser(item.pubKey);
-            graphClient.prefetchProfileCard(item.pubKey);
-          }}
-          onmouseleave={() => clearHoveredGraphUser(item.pubKey)}
-          onclick={() => {
-            clearHoveredGraphUser(item.pubKey);
-            onSelectAuthorPost(item);
-          }}
-          class="w-full flex items-start gap-2.5 px-2 py-2 rounded-xl hover:bg-white/10 transition-colors text-left cursor-pointer"
-        >
-          <Avatar
-            width={30}
-            showBadge={false}
-            pubKey={item.pubKey}
-            name={item.name}
-            nip05={item.nip05}
-            picture={item.picture}
-          />
-          <div class="min-w-0 flex-1">
-            <div class="flex items-center justify-between gap-2">
-              <UserName
-                pubKey={item.pubKey}
-                name={item.name}
-                nip05={item.nip05}
-                className="text-xs font-medium text-slate-100 truncate"
-              />
-              {#if item.createdAt > 0}
-                <span class="text-[10px] text-slate-400 shrink-0 tabular-nums">
-                  {formatRelativeShort(item.createdAt)}
-                </span>
-              {/if}
-            </div>
-            {#if item.snippet}
-              <p class="mt-0.5 text-[11px] text-slate-300/85 line-clamp-2 leading-snug break-words">
-                {item.snippet}
-              </p>
-            {/if}
-          </div>
-        </button>
-      {/each}
     {/if}
+
+    {#if topicPeople.length > 0}
+      <HorizontalAvatarStrip
+        testId="topic-people-strip"
+        totalCount={topicPeople.length}
+        resetKey={topicPeopleResetKey}
+        ready={topicPeople.length > 0}
+        {active}
+        pageSize={24}
+        avatarSize={34}
+        showNames={true}
+        stripClassName="flex items-start gap-2 overflow-x-auto overscroll-x-contain no-scrollbar py-1 px-0.5 min-h-[60px]"
+        getCachedFirstPage={() => paginateRelationItems(topicPeople, 0, 24, shuffleSeed)}
+        fetchPage={(offset, limit) =>
+          Promise.resolve(paginateRelationItems(topicPeople, offset, limit, shuffleSeed))}
+      >
+        {#snippet headerLeft()}
+          <div class="flex items-baseline gap-1.5 shrink-0">
+            <span class="text-[11px] font-medium text-slate-400">People</span>
+            <span class="text-[11px] text-slate-500 tabular-nums">
+              {formatCompact(topicPeople.length)}
+            </span>
+          </div>
+        {/snippet}
+        {#snippet headerRight()}
+          {#if topicPeople.length > 1}
+            <button
+              type="button"
+              data-testid="topic-shuffle-btn"
+              onclick={handleShufflePeople}
+              title="Shuffle people"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800/65 hover:bg-slate-700/80 border border-slate-600/50 text-[10.5px] font-medium text-slate-200 hover:text-white transition-colors cursor-pointer"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                class="w-3 h-3 opacity-85 shrink-0"
+                aria-hidden="true"
+              >
+                <path
+                  d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"
+                />
+              </svg>
+              <span>Shuffle</span>
+            </button>
+          {/if}
+        {/snippet}
+      </HorizontalAvatarStrip>
+    {:else if !displaySummary.loading}
+      <div class="py-1 text-xs text-slate-400">
+        No visible graph people matched #{displaySummary.tag} yet.
+      </div>
+    {/if}
+
+    <UserPostsFeed
+      mode="topic"
+      topicTag={displaySummary.tag}
+      feedKey={topicFeedKey}
+      authorHints={displaySummary.authorHints}
+      {active}
+      viewerPubKey={signedInPubKey ?? currentUser}
+      {signedInPubKey}
+      {canWrite}
+      {viewerFollowedSet}
+      {viewerMutedSet}
+      {onToggleFollow}
+      {onToggleMute}
+      {onLikePost}
+      {onRepostPost}
+      {onReplyPost}
+      onOpenMedia={handleOpenMedia}
+      onOpenZap={handleOpenZap}
+      {onOpenThread}
+      {lastPaidZap}
+      {onRequireSignIn}
+    />
   </div>
+
+  <MediaModal
+    open={mediaModal !== null}
+    items={mediaModal?.items ?? []}
+    index={mediaModal?.index ?? 0}
+    onClose={handleCloseMedia}
+    onIndexChange={handleMediaIndexChange}
+    {onOpenThread}
+  />
+
+  <ZapModal
+    open={zapTarget !== null}
+    target={zapTarget}
+    onClose={handleCloseZap}
+    onPaid={handleZapPaid}
+  />
 </div>

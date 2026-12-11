@@ -1,18 +1,38 @@
 <script lang="ts">
   import * as nip19 from "nostr-tools/nip19";
+  import type { NostrEvent } from "nostr-pubsub";
   import CustomEmoji from "./CustomEmoji.svelte";
+  import InlineNoteQuote from "./InlineNoteQuote.svelte";
   import UserName from "./UserName.svelte";
   import { clearHoveredGraphUser, setHoveredGraphUser } from "../utils/hoverHighlight";
+  import type { MediaModalItem } from "../utils/mediaModal";
   import type { NoteSegment } from "../utils/noteParser";
   import { encodeTopicRoutePath, routeLink, routerHref } from "../utils/router";
   import { openTopicView } from "../utils/topicFocus";
 
+  const MAX_INLINE_QUOTE_DEPTH = 2;
+
   interface Props {
     segments: readonly NoteSegment[];
     compact?: boolean;
+    active?: boolean;
+    showNoteEmbeds?: boolean;
+    quoteTrail?: readonly string[];
+    onOpenMedia?: (items: MediaModalItem[], index: number) => void;
+    onOpenThread?: (event: NostrEvent) => void;
   }
 
-  let { segments, compact = false }: Props = $props();
+  let {
+    segments,
+    compact = false,
+    active = true,
+    showNoteEmbeds = undefined,
+    quoteTrail = [],
+    onOpenMedia = undefined,
+    onOpenThread = undefined,
+  }: Props = $props();
+
+  const embedsEnabled = $derived(showNoteEmbeds ?? !compact);
 
   function encodeMentionPath(pubkey: string, fallback: string): string {
     try {
@@ -42,17 +62,37 @@
       />
     </a>
   {:else if seg.type === "event-ref"}
-    {@const isThreadRef = /^(?:note1|nevent1)/i.test(seg.bech32)}
-    {@const refClass = compact
-      ? "text-violet-300 hover:underline"
-      : "inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded-md bg-slate-800/75 border border-slate-700/70 text-[11px] text-violet-300 hover:text-violet-200 hover:border-violet-400/50 transition-colors"}
-    {#if isThreadRef}
-      {@const threadPath = `/${seg.bech32}`}
-      <a href={routerHref(threadPath)} use:routeLink={threadPath} class={refClass}>{seg.label}</a>
+    {@const refBech32 = seg.bech32.toLowerCase()}
+    {@const refEventId = seg.eventId?.toLowerCase()}
+    {@const canEmbedQuote =
+      embedsEnabled &&
+      quoteTrail.length < MAX_INLINE_QUOTE_DEPTH &&
+      !quoteTrail.includes(refBech32) &&
+      (!refEventId || !quoteTrail.includes(refEventId))}
+    {#if canEmbedQuote}
+      <InlineNoteQuote
+        bech32={seg.bech32}
+        label={seg.label}
+        irisUrl={seg.irisUrl}
+        relaysHint={seg.relays}
+        {quoteTrail}
+        {active}
+        {onOpenMedia}
+        {onOpenThread}
+      />
     {:else}
-      <a href={seg.irisUrl} target="_blank" rel="noopener noreferrer" class={refClass}>
-        {seg.label}
-      </a>
+      {@const isThreadRef = /^(?:note1|nevent1|naddr1)/i.test(seg.bech32)}
+      {@const refClass = compact
+        ? "text-violet-300 hover:underline"
+        : "inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded-md bg-slate-800/75 border border-slate-700/70 text-[11px] text-violet-300 hover:text-violet-200 hover:border-violet-400/50 transition-colors"}
+      {#if isThreadRef}
+        {@const threadPath = `/${seg.bech32}`}
+        <a href={routerHref(threadPath)} use:routeLink={threadPath} class={refClass}>{seg.label}</a>
+      {:else}
+        <a href={seg.irisUrl} target="_blank" rel="noopener noreferrer" class={refClass}>
+          {seg.label}
+        </a>
+      {/if}
     {/if}
   {:else if seg.type === "hashtag"}
     {@const topicPath = encodeTopicRoutePath(seg.tag)}

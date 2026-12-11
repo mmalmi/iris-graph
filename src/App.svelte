@@ -166,9 +166,12 @@
     if (selectedUser) return selectedUser;
     if (activeCardRoute?.kind === "thread") {
       return (
-        threadAuthorsById[activeCardRoute.eventId] ??
+        threadAuthorsById[activeCardRoute.key] ??
+        (activeCardRoute.eventId ? threadAuthorsById[activeCardRoute.eventId] : undefined) ??
         activeCardRoute.authorHint ??
-        getKnownEvent(activeCardRoute.eventId)?.pubkey?.toLowerCase() ??
+        (activeCardRoute.eventId
+          ? getKnownEvent(activeCardRoute.eventId)?.pubkey?.toLowerCase()
+          : undefined) ??
         null
       );
     }
@@ -744,7 +747,9 @@
     }
     if (activeCardRoute?.kind === "thread") {
       const fallbackAuthor =
-        threadAuthorsById[activeCardRoute.eventId] ?? activeCardRoute.authorHint;
+        threadAuthorsById[activeCardRoute.key] ??
+        (activeCardRoute.eventId ? threadAuthorsById[activeCardRoute.eventId] : undefined) ??
+        activeCardRoute.authorHint;
       if (fallbackAuthor) {
         navigate(encodeProfileRoutePath(fallbackAuthor), { replace: true });
         return;
@@ -1801,6 +1806,7 @@
             {:else if entry.kind === "thread"}
               <ThreadCard
                 eventId={entry.eventId}
+                address={entry.address}
                 authorHint={entry.authorHint}
                 relaysHint={entry.relaysHint}
                 active={isActive}
@@ -1815,7 +1821,7 @@
                 onBack={handleCardBack}
                 onClose={closePanel}
                 onOpenThread={handleOpenThread}
-                onAuthorResolved={(pk) => handleThreadAuthorResolved(entry.eventId, pk)}
+                onAuthorResolved={(pk) => handleThreadAuthorResolved(entry.key, pk)}
                 onToggleFollow={handleToggleFollow}
                 onToggleMute={handleToggleMute}
                 onLikePost={handleLikePost}
@@ -1828,10 +1834,23 @@
                 tag={entry.tag}
                 summary={topicSummariesByTag[entry.tag] ?? null}
                 active={isActive}
+                currentUser={normalizedViewAs}
+                {signedInPubKey}
+                {canWrite}
+                {viewerFollowedSet}
+                {viewerMutedSet}
+                onToggleFollow={handleToggleFollow}
+                onToggleMute={handleToggleMute}
+                onLikePost={handleLikePost}
+                onRepostPost={handleRepostPost}
+                onReplyPost={handleReplyPost}
+                onOpenThread={handleOpenThread}
+                onRequireSignIn={() => openSignInModal("create-profile")}
                 onScrollEl={getCardScrollRef(entry.key)}
                 onBack={canGoBackInCard ? handleCardBack : undefined}
                 onClose={closePanel}
                 onFocusCluster={handleFocusCluster}
+                onSelectUser={onSelect}
                 onSelectAuthorPost={handleSelectTopicAuthorPost}
               />
             {:else}

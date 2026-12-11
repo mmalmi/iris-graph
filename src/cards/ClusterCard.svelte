@@ -1,6 +1,7 @@
 <script lang="ts" module>
   import type { ClusterTopicLabel } from "../utils/clusterTopicLabeler";
   import type { PostAuthorMeta } from "../utils/noteEngagementCache";
+  import type { RelationsPage } from "../worker/protocol";
 
   export interface ClusterUserPreview {
     pubKey: string;
@@ -17,6 +18,8 @@
     colorCss: string;
     topic?: ClusterTopicLabel;
     users: ClusterUserPreview[];
+    peopleRevision?: string;
+    getPeoplePage?: (offset: number, limit: number, shuffleSeed?: number) => RelationsPage;
     feedAuthors?: string[];
     authorHints?: ReadonlyMap<string, PostAuthorMeta>;
   }
@@ -30,18 +33,15 @@
 
 <script lang="ts">
   import type { NostrEvent } from "nostr-pubsub";
-  import Avatar from "../ui/Avatar.svelte";
   import CardHeader from "../ui/CardHeader.svelte";
-  import HorizontalScrollArrows from "../ui/HorizontalScrollArrows.svelte";
+  import HorizontalAvatarStrip from "../ui/HorizontalAvatarStrip.svelte";
   import MediaModal from "../ui/MediaModal.svelte";
-  import UserName from "../ui/UserName.svelte";
   import UserPostsFeed from "../ui/UserPostsFeed.svelte";
   import ZapModal, { type ZapModalTarget } from "../ui/ZapModal.svelte";
-  import { clearHoveredGraphUser, setHoveredGraphUser } from "../utils/hoverHighlight";
-  import { horizontalWheelScroll } from "../utils/infiniteScroll";
   import type { MediaModalItem } from "../utils/mediaModal";
+  import { nextShuffleSeed, paginateRelationItems } from "../utils/seededShuffle";
   import { openTopicView } from "../utils/topicFocus";
-  import { graphClient } from "../worker/graphClient";
+  import type { RelationUserItem } from "../worker/protocol";
 
   interface Props {
     clusterId: number;
@@ -88,11 +88,11 @@
     onScrollEl = undefined,
     onBack = undefined,
     onClose = undefined,
-    onSelectUser,
+    onSelectUser: _onSelectUser,
   }: Props = $props();
 
   let localScrollEl = $state<HTMLDivElement | null>(null);
-  let coreStripEl = $state<HTMLDivElement | null>(null);
+  let shuffleSeed = $state(0);
   let mediaModal = $state<{ items: MediaModalItem[]; index: number } | null>(null);
   let zapTarget = $state<ZapModalTarget | null>(null);
   let lastPaidZap = $state<{ noteId: string; amountSats: number; seq: number } | null>(null);
@@ -167,8 +167,42 @@
     }
   }
 
+  const fallbackPeople = $derived<RelationUserItem[]>(
+    displaySummary.users.map((u) => ({
+      pubKey: u.pubKey,
+      name: u.name,
+      nip05: u.nip05 || undefined,
+      picture: u.picture,
+      distance: u.distance,
+      followedByFriendsCount: 0,
+      followerCount: 0,
+    }))
+  );
+
+  const peopleCount = $derived(
+    displaySummary.getPeoplePage
+      ? Math.max(displaySummary.size, fallbackPeople.length)
+      : fallbackPeople.length
+  );
+
+  const peopleResetKey = $derived(
+    `cluster:${clusterId}:${peopleCount > 0 ? 1 : 0}:${shuffleSeed}`
+  );
+
+  function getPeoplePageSync(offset: number, limit: number): RelationsPage {
+    if (displaySummary.getPeoplePage) {
+      return displaySummary.getPeoplePage(offset, limit, shuffleSeed);
+    }
+    return paginateRelationItems(fallbackPeople, offset, limit, shuffleSeed);
+  }
+
+  function handleShufflePeople() {
+    shuffleSeed = nextShuffleSeed(shuffleSeed);
+  }
+
   $effect(() => {
     void clusterId;
+    shuffleSeed = 0;
     mediaModal = null;
     zapTarget = null;
   });
@@ -250,51 +284,50 @@
       </div>
     {/if}
 
-    {#if displaySummary.users.length > 0}
-      <div class="flex flex-col gap-1">
-        <div class="text-[11px] font-medium text-slate-400">Core people</div>
-        <div class="hscroll-wrap relative min-w-0">
-          <div
-            bind:this={coreStripEl}
-            use:horizontalWheelScroll={true}
-            data-testid="cluster-core-people-strip"
-            class="flex items-start gap-2 overflow-x-auto overscroll-x-contain no-scrollbar py-1 px-0.5 select-none"
-          >
-            {#each displaySummary.users as u (u.pubKey)}
-              <button
-                type="button"
-                onmouseenter={() => {
-                  setHoveredGraphUser(u.pubKey);
-                  graphClient.prefetchProfileCard(u.pubKey);
-                }}
-                onmouseleave={() => clearHoveredGraphUser(u.pubKey)}
-                onclick={() => {
-                  clearHoveredGraphUser(u.pubKey);
-                  onSelectUser(u.pubKey);
-                }}
-                class="group shrink-0 w-[56px] flex flex-col items-center gap-1 rounded-xl p-1 hover:bg-white/10 transition-colors cursor-pointer"
-              >
-                <Avatar
-                  width={34}
-                  showBadge={false}
-                  showTooltip={false}
-                  pubKey={u.pubKey}
-                  name={u.name}
-                  nip05={u.nip05}
-                  picture={u.picture}
-                />
-                <UserName
-                  pubKey={u.pubKey}
-                  name={u.name}
-                  nip05={u.nip05}
-                  className="w-full text-center text-[10px] font-medium text-slate-200 group-hover:text-white truncate leading-tight"
-                />
-              </button>
-            {/each}
+    {#if peopleCount > 0}
+      <HorizontalAvatarStrip
+        testId="cluster-people-strip"
+        totalCount={peopleCount}
+        resetKey={peopleResetKey}
+        ready={peopleCount > 0}
+        {active}
+        pageSize={24}
+        avatarSize={34}
+        showNames={true}
+        stripClassName="flex items-start gap-2 overflow-x-auto overscroll-x-contain no-scrollbar py-1 px-0.5 min-h-[60px]"
+        getCachedFirstPage={() => getPeoplePageSync(0, 24)}
+        fetchPage={(offset, limit) => Promise.resolve(getPeoplePageSync(offset, limit))}
+      >
+        {#snippet headerLeft()}
+          <div class="flex items-baseline gap-1.5 shrink-0">
+            <span class="text-[11px] font-medium text-slate-400">People</span>
+            <span class="text-[11px] text-slate-500 tabular-nums">{formatCompact(peopleCount)}</span>
           </div>
-          <HorizontalScrollArrows target={coreStripEl} compact={true} />
-        </div>
-      </div>
+        {/snippet}
+        {#snippet headerRight()}
+          {#if peopleCount > 1}
+            <button
+              type="button"
+              data-testid="cluster-shuffle-btn"
+              onclick={handleShufflePeople}
+              title="Shuffle people"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800/65 hover:bg-slate-700/80 border border-slate-600/50 text-[10.5px] font-medium text-slate-200 hover:text-white transition-colors cursor-pointer"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                class="w-3 h-3 opacity-85 shrink-0"
+                aria-hidden="true"
+              >
+                <path
+                  d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"
+                />
+              </svg>
+              <span>Shuffle</span>
+            </button>
+          {/if}
+        {/snippet}
+      </HorizontalAvatarStrip>
     {:else if displaySummary.size === 0}
       <div class="py-5 text-center text-xs text-slate-400">
         Loading community details…

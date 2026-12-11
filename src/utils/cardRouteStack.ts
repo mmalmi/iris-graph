@@ -7,6 +7,12 @@ const HEX_64 = /^[0-9a-f]{64}$/i;
 export const MAX_CARD_STACK_SIZE = 6;
 const MAX_KNOWN_EVENTS = 300;
 
+export interface NostrAddressCoord {
+  kind: number;
+  pubkey: string;
+  identifier: string;
+}
+
 export type CardRoute =
   | {
       kind: "profile";
@@ -17,6 +23,7 @@ export type CardRoute =
       kind: "thread";
       key: string;
       eventId: string;
+      address?: NostrAddressCoord;
       authorHint?: string;
       relaysHint?: string[];
     }
@@ -75,6 +82,30 @@ export function decodeCardRoute(param?: string | null): CardRoute | null {
         key: `thread:${eventId}`,
         eventId,
         ...(authorHint ? { authorHint } : {}),
+        ...(relaysHint && relaysHint.length > 0 ? { relaysHint } : {}),
+      };
+    }
+    if (
+      decoded.type === "naddr" &&
+      decoded.data?.pubkey &&
+      HEX_64.test(decoded.data.pubkey) &&
+      typeof decoded.data.kind === "number" &&
+      Number.isSafeInteger(decoded.data.kind)
+    ) {
+      const pubkey = decoded.data.pubkey.toLowerCase();
+      const kind = decoded.data.kind;
+      const identifier = typeof decoded.data.identifier === "string" ? decoded.data.identifier : "";
+      const relaysHint = Array.isArray(decoded.data.relays)
+        ? decoded.data.relays.filter(
+            (r): r is string => typeof r === "string" && /^wss?:\/\//i.test(r.trim())
+          )
+        : undefined;
+      return {
+        kind: "thread",
+        key: `thread:addr:${kind}:${pubkey}:${identifier}`,
+        eventId: "",
+        address: { kind, pubkey, identifier },
+        authorHint: pubkey,
         ...(relaysHint && relaysHint.length > 0 ? { relaysHint } : {}),
       };
     }
@@ -180,7 +211,7 @@ export function shouldIgnorePostCardClick(target: EventTarget | null): boolean {
   }
   return Boolean(
     target.closest(
-      "a, button, input, textarea, select, summary, video, audio, label, [data-note-no-thread-nav]"
+      "a, button, input, textarea, select, summary, video, audio, iframe, label, [data-note-no-thread-nav]"
     )
   );
 }
@@ -194,16 +225,22 @@ export function hasActiveTextSelection(): boolean {
 }
 
 // Bounded in-memory event cache so clicking any post in a profile feed, reply list,
-// or live whisper opens its Thread view synchronously without waiting for relays.
+// embedded quote, or live whisper opens its Thread view synchronously without waiting for relays.
 const knownEventCache = new Map<string, NostrEvent>();
+const knownEventByAddress = new Map<string, NostrEvent>();
+
+function addressCoordKey(kind: number, pubkey: string, identifier: string): string {
+  return `${kind}:${pubkey.trim().toLowerCase()}:${identifier}`;
+}
 
 export function primeKnownEvent(event: NostrEvent | null | undefined): void {
   if (!event || !event.id || !HEX_64.test(event.id)) return;
   const id = event.id.toLowerCase();
+  const pubkey = event.pubkey.toLowerCase();
   const normalized: NostrEvent = {
     ...event,
     id,
-    pubkey: event.pubkey.toLowerCase(),
+    pubkey,
     tags: Array.isArray(event.tags) ? event.tags.map((t) => [...t]) : [],
   };
   if (knownEventCache.has(id)) {
@@ -213,6 +250,21 @@ export function primeKnownEvent(event: NostrEvent | null | undefined): void {
     if (oldest !== undefined) knownEventCache.delete(oldest);
   }
   knownEventCache.set(id, normalized);
+
+  if (normalized.kind >= 30000 && normalized.kind < 40000) {
+    const dTag = normalized.tags.find((t) => t[0] === "d")?.[1] ?? "";
+    const addrKey = addressCoordKey(normalized.kind, pubkey, dTag);
+    const prev = knownEventByAddress.get(addrKey);
+    if (!prev || normalized.created_at >= prev.created_at) {
+      if (knownEventByAddress.has(addrKey)) {
+        knownEventByAddress.delete(addrKey);
+      } else if (knownEventByAddress.size >= MAX_KNOWN_EVENTS) {
+        const oldest = knownEventByAddress.keys().next().value;
+        if (oldest !== undefined) knownEventByAddress.delete(oldest);
+      }
+      knownEventByAddress.set(addrKey, normalized);
+    }
+  }
 }
 
 export function primeKnownEvents(events: readonly NostrEvent[]): void {
@@ -229,6 +281,20 @@ export function getKnownEvent(eventId: string): NostrEvent | null {
   return found;
 }
 
+export function getKnownEventByAddress(
+  kind: number,
+  pubkey: string,
+  identifier: string
+): NostrEvent | null {
+  const key = addressCoordKey(kind, pubkey, identifier);
+  const found = knownEventByAddress.get(key);
+  if (!found) return null;
+  knownEventByAddress.delete(key);
+  knownEventByAddress.set(key, found);
+  return found;
+}
+
 export function clearKnownEvents(): void {
   knownEventCache.clear();
+  knownEventByAddress.clear();
 }

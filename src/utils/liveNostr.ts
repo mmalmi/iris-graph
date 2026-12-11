@@ -1,6 +1,9 @@
-import type { NostrEvent, NostrRuntime, RuntimeSubscription } from "nostr-pubsub";
+import type { NostrEvent, NostrRuntime, RuntimeSource, RuntimeSubscription } from "nostr-pubsub";
+import type { ManagedHashtreeIndexSource } from "./hashtreeIndexSource";
 import type { NostrListEvent, ProfileEntry } from "../worker/protocol";
 import { DEFAULT_GRAPH_RELAYS, settingsStore } from "./settings";
+
+const HASHTREE_INDEX_SOURCE_ID = "hashtree-index";
 
 export const LIVE_USER_RELAYS = DEFAULT_GRAPH_RELAYS;
 
@@ -121,17 +124,106 @@ export function parseKind0Lightning(content: string): LightningProfileInfo | nul
 }
 let batchFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let sharedRuntime: NostrRuntime | null = null;
+let sharedHashtreeSource: ManagedHashtreeIndexSource | null = null;
+let sharedHashtreePromise: Promise<void> | null = null;
 let sharedRelaysKey = "";
 let activeSharedSubs = 0;
 let idleCloseTimer: ReturnType<typeof setTimeout> | null = null;
 let runtimeGeneration = 0;
 
-settingsStore.subscribe(() => {
-  const nextKey = settingsStore.getActiveRelays().join(",");
-  if (sharedRuntime && nextKey !== sharedRelaysKey) {
-    sharedRelaysKey = nextKey;
-    sharedRuntime.setRelays(settingsStore.getActiveRelays());
+let defaultRelaysOverride: string[] | null = null;
+let defaultHashtreeIndexOverride: boolean | null = null;
+
+export type HashtreeIndexModuleLoader = () => Promise<typeof import("./hashtreeIndexSource")>;
+let hashtreeIndexLoader: HashtreeIndexModuleLoader | null = null;
+
+/**
+ * Register the lazy loader for `./hashtreeIndexSource` from the main-thread entry (`main.ts`)
+ * so shared worker bundles (`topicWorker`) do not emit a duplicate copy of `@hashtree/*`.
+ */
+export function registerHashtreeIndexLoader(loader: HashtreeIndexModuleLoader | null): void {
+  hashtreeIndexLoader = loader;
+}
+
+function isHashtreeIndexEnabled(override?: boolean): boolean {
+  return override ?? defaultHashtreeIndexOverride ?? settingsStore.getState().useHashtreeIndex;
+}
+
+function getEffectiveDefaultRelays(): string[] {
+  return defaultRelaysOverride ?? settingsStore.getActiveRelays();
+}
+
+function canQueryAnySource(options?: {
+  relays?: readonly string[];
+  websocketImplementation?: typeof WebSocket;
+  useHashtreeIndex?: boolean;
+  sources?: readonly RuntimeSource[];
+}): boolean {
+  if (options?.sources && options.sources.length > 0) return true;
+  const relays = options?.relays ?? getEffectiveDefaultRelays();
+  if ((typeof WebSocket !== "undefined" || Boolean(options?.websocketImplementation)) && relays.length > 0) {
+    return true;
   }
+  if (
+    !options?.websocketImplementation &&
+    isHashtreeIndexEnabled(options?.useHashtreeIndex) &&
+    typeof fetch === "function"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function syncSharedHashtreeSource(
+  runtime: NostrRuntime,
+  enabled: boolean,
+  gen: number
+): Promise<void> {
+  if (!enabled) {
+    runtime.removeSource(HASHTREE_INDEX_SOURCE_ID);
+    const prev = sharedHashtreeSource;
+    sharedHashtreeSource = null;
+    prev?.close();
+    return;
+  }
+  if (sharedHashtreeSource) return;
+  if (sharedHashtreePromise) {
+    await sharedHashtreePromise;
+    return;
+  }
+  const pending = (async () => {
+    try {
+      if (!hashtreeIndexLoader) return;
+      const { createHashtreeNostrIndexSource } = await hashtreeIndexLoader();
+      if (gen !== runtimeGeneration || sharedRuntime !== runtime || !isHashtreeIndexEnabled()) {
+        return;
+      }
+      if (!sharedHashtreeSource) {
+        const handle = createHashtreeNostrIndexSource({ runtime });
+        sharedHashtreeSource = handle;
+        runtime.addSource(handle.source);
+      }
+    } catch {
+      // Ignore transient loader failures; relays still serve reads.
+    }
+  })().finally(() => {
+    if (sharedHashtreePromise === pending) {
+      sharedHashtreePromise = null;
+    }
+  });
+  sharedHashtreePromise = pending;
+  await pending;
+}
+
+settingsStore.subscribe(() => {
+  if (!sharedRuntime) return;
+  const activeRelays = getEffectiveDefaultRelays();
+  const nextKey = activeRelays.join(",");
+  if (nextKey !== sharedRelaysKey) {
+    sharedRelaysKey = nextKey;
+    sharedRuntime.setRelays(activeRelays);
+  }
+  void syncSharedHashtreeSource(sharedRuntime, isHashtreeIndexEnabled(), runtimeGeneration);
 });
 
 export function parseKind0Profile(pubKey: string, content: string): ProfileEntry | null {
@@ -174,22 +266,48 @@ export function parseKind0Profile(pubKey: string, content: string): ProfileEntry
   }
 }
 
-let defaultRelaysOverride: string[] | null = null;
-
 /**
  * Override the default relay list used by the shared NostrRuntime pool (used inside Web Workers
  * where `localStorage` is unavailable so the main thread can push configured relays once).
  */
 export function setDefaultLiveRelays(relays: readonly string[] | null): void {
-  defaultRelaysOverride = relays && relays.length > 0 ? [...relays] : null;
+  defaultRelaysOverride = relays !== null ? [...relays] : null;
   if (sharedRuntime) {
-    const activeRelays = defaultRelaysOverride ?? settingsStore.getActiveRelays();
+    const activeRelays = getEffectiveDefaultRelays();
     const nextKey = activeRelays.join(",");
     if (sharedRelaysKey !== nextKey) {
       sharedRelaysKey = nextKey;
       sharedRuntime.setRelays(activeRelays);
     }
   }
+}
+
+/**
+ * Override whether the Hashtree Nostr index source is enabled on the shared runtime
+ * (used inside Web Workers or tests).
+ */
+export function setDefaultHashtreeIndexEnabled(enabled: boolean | null): void {
+  defaultHashtreeIndexOverride = enabled;
+  if (sharedRuntime) {
+    void syncSharedHashtreeSource(sharedRuntime, isHashtreeIndexEnabled(), runtimeGeneration);
+  }
+}
+
+/**
+ * Feed a verified signed kind-30064 `nostr-event-index` root event discovered via
+ * FIPS P2P or live streams into the Hashtree index root cache.
+ */
+export function ingestHashtreeIndexRootEvent(event: NostrEvent): void {
+  if (sharedHashtreeSource) {
+    sharedHashtreeSource.ingestRootEvent(event);
+    return;
+  }
+  if (!hashtreeIndexLoader) return;
+  void hashtreeIndexLoader()
+    .then((mod) => {
+      mod.ingestSharedHashtreeIndexRootEvent(event);
+    })
+    .catch(() => {});
 }
 
 export async function closeLiveUserFetcher(): Promise<void> {
@@ -205,6 +323,10 @@ export async function closeLiveUserFetcher(): Promise<void> {
     clearTimeout(idleCloseTimer);
     idleCloseTimer = null;
   }
+  const ht = sharedHashtreeSource;
+  sharedHashtreeSource = null;
+  sharedHashtreePromise = null;
+  ht?.close();
   const rt = sharedRuntime;
   sharedRuntime = null;
   if (rt) {
@@ -233,6 +355,8 @@ export function fetchUserLightningInfo(
   pubKey: string,
   options?: {
     relays?: readonly string[];
+    sources?: RuntimeSource[];
+    useHashtreeIndex?: boolean;
     timeoutMs?: number;
     websocketImplementation?: typeof WebSocket;
     force?: boolean;
@@ -248,7 +372,7 @@ export function fetchUserLightningInfo(
       return { promise: Promise.resolve(cached), cancel: () => {} };
     }
   }
-  if (typeof WebSocket === "undefined" && !options?.websocketImplementation) {
+  if (!canQueryAnySource(options)) {
     return { promise: Promise.resolve(null), cancel: () => {} };
   }
 
@@ -280,9 +404,16 @@ export function fetchUserLightningInfo(
     resolvePromise = resolve;
     void (async () => {
       try {
-        const timeoutMs = options?.timeoutMs ?? 3_500;
+        const noRelaysHashtree =
+          (options?.relays ?? getEffectiveDefaultRelays()).length === 0 &&
+          (isHashtreeIndexEnabled(options?.useHashtreeIndex) ||
+            Boolean(options?.sources && options.sources.length > 0));
+        const baseTimeout = options?.timeoutMs ?? 3_500;
+        const timeoutMs = noRelaysHashtree ? Math.max(baseTimeout, 5_500) : baseTimeout;
         const { runtime, release } = await acquireLiveRuntime({
           relays: options?.relays,
+          sources: options?.sources,
+          useHashtreeIndex: options?.useHashtreeIndex,
           timeoutMs,
           websocketImplementation: options?.websocketImplementation,
         });
@@ -330,22 +461,48 @@ async function acquireLiveRuntime(options?: {
   relays?: readonly string[];
   timeoutMs?: number;
   websocketImplementation?: typeof WebSocket;
+  sources?: readonly RuntimeSource[];
+  useHashtreeIndex?: boolean;
 }): Promise<{ runtime: NostrRuntime; release: () => void }> {
   const { NostrRuntime: RuntimeCtor, warmupVerifier } = await import("nostr-pubsub");
   await warmupVerifier().catch(() => false);
 
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const useScoped = Boolean(options?.relays || options?.websocketImplementation);
+  const useScoped = Boolean(
+    options?.relays !== undefined ||
+      options?.websocketImplementation ||
+      (options?.sources && options.sources.length > 0)
+  );
   if (useScoped) {
+    const extraSources: RuntimeSource[] = [...(options?.sources ?? [])];
     const runtime = new RuntimeCtor({
       relays: [...(options?.relays ?? LIVE_USER_RELAYS)],
       historyTimeoutMs: timeoutMs,
       websocketImplementation: options?.websocketImplementation,
+      sources: extraSources,
       onError: () => {},
     });
+    let scopedHashtree: ManagedHashtreeIndexSource | null = null;
+    if (
+      hashtreeIndexLoader &&
+      !options?.websocketImplementation &&
+      options?.useHashtreeIndex !== false &&
+      isHashtreeIndexEnabled(options?.useHashtreeIndex) &&
+      !extraSources.some((s) => s.id === HASHTREE_INDEX_SOURCE_ID)
+    ) {
+      try {
+        const { createHashtreeNostrIndexSource } = await hashtreeIndexLoader();
+        scopedHashtree = createHashtreeNostrIndexSource({ runtime });
+        runtime.addSource(scopedHashtree.source);
+      } catch {
+        // Ignore loader failure; scoped relays still run.
+      }
+    }
     return {
       runtime,
       release: () => {
+        scopedHashtree?.close();
+        scopedHashtree = null;
         void runtime.close().catch(() => {});
       },
     };
@@ -355,7 +512,7 @@ async function acquireLiveRuntime(options?: {
     clearTimeout(idleCloseTimer);
     idleCloseTimer = null;
   }
-  const activeRelays = defaultRelaysOverride ?? settingsStore.getActiveRelays();
+  const activeRelays = getEffectiveDefaultRelays();
   const nextRelaysKey = activeRelays.join(",");
   if (!sharedRuntime) {
     sharedRelaysKey = nextRelaysKey;
@@ -371,6 +528,8 @@ async function acquireLiveRuntime(options?: {
   const runtime = sharedRuntime;
   const gen = runtimeGeneration;
   activeSharedSubs++;
+  const wantHashtree = isHashtreeIndexEnabled(options?.useHashtreeIndex);
+  await syncSharedHashtreeSource(runtime, wantHashtree, gen);
   return {
     runtime,
     release: () => {
@@ -393,7 +552,7 @@ function runProfileBatchLookup(
 ): () => void {
   const authors = Array.from(entries.keys());
   if (authors.length === 0) return () => {};
-  if (typeof WebSocket === "undefined" && !options?.websocketImplementation) {
+  if (!canQueryAnySource(options)) {
     return () => {};
   }
   if (!options?.force && !settingsStore.getState().refreshProfiles) {
@@ -540,7 +699,7 @@ export function requestMissingProfiles(
   onProfile: (profile: ProfileEntry) => void,
   options?: RequestProfilesOptions
 ): () => void {
-  if (typeof WebSocket === "undefined" && !options?.websocketImplementation) {
+  if (!canQueryAnySource(options)) {
     return () => {};
   }
   if (!options?.force && !settingsStore.getState().refreshProfiles) {
@@ -612,10 +771,7 @@ export function fetchUserLiveFromRelays(
   options?: FetchUserLiveOptions
 ): () => void {
   const pk = pubKey.toLowerCase();
-  if (
-    (!options?.force && fetchedUsers.has(pk)) ||
-    (typeof WebSocket === "undefined" && !options?.websocketImplementation)
-  ) {
+  if ((!options?.force && fetchedUsers.has(pk)) || !canQueryAnySource(options)) {
     callbacks.onDone?.();
     return () => {};
   }
@@ -762,7 +918,7 @@ function fetchLatestListEvent(
 ): Promise<NostrEvent | null> {
   const pk = pubKey.trim().toLowerCase();
   if (!HEX_64.test(pk)) return Promise.resolve(null);
-  if (typeof WebSocket === "undefined" && !options?.websocketImplementation) {
+  if (!canQueryAnySource(options)) {
     return Promise.resolve(null);
   }
 
@@ -953,6 +1109,8 @@ export interface FetchUserPostsPageOptions {
   until?: number;
   limit?: number;
   relays?: readonly string[];
+  sources?: readonly RuntimeSource[];
+  useHashtreeIndex?: boolean;
   timeoutMs?: number;
   websocketImplementation?: typeof WebSocket;
   onUpdate?: (posts: NostrEvent[]) => void;
@@ -969,10 +1127,7 @@ export function fetchAuthorsPostsPage(
   options?: FetchUserPostsPageOptions
 ): { promise: Promise<NostrEvent[]>; cancel: () => void } {
   const uniqueAuthors = normalizeFeedAuthors(pubKeys, HARD_MAX_FEED_AUTHORS);
-  if (
-    uniqueAuthors.length === 0 ||
-    (typeof WebSocket === "undefined" && !options?.websocketImplementation)
-  ) {
+  if (uniqueAuthors.length === 0 || !canQueryAnySource(options)) {
     return { promise: Promise.resolve([]), cancel: () => {} };
   }
 
@@ -1025,11 +1180,18 @@ export function fetchAuthorsPostsPage(
 
     void (async () => {
       try {
-        const timeoutMs = options?.timeoutMs ?? 3_500;
+        const noRelaysHashtree =
+          (options?.relays ?? getEffectiveDefaultRelays()).length === 0 &&
+          (isHashtreeIndexEnabled(options?.useHashtreeIndex) ||
+            Boolean(options?.sources && options.sources.length > 0));
+        const baseTimeout = options?.timeoutMs ?? 3_500;
+        const timeoutMs = noRelaysHashtree ? Math.max(baseTimeout, 6_500) : baseTimeout;
         const limit = Math.max(1, Math.min(80, options?.limit ?? 12));
         const fastSettleMin = uniqueAuthors.length > 1 ? Math.min(limit, 24) : 0;
         const { runtime, release } = await acquireLiveRuntime({
           relays: options?.relays,
+          sources: options?.sources,
+          useHashtreeIndex: options?.useHashtreeIndex,
           timeoutMs,
           websocketImplementation: options?.websocketImplementation,
         });
@@ -1117,6 +1279,8 @@ export function fetchEventsByIds(
   eventIds: readonly string[],
   options?: {
     relays?: readonly string[];
+    sources?: readonly RuntimeSource[];
+    useHashtreeIndex?: boolean;
     timeoutMs?: number;
     websocketImplementation?: typeof WebSocket;
     onUpdate?: (events: Map<string, NostrEvent>) => void;
@@ -1131,10 +1295,7 @@ export function fetchEventsByIds(
     uniqueIds.push(id);
     if (uniqueIds.length >= MAX_BATCH_EVENT_IDS) break;
   }
-  if (
-    uniqueIds.length === 0 ||
-    (typeof WebSocket === "undefined" && !options?.websocketImplementation)
-  ) {
+  if (uniqueIds.length === 0 || !canQueryAnySource(options)) {
     return { promise: Promise.resolve(new Map()), cancel: () => {} };
   }
 
@@ -1170,9 +1331,16 @@ export function fetchEventsByIds(
     resolvePromise = resolve;
     void (async () => {
       try {
-        const timeoutMs = options?.timeoutMs ?? 3_500;
+        const noRelaysHashtree =
+          (options?.relays ?? getEffectiveDefaultRelays()).length === 0 &&
+          (isHashtreeIndexEnabled(options?.useHashtreeIndex) ||
+            Boolean(options?.sources && options.sources.length > 0));
+        const baseTimeout = options?.timeoutMs ?? 3_500;
+        const timeoutMs = noRelaysHashtree ? Math.max(baseTimeout, 5_500) : baseTimeout;
         const { runtime, release } = await acquireLiveRuntime({
           relays: options?.relays,
+          sources: options?.sources,
+          useHashtreeIndex: options?.useHashtreeIndex,
           timeoutMs,
           websocketImplementation: options?.websocketImplementation,
         });
@@ -1235,6 +1403,8 @@ export function fetchEventById(
   eventId: string,
   options?: {
     relays?: readonly string[];
+    sources?: readonly RuntimeSource[];
+    useHashtreeIndex?: boolean;
     timeoutMs?: number;
     websocketImplementation?: typeof WebSocket;
   }
@@ -1245,6 +1415,128 @@ export function fetchEventById(
     promise: req.promise.then((map) => map.get(id) ?? null),
     cancel: req.cancel,
   };
+}
+
+export interface NostrEventAddress {
+  kind: number;
+  pubkey: string;
+  identifier: string;
+}
+
+/**
+ * Non-blocking lookup of a parameterized replaceable Nostr event (`naddr1...`, e.g. kind 30023
+ * longform article) across active relays and the Hashtree Nostr index.
+ */
+export function fetchEventByAddress(
+  address: NostrEventAddress,
+  options?: {
+    relays?: readonly string[];
+    sources?: readonly RuntimeSource[];
+    useHashtreeIndex?: boolean;
+    timeoutMs?: number;
+    websocketImplementation?: typeof WebSocket;
+  }
+): { promise: Promise<NostrEvent | null>; cancel: () => void } {
+  const pk = address.pubkey?.trim().toLowerCase();
+  const kind = address.kind;
+  const identifier = typeof address.identifier === "string" ? address.identifier : "";
+  if (
+    !pk ||
+    !HEX_64.test(pk) ||
+    !Number.isSafeInteger(kind) ||
+    kind < 0 ||
+    kind > 65_535 ||
+    !canQueryAnySource(options)
+  ) {
+    return { promise: Promise.resolve(null), cancel: () => {} };
+  }
+
+  let settled = false;
+  let sub: RuntimeSubscription | null = null;
+  let releaseRuntime: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let best: NostrEvent | null = null;
+  let resolvePromise: (event: NostrEvent | null) => void = () => {};
+
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const activeSub = sub;
+    sub = null;
+    activeSub?.close();
+    const release = releaseRuntime;
+    releaseRuntime = null;
+    release?.();
+    resolvePromise(best);
+  };
+
+  const promise = new Promise<NostrEvent | null>((resolve) => {
+    resolvePromise = resolve;
+    void (async () => {
+      try {
+        const noRelaysHashtree =
+          (options?.relays ?? getEffectiveDefaultRelays()).length === 0 &&
+          (isHashtreeIndexEnabled(options?.useHashtreeIndex) ||
+            Boolean(options?.sources && options.sources.length > 0));
+        const baseTimeout = options?.timeoutMs ?? 4_000;
+        const timeoutMs = noRelaysHashtree ? Math.max(baseTimeout, 5_500) : baseTimeout;
+        const { runtime, release } = await acquireLiveRuntime({
+          relays: options?.relays,
+          sources: options?.sources,
+          useHashtreeIndex: options?.useHashtreeIndex,
+          timeoutMs,
+          websocketImplementation: options?.websocketImplementation,
+        });
+        if (settled) {
+          release();
+          return;
+        }
+        releaseRuntime = release;
+        timer = setTimeout(finish, timeoutMs + 200);
+
+        const nextSub = runtime.subscribe(
+          [{ kinds: [kind], authors: [pk], "#d": [identifier], limit: 4 }],
+          {
+            onEvent: (ev: NostrEvent) => {
+              if (settled || ev.kind !== kind || ev.pubkey?.toLowerCase() !== pk) return;
+              const dVal = Array.isArray(ev.tags)
+                ? ev.tags.find((t) => t[0] === "d")?.[1] ?? ""
+                : "";
+              if (dVal !== identifier) return;
+              if (
+                !best ||
+                ev.created_at > best.created_at ||
+                (ev.created_at === best.created_at && ev.id.toLowerCase() < best.id)
+              ) {
+                best = {
+                  ...ev,
+                  id: ev.id.toLowerCase(),
+                  pubkey: pk,
+                  tags: Array.isArray(ev.tags) ? ev.tags.map((t) => [...t]) : [],
+                };
+              }
+            },
+            onEose: () => finish(),
+            onError: () => {},
+          },
+          { cache: "network-only", deadline: Date.now() + timeoutMs }
+        );
+        if (settled) {
+          nextSub.close();
+        } else {
+          sub = nextSub;
+        }
+      } catch {
+        finish();
+      }
+    })();
+  });
+
+  return { promise, cancel: finish };
 }
 
 const ENGAGEMENT_KINDS = [1, 6, 7, 16, 1111, 9735];
@@ -1275,10 +1567,7 @@ export function fetchNoteEngagementEvents(
     uniqueIds.push(id);
     if (uniqueIds.length >= MAX_ENGAGEMENT_BATCH_IDS) break;
   }
-  if (
-    uniqueIds.length === 0 ||
-    (typeof WebSocket === "undefined" && !options?.websocketImplementation)
-  ) {
+  if (uniqueIds.length === 0 || !canQueryAnySource(options)) {
     return { promise: Promise.resolve([]), cancel: () => {} };
   }
 
@@ -1400,7 +1689,7 @@ export function fetchProfileInteractionsPage(
     !HEX_64.test(profilePk) ||
     !HEX_64.test(viewerPk) ||
     profilePk === viewerPk ||
-    (typeof WebSocket === "undefined" && !options?.websocketImplementation)
+    !canQueryAnySource(options)
   ) {
     return { promise: Promise.resolve([]), cancel: () => {} };
   }
@@ -1560,10 +1849,7 @@ export function fetchAuthorSamplePosts(
       uniqueAuthors.push(pk);
     }
   }
-  if (
-    uniqueAuthors.length === 0 ||
-    (typeof WebSocket === "undefined" && !options?.websocketImplementation)
-  ) {
+  if (uniqueAuthors.length === 0 || !canQueryAnySource(options)) {
     return { promise: Promise.resolve([]), cancel: () => {} };
   }
 
@@ -1708,6 +1994,165 @@ export function fetchAuthorSamplePosts(
 }
 
 /**
+ * Fetch a paginated page of full verified Nostr events matching one or more `#t` hashtags
+ * across active relays and the Hashtree Nostr index (supports `until`, `kinds`, and `onUpdate`).
+ */
+export function fetchTopicEventsPage(
+  tags: readonly string[],
+  options?: {
+    kinds?: readonly number[];
+    until?: number;
+    limit?: number;
+    relays?: readonly string[];
+    sources?: readonly RuntimeSource[];
+    useHashtreeIndex?: boolean;
+    timeoutMs?: number;
+    websocketImplementation?: typeof WebSocket;
+    onUpdate?: (events: NostrEvent[]) => void;
+  }
+): { promise: Promise<NostrEvent[]>; cancel: () => void } {
+  const uniqueTags: string[] = [];
+  const tagSet = new Set<string>();
+  for (const raw of tags) {
+    const clean = raw.trim().replace(/^#+/, "").toLowerCase();
+    if (clean && clean.length <= 40 && !tagSet.has(clean)) {
+      tagSet.add(clean);
+      uniqueTags.push(clean);
+      if (uniqueTags.length >= 4) break;
+    }
+  }
+  if (uniqueTags.length === 0 || !canQueryAnySource(options)) {
+    return { promise: Promise.resolve([]), cancel: () => {} };
+  }
+
+  const kinds =
+    options?.kinds && options.kinds.length > 0 ? Array.from(new Set(options.kinds)) : [1];
+  const allowedKinds = new Set(kinds);
+
+  let settled = false;
+  let sub: RuntimeSubscription | null = null;
+  let releaseRuntime: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  let emitTimer: ReturnType<typeof setTimeout> | null = null;
+  const byId = new Map<string, NostrEvent>();
+
+  const sortedPosts = () =>
+    Array.from(byId.values()).sort((a, b) =>
+      b.created_at !== a.created_at ? b.created_at - a.created_at : a.id.localeCompare(b.id)
+    );
+
+  let resolvePromise: (posts: NostrEvent[]) => void = () => {};
+
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (graceTimer !== null) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+    if (emitTimer !== null) {
+      clearTimeout(emitTimer);
+      emitTimer = null;
+    }
+    const activeSub = sub;
+    sub = null;
+    activeSub?.close();
+    const release = releaseRuntime;
+    releaseRuntime = null;
+    release?.();
+    resolvePromise(sortedPosts());
+  };
+
+  const promise = new Promise<NostrEvent[]>((resolve) => {
+    resolvePromise = resolve;
+    void (async () => {
+      try {
+        const noRelaysHashtree =
+          (options?.relays ?? getEffectiveDefaultRelays()).length === 0 &&
+          (isHashtreeIndexEnabled(options?.useHashtreeIndex) ||
+            Boolean(options?.sources && options.sources.length > 0));
+        const baseTimeout = options?.timeoutMs ?? 3_500;
+        const timeoutMs = noRelaysHashtree ? Math.max(baseTimeout, 6_000) : baseTimeout;
+        const limit = Math.max(1, Math.min(100, options?.limit ?? 24));
+        const fastSettleMin = Math.min(limit, 24);
+        const { runtime, release } = await acquireLiveRuntime({
+          relays: options?.relays,
+          sources: options?.sources,
+          useHashtreeIndex: options?.useHashtreeIndex,
+          timeoutMs,
+          websocketImplementation: options?.websocketImplementation,
+        });
+        if (settled) {
+          release();
+          return;
+        }
+        releaseRuntime = release;
+        timer = setTimeout(finish, timeoutMs + 200);
+
+        const filter: {
+          kinds: number[];
+          "#t": string[];
+          limit: number;
+          until?: number;
+        } = {
+          kinds,
+          "#t": uniqueTags,
+          limit,
+        };
+        if (typeof options?.until === "number" && Number.isFinite(options.until)) {
+          filter.until = Math.floor(options.until);
+        }
+
+        const nextSub = runtime.subscribe(
+          [filter],
+          {
+            onEvent: (ev: NostrEvent) => {
+              if (settled || !allowedKinds.has(ev.kind)) return;
+              const authorPk = ev.pubkey?.toLowerCase();
+              const eid = ev.id?.toLowerCase();
+              if (!authorPk || !eid || !HEX_64.test(authorPk) || byId.has(eid)) return;
+              if (typeof filter.until === "number" && ev.created_at > filter.until) return;
+              byId.set(eid, {
+                ...ev,
+                id: eid,
+                pubkey: authorPk,
+                tags: Array.isArray(ev.tags) ? ev.tags.map((t) => [...t]) : [],
+              });
+              if (graceTimer === null && byId.size >= fastSettleMin) {
+                graceTimer = setTimeout(finish, MULTI_AUTHOR_FAST_SETTLE_GRACE_MS);
+              }
+              if (options?.onUpdate && emitTimer === null) {
+                emitTimer = setTimeout(() => {
+                  emitTimer = null;
+                  if (!settled) options.onUpdate?.(sortedPosts());
+                }, 60);
+              }
+            },
+            onEose: () => finish(),
+            onError: () => {},
+          },
+          { cache: "network-only", deadline: Date.now() + timeoutMs }
+        );
+        if (settled) {
+          nextSub.close();
+        } else {
+          sub = nextSub;
+        }
+      } catch {
+        finish();
+      }
+    })();
+  });
+
+  return { promise, cancel: finish };
+}
+
+/**
  * Fetch a single bounded batch of recent kind-1 posts matching one or more `#t` hashtags
  * over the shared relay pool (optimized for low bandwidth: 1 REQ, kind-1 only, bounded limit).
  */
@@ -1732,10 +2177,7 @@ export function fetchTopicHashtagPosts(
       if (uniqueTags.length >= 4) break;
     }
   }
-  if (
-    uniqueTags.length === 0 ||
-    (typeof WebSocket === "undefined" && !options?.websocketImplementation)
-  ) {
+  if (uniqueTags.length === 0 || !canQueryAnySource(options)) {
     return { promise: Promise.resolve([]), cancel: () => {} };
   }
 

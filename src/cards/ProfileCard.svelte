@@ -844,29 +844,6 @@
           </svg>
           <span>Center</span>
         </button>
-
-        <a
-          href={`https://social.iris.to/${npub}`}
-          data-testid="profile-open-iris-btn"
-          title="Open profile on social.iris.to"
-          class="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-full border border-slate-600/65 bg-slate-800/80 hover:bg-slate-700/90 text-xs font-semibold text-slate-100 transition-colors"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <span>Iris</span>
-          <svg
-            viewBox="0 0 20 20"
-            fill="currentColor"
-            class="w-3.5 h-3.5 shrink-0"
-            aria-hidden="true"
-          >
-            <path
-              fill-rule="evenodd"
-              d="M5.22 14.78a.75.75 0 001.06 0l7.22-7.22v5.69a.75.75 0 001.5 0v-7.5a.75.75 0 00-.75-.75h-7.5a.75.75 0 000 1.5h5.69l-7.22 7.22a.75.75 0 000 1.06z"
-              clip-rule="evenodd"
-            />
-          </svg>
-        </a>
       </div>
       {#if showFollowButton && followError}
         <div
@@ -959,6 +936,22 @@
         {/if}
       {/if}
 
+      {#if clusterBadge && onOpenCluster}
+        <button
+          type="button"
+          data-testid="profile-cluster-badge"
+          onclick={() => onOpenCluster(clusterBadge.id)}
+          title={`Open ${clusterBadge.label} community`}
+          class="inline-flex items-center gap-1.5 max-w-full min-w-0 h-[24px] px-2.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/15 hover:border-white/30 text-[11px] font-medium text-slate-200 hover:text-white transition-colors cursor-pointer"
+        >
+          <span
+            class="w-2 h-2 rounded-full shrink-0"
+            style:background-color={clusterBadge.colorCss}
+          ></span>
+          <span class="truncate">{clusterBadge.label}</span>
+        </button>
+      {/if}
+
       {#if !viewingAsSignedIn && normalizedSignedIn && cardPubKey !== normalizedSignedIn && isSignedInFollowing}
         <div
           class="px-2.5 py-0.5 rounded-full bg-sky-500/20 border border-sky-400/45 text-[11px] font-medium text-sky-200"
@@ -1009,25 +1002,7 @@
       {/if}
     </div>
 
-    {#if clusterBadge && onOpenCluster}
-      <div class="h-[24px] flex items-center min-w-0 select-none">
-        <button
-          type="button"
-          data-testid="profile-cluster-badge"
-          onclick={() => onOpenCluster(clusterBadge.id)}
-          title={`Open ${clusterBadge.label} community`}
-          class="inline-flex items-center gap-1.5 max-w-full h-[24px] px-2.5 rounded-full bg-white/5 hover:bg-white/15 border border-white/15 hover:border-white/30 text-[11px] font-medium text-slate-200 hover:text-white transition-colors cursor-pointer"
-        >
-          <span
-            class="w-2 h-2 rounded-full shrink-0"
-            style:background-color={clusterBadge.colorCss}
-          ></span>
-          <span class="truncate">{clusterBadge.label}</span>
-        </button>
-      </div>
-    {/if}
-
-    <div class="flex flex-wrap items-center gap-2 select-none">
+    <div data-testid="profile-secondary-actions" class="flex flex-wrap items-center gap-1.5 select-none">
       <button
         type="button"
         data-testid="profile-tip-btn"
@@ -1041,7 +1016,7 @@
             recipientMutualCount: displaySummary?.followedByFriendsCount,
           })}
         title="Send a Lightning tip"
-        class="inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-full glass-btn text-xs font-medium text-amber-200 hover:text-amber-100 cursor-pointer"
+        class="inline-flex items-center justify-center gap-1 px-2 py-1 rounded-full glass-btn text-xs font-medium text-amber-200 hover:text-amber-100 cursor-pointer"
       >
         <svg
           viewBox="0 0 16 17"
@@ -1057,6 +1032,28 @@
         </svg>
         <span>Tip</span>
       </button>
+      <a
+        href={`https://social.iris.to/${npub}`}
+        data-testid="profile-open-iris-btn"
+        title="Open profile on social.iris.to"
+        class="inline-flex items-center justify-center gap-1 px-2 py-1 rounded-full glass-btn text-xs font-medium text-slate-100 hover:text-white transition-colors"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        <span>Iris</span>
+        <svg
+          viewBox="0 0 20 20"
+          fill="currentColor"
+          class="w-3.5 h-3.5 opacity-80 shrink-0"
+          aria-hidden="true"
+        >
+          <path
+            fill-rule="evenodd"
+            d="M5.22 14.78a.75.75 0 001.06 0l7.22-7.22v5.69a.75.75 0 001.5 0v-7.5a.75.75 0 00-.75-.75h-7.5a.75.75 0 000 1.5h5.69l-7.22 7.22a.75.75 0 000 1.06z"
+            clip-rule="evenodd"
+          />
+        </svg>
+      </a>
       <button
         bind:this={shareTriggerEl}
         type="button"
@@ -1070,7 +1067,7 @@
         }}
         aria-expanded={canNativeShare ? shareMenuOpen : undefined}
         title={canNativeShare ? "Share profile" : `Copy link (${shareUrl})`}
-        class="inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-full glass-btn text-xs font-medium cursor-pointer"
+        class="inline-flex items-center justify-center gap-1 px-2 py-1 rounded-full glass-btn text-xs font-medium cursor-pointer"
       >
         {#if linkCopied}
           <svg
@@ -1108,7 +1105,7 @@
         type="button"
         onclick={copyNpub}
         title={`Copy ${npub}`}
-        class="inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-full glass-btn text-xs font-medium cursor-pointer"
+        class="inline-flex items-center justify-center gap-1 px-2 py-1 rounded-full glass-btn text-xs font-medium cursor-pointer"
       >
         <span class="inline-grid">
           <span class={`col-start-1 row-start-1 ${copied ? "invisible" : ""}`}>Copy ID</span>

@@ -15,6 +15,7 @@
   import type { NostrEvent } from "nostr-pubsub";
   import Avatar from "./Avatar.svelte";
   import DistancePill from "./DistancePill.svelte";
+  import LongformHeader from "./LongformHeader.svelte";
   import NoteActionsMenu from "./NoteActionsMenu.svelte";
   import NoteEngagementBar from "./NoteEngagementBar.svelte";
   import NoteMediaGrid from "./NoteMediaGrid.svelte";
@@ -35,10 +36,10 @@
   import {
     EMPTY_NOTE_ENGAGEMENT,
     buildIrisNoteUrl,
-    extractImetaMedia,
     formatRelativeNoteTime,
+    getEventMedia,
+    getSensitiveMediaWarning,
     isReplyEvent,
-    mergeNoteMedia,
     parseNoteContent,
     type NoteEngagementSummary,
   } from "../utils/noteParser";
@@ -125,7 +126,10 @@
   );
 
   const parsed = $derived(parseNoteContent(event.content, event.tags));
-  const media = $derived(mergeNoteMedia(parsed.media, extractImetaMedia(event.tags)));
+  const media = $derived(getEventMedia(event));
+  const sensitiveWarning = $derived(getSensitiveMediaWarning(event));
+  const hasEventRef = $derived(parsed.segments.some((s) => s.type === "event-ref"));
+  const quoteTrail = $derived([event.id.toLowerCase()]);
   const isReply = $derived(isReplyEvent(event.tags));
   const irisUrl = $derived(buildIrisNoteUrl(event));
   const threadPath = $derived(encodeThreadRoutePath(event));
@@ -329,14 +333,26 @@
     </div>
   </div>
 
+  <LongformHeader {event} />
+
   {#if parsed.segments.length > 0}
     <div class="flex flex-col gap-1">
       <div
         class={`leading-[19px] text-slate-200/95 whitespace-pre-wrap break-words [overflow-wrap:anywhere] ${
-          canCollapse && !expanded ? "line-clamp-5 overflow-hidden" : ""
+          canCollapse && !expanded
+            ? hasEventRef
+              ? "max-h-[260px] overflow-hidden"
+              : "line-clamp-5 overflow-hidden"
+            : ""
         }`}
       >
-        <NoteRichSegments segments={parsed.segments} />
+        <NoteRichSegments
+          segments={parsed.segments}
+          {active}
+          {quoteTrail}
+          {onOpenMedia}
+          {onOpenThread}
+        />
       </div>
       {#if canCollapse}
         <button
@@ -352,7 +368,13 @@
     </div>
   {/if}
 
-  <NoteMediaGrid {media} {onOpenMedia} />
+  <NoteMediaGrid
+    {media}
+    {active}
+    {sensitiveWarning}
+    eventId={event.id}
+    {onOpenMedia}
+  />
 
   <NoteEngagementBar
     {engagement}
@@ -417,6 +439,7 @@
             <ReplyMiniItem
               event={reply}
               author={resolveReplyAuthor?.(reply.pubkey.toLowerCase())}
+              {active}
               {onOpenMedia}
               {onOpenThread}
             />
