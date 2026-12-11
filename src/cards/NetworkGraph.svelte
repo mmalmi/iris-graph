@@ -22,9 +22,9 @@
   import UserName from "../ui/UserName.svelte";
   import { hasRealDisplayName } from "../utils/coolName";
   import {
-    startClusterTopicLabeling,
-    type ClusterSampleRequest,
+    createClusterTopicLabelSession,
     type ClusterTopicLabel,
+    type ClusterTopicLabelSession,
   } from "../utils/clusterTopicLabeler";
   import { ensureExchangeRates, isFiatCurrency } from "../utils/exchangeRates";
   import { subscribeHoveredGraphUser } from "../utils/hoverHighlight";
@@ -223,8 +223,7 @@
   let liveListFlushTimer: ReturnType<typeof setTimeout> | null = null;
   let pubKeyIndexMap: ReadonlyMap<string, number> = new Map<string, number>();
   let liveFeedSeq = 0;
-  let topicSampleReqsById = new Map<number, ClusterSampleRequest>();
-  let topicLabelCancel: (() => void) | null = null;
+  let topicLabelSession: ClusterTopicLabelSession | null = null;
   let topicLabelGeneration = 0;
   let hoverClusterHideTimer: ReturnType<typeof setTimeout> | null = null;
   let hoverCardPointerInside = false;
@@ -457,36 +456,19 @@
       },
       onRequestClusterTopics: (clusterIds) => {
         if (!untrack(() => showClusterTopics) || clusterIds.length === 0) return;
+        const session = topicLabelSession;
+        if (!session) return;
         const extraReqs = r.getClusterSampleRequestsForIds(clusterIds, 12);
         if (extraReqs.length === 0) {
           r.markClusterTopicsSettled(clusterIds);
           return;
         }
-        let added = false;
-        for (const req of extraReqs) {
-          if (!topicSampleReqsById.has(req.clusterId)) {
-            topicSampleReqsById.set(req.clusterId, req);
-            added = true;
-          }
+        const returnedSet = new Set(extraReqs.map((q) => q.clusterId));
+        const emptyIds = clusterIds.filter((cid) => !returnedSet.has(cid));
+        if (emptyIds.length > 0) {
+          r.markClusterTopicsSettled(emptyIds);
         }
-        if (!added) return;
-        const gen = ++topicLabelGeneration;
-        topicLabelCancel?.();
-        const allReqs = Array.from(topicSampleReqsById.values());
-        const sampledIds = allReqs.map((q) => q.clusterId);
-        topicLabelCancel = startClusterTopicLabeling(allReqs, {
-          onUpdate: (labels) => {
-            if (gen !== topicLabelGeneration) return;
-            r.setClusterTopicLabels(labels);
-            clusterTopicLabelsMap = new Map(labels);
-          },
-          onDone: (labels) => {
-            if (gen !== topicLabelGeneration) return;
-            r.setClusterTopicLabels(labels);
-            r.markClusterTopicsSettled(sampledIds);
-            clusterTopicLabelsMap = new Map(labels);
-          },
-        });
+        session.addClusters(extraReqs);
       },
       onFps: (val) => {
         fps = val;
@@ -694,9 +676,8 @@
     const enabled = showClusterTopics;
     const rev = clustersRevision;
     const r = renderer;
-    topicLabelCancel?.();
-    topicLabelCancel = null;
-    topicSampleReqsById.clear();
+    topicLabelSession?.cancel();
+    topicLabelSession = null;
     const gen = ++topicLabelGeneration;
     if (!enabled || rev <= 0 || !r) {
       clusterTopicLabelsMap = new Map();
@@ -707,29 +688,32 @@
     if (reqs.length === 0) {
       return;
     }
-    for (const req of reqs) {
-      topicSampleReqsById.set(req.clusterId, req);
-    }
     const initialIds = reqs.map((q) => q.clusterId);
     r.markClusterTopicsRequested(initialIds);
-    topicLabelCancel = startClusterTopicLabeling(reqs, {
+    const session = createClusterTopicLabelSession({
       onUpdate: (labels) => {
         if (gen !== topicLabelGeneration) return;
         r.setClusterTopicLabels(labels);
         clusterTopicLabelsMap = new Map(labels);
       },
+      onClustersSettled: (settledIds) => {
+        if (gen !== topicLabelGeneration) return;
+        r.markClusterTopicsSettled(settledIds);
+      },
       onDone: (labels) => {
         if (gen !== topicLabelGeneration) return;
         r.setClusterTopicLabels(labels);
-        r.markClusterTopicsSettled(initialIds);
         clusterTopicLabelsMap = new Map(labels);
       },
     });
+    topicLabelSession = session;
+    session.addClusters(reqs);
     return () => {
       topicLabelGeneration++;
-      topicLabelCancel?.();
-      topicLabelCancel = null;
-      topicSampleReqsById.clear();
+      session.cancel();
+      if (topicLabelSession === session) {
+        topicLabelSession = null;
+      }
     };
   });
 

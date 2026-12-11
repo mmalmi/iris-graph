@@ -461,4 +461,34 @@ describe("computeClusterTopicLabels", () => {
     expect(encodeTopicRoutePath("#コーヒー")).toBe("/t/%E3%82%B3%E3%83%BC%E3%83%92%E3%83%BC");
     expect(encodeTopicRoutePath("   ")).toBe("/");
   });
+
+  it("caches per-author extracted features so repeated multi-cluster recomputes stay fast and deterministic", () => {
+    const clusters: ClusterSampleRequest[] = [];
+    const postsByAuthor = new Map<string, SampledAuthorPost[]>();
+    for (let c = 0; c < 60; c++) {
+      const authors: string[] = [];
+      for (let a = 0; a < 12; a++) {
+        const pk = `perf_${c}_${a}`;
+        authors.push(pk);
+        postsByAuthor.set(pk, [
+          post(pk, `Building rust linux nostr tools with bitcoin lightning sats #topic${c}`, [`topic${c}`]),
+          post(pk, `Sharing photography and coffee notes from the garden today https://example.com/${c}/${a}`),
+          post(pk, `Podcast episode on economics privacy and self-custody hardware wallets`),
+          post(pk, `Good morning everyone, testing distributed mesh radio relays`),
+        ]);
+      }
+      clusters.push({ clusterId: c, size: 1000 - c * 10, authors });
+    }
+
+    const first = computeClusterTopicLabels(clusters, postsByAuthor);
+    const t0 = performance.now();
+    const second = computeClusterTopicLabels(clusters, postsByAuthor);
+    const elapsedMs = performance.now() - t0;
+
+    expect(second.size).toBe(first.size);
+    expect(second.get(0)?.label).toBe(first.get(0)?.label);
+    expect(second.get(59)?.label).toBe(first.get(59)?.label);
+    // Cached recompute across 60 clusters (720 authors, 2,880 posts) should complete in a few ms
+    expect(elapsedMs).toBeLessThan(60);
+  });
 });

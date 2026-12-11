@@ -1118,5 +1118,15 @@ describe("spotlight background dimming & graph stability invariants", () => {
     // layoutWorker patch must strictly pin existing nodes (pinnedMask[i] === 1) instead of drifting them
     expect(layoutWorkerSrc).toContain("if (!hasUnpinned || !msg.hasChanges || N <= 1)");
     expect(layoutWorkerSrc).not.toContain("isWarmExisting");
+
+    // 60fps Canvas2D overlay invariants: no hot per-frame ctx.shadowBlur Gaussian filter passes,
+    // lazy viewport topic scans must run debounced outside renderOverlay, and NetworkGraph must
+    // append lazy cluster requests to a persistent incremental session instead of restarting.
+    const rendererSrc = fs.readFileSync(path.join(examplesDir, "graph", "webglRenderer.ts"), "utf8");
+    expect(rendererSrc).not.toMatch(/\bctx\.shadowBlur\s*=/);
+    expect(rendererSrc).toContain("maybeScheduleViewportTopicScan(");
+    expect(rendererSrc).toContain("MAX_TOPIC_OCCLUDERS_3D");
+    expect(rendererSrc).toContain("cachedClusterMemberOffsets");
+    expect(networkGraphSrc).toContain("createClusterTopicLabelSession");
   });
 });

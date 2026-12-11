@@ -274,6 +274,11 @@ const LATIN_LANG_PROFILES: Record<
   },
 };
 
+const LATIN_LANG_ENTRIES = Object.entries(LATIN_LANG_PROFILES) as [
+  Exclude<DetectedLangCode, "ja" | "zh" | "ko" | "ru" | "ar" | "th" | "he" | "hi" | "el">,
+  (typeof LATIN_LANG_PROFILES)["en"],
+][];
+
 // Broad stopword & generic social/internet filler filter so topics stay concrete and meaningful.
 const STOPWORDS = new Set<string>([
   // English function words, contractions & generic conversational verbs/adjectives
@@ -746,7 +751,8 @@ const TOPIC_CANONICAL: Record<string, { key: string; label: string }> = {
 };
 
 export function stripPostNoise(raw: string): string {
-  return raw
+  const bounded = raw.length > 1_600 ? raw.slice(0, 1_600) : raw;
+  return bounded
     .replace(URL_RE, " ")
     .replace(NOSTR_BECH32_RE, " ")
     .replace(CASHU_OR_HEX_RE, " ")
@@ -815,10 +821,8 @@ export function detectPostLanguage(rawText: string): DetectedLangCode | null {
   let bestScore = 0;
   let secondScore = 0;
 
-  for (const [lang, profile] of Object.entries(LATIN_LANG_PROFILES) as [
-    Exclude<DetectedLangCode, "ja" | "zh" | "ko" | "ru" | "ar" | "th" | "he" | "hi" | "el">,
-    (typeof LATIN_LANG_PROFILES)["en"],
-  ][]) {
+  for (let p = 0; p < LATIN_LANG_ENTRIES.length; p++) {
+    const [lang, profile] = LATIN_LANG_ENTRIES[p];
     let score = 0;
     for (let i = 0; i < words.length; i++) {
       const w = words[i];
@@ -959,6 +963,97 @@ function extractPostTerms(
   return Array.from(out.values());
 }
 
+interface ExtractedAuthorTerm {
+  key: string;
+  label: string;
+  isCanonical: boolean;
+  isHashtag: boolean;
+  posts: number;
+}
+
+interface ExtractedAuthorFeatures {
+  len: number;
+  firstId: string;
+  lastId: string;
+  sampledPosts: number;
+  langWeights: Map<DetectedLangCode, number> | null;
+  terms: ExtractedAuthorTerm[];
+}
+
+// WeakMap keyed by immutable author post arrays so progressive multi-batch recomputations
+// extract regexes and language features ONCE per author instead of re-parsing thousands of posts.
+const authorFeaturesCache = new WeakMap<readonly SampledAuthorPost[], ExtractedAuthorFeatures>();
+
+function extractAuthorFeatures(posts: readonly SampledAuthorPost[]): ExtractedAuthorFeatures {
+  const len = Math.min(posts.length, 12);
+  const firstId = len > 0 ? `${posts[0].id}:${posts[0].content.length}` : "";
+  const lastId = len > 0 ? `${posts[len - 1].id}:${posts[len - 1].content.length}` : "";
+  const cached = authorFeaturesCache.get(posts);
+  if (cached && cached.len === len && cached.firstId === firstId && cached.lastId === lastId) {
+    return cached;
+  }
+
+  const termMap = new Map<string, ExtractedAuthorTerm>();
+  const postLangCounts = new Map<DetectedLangCode, number>();
+  let detectedCount = 0;
+  const combinedAuthorText: string[] = [];
+
+  for (let p = 0; p < len; p++) {
+    const post = posts[p];
+    if (post.content) combinedAuthorText.push(post.content);
+
+    const lang = detectPostLanguage(post.content);
+    if (lang) {
+      postLangCounts.set(lang, (postLangCounts.get(lang) ?? 0) + 1);
+      detectedCount++;
+    }
+
+    const extracted = extractPostTerms(post);
+    for (let t = 0; t < extracted.length; t++) {
+      const item = extracted[t];
+      let acc = termMap.get(item.key);
+      if (!acc) {
+        acc = {
+          key: item.key,
+          label: item.label,
+          isCanonical: item.isCanonical,
+          isHashtag: item.isHashtag,
+          posts: 0,
+        };
+        termMap.set(item.key, acc);
+      } else {
+        if (item.isHashtag) acc.isHashtag = true;
+        if (item.isCanonical) acc.isCanonical = true;
+      }
+      acc.posts++;
+    }
+  }
+
+  let langWeights: Map<DetectedLangCode, number> | null = null;
+  if (detectedCount > 0) {
+    langWeights = new Map<DetectedLangCode, number>();
+    for (const [lang, cnt] of postLangCounts) {
+      langWeights.set(lang, cnt / detectedCount);
+    }
+  } else if (combinedAuthorText.length > 0) {
+    const corpusLang = detectPostLanguage(combinedAuthorText.join(" "));
+    if (corpusLang) {
+      langWeights = new Map([[corpusLang, 1.0]]);
+    }
+  }
+
+  const features: ExtractedAuthorFeatures = {
+    len,
+    firstId,
+    lastId,
+    sampledPosts: len,
+    langWeights,
+    terms: Array.from(termMap.values()),
+  };
+  authorFeaturesCache.set(posts, features);
+  return features;
+}
+
 /**
  * Pure, deterministic TF-IDF + language auto-labeler over sampled posts grouped by cluster.
  */
@@ -998,57 +1093,31 @@ export function computeClusterTopicLabels(
       const posts = postsByAuthor.get(pk);
       if (!posts || posts.length === 0) continue;
       sampledAuthors.add(pk);
-      const capped = posts.slice(0, 12);
+      const feat = extractAuthorFeatures(posts);
+      sampledPosts += feat.sampledPosts;
 
-      const postLangCounts = new Map<DetectedLangCode, number>();
-      let detectedCount = 0;
-      const combinedAuthorText: string[] = [];
-
-      for (let p = 0; p < capped.length; p++) {
-        const post = capped[p];
-        sampledPosts++;
-        if (post.content) combinedAuthorText.push(post.content);
-
-        const lang = detectPostLanguage(post.content);
-        if (lang) {
-          postLangCounts.set(lang, (postLangCounts.get(lang) ?? 0) + 1);
-          detectedCount++;
-        }
-
-        const extracted = extractPostTerms(post);
-        for (let t = 0; t < extracted.length; t++) {
-          const item = extracted[t];
-          let acc = terms.get(item.key);
-          if (!acc) {
-            acc = {
-              label: item.label,
-              isCanonical: item.isCanonical,
-              authors: new Set<string>(),
-              hashtagAuthors: new Set<string>(),
-              posts: 0,
-            };
-            terms.set(item.key, acc);
-          }
-          acc.authors.add(pk);
-          if (item.isHashtag) acc.hashtagAuthors.add(pk);
-          if (item.isCanonical) acc.isCanonical = true;
-          acc.posts++;
-        }
+      if (feat.langWeights) {
+        authorLangWeights.set(pk, feat.langWeights);
       }
 
-      // Each author contributes total weight 1.0 to language voting (bilingual-friendly, spam-resistant).
-      if (detectedCount > 0) {
-        const weights = new Map<DetectedLangCode, number>();
-        for (const [lang, cnt] of postLangCounts) {
-          weights.set(lang, cnt / detectedCount);
+      const authorTerms = feat.terms;
+      for (let t = 0; t < authorTerms.length; t++) {
+        const item = authorTerms[t];
+        let acc = terms.get(item.key);
+        if (!acc) {
+          acc = {
+            label: item.label,
+            isCanonical: item.isCanonical,
+            authors: new Set<string>(),
+            hashtagAuthors: new Set<string>(),
+            posts: 0,
+          };
+          terms.set(item.key, acc);
         }
-        authorLangWeights.set(pk, weights);
-      } else if (combinedAuthorText.length > 0) {
-        // Fallback: concatenate short replies of this author to classify language
-        const corpusLang = detectPostLanguage(combinedAuthorText.join(" "));
-        if (corpusLang) {
-          authorLangWeights.set(pk, new Map([[corpusLang, 1.0]]));
-        }
+        acc.authors.add(pk);
+        if (item.isHashtag) acc.hashtagAuthors.add(pk);
+        if (item.isCanonical) acc.isCanonical = true;
+        acc.posts += item.posts;
       }
     }
 
@@ -1416,68 +1485,121 @@ export function getCachedAuthorPostsSnapshot(): ReadonlyMap<string, readonly Sam
   return sessionAuthorPostsCache;
 }
 
+export interface ClusterTopicLabelSession {
+  addClusters: (extraClusters: readonly ClusterSampleRequest[]) => void;
+  cancel: () => void;
+}
+
 /**
- * Sample recent kind-1 / kind-30023 posts from each cluster's top representative authors
- * using zero-starvation per-author multi-filter REQs, then derive language + TF-IDF topic labels progressively.
+ * Incremental, throttled cluster topic labeling session.
+ * Newly discovered viewport clusters (e.g., in `Clusters: ∞` mode) are appended to the active
+ * fetch queue without cancelling in-flight relay requests or recomputing features synchronously
+ * inside animation frames.
  */
-export function startClusterTopicLabeling(
-  clusters: readonly ClusterSampleRequest[],
-  options: {
-    onUpdate: (labels: Map<number, ClusterTopicLabel>, progress: { done: number; total: number }) => void;
-    onDone?: (labels: Map<number, ClusterTopicLabel>) => void;
-    relays?: readonly string[];
-    timeoutMs?: number;
-  }
-): () => void {
+export function createClusterTopicLabelSession(options: {
+  onUpdate: (labels: Map<number, ClusterTopicLabel>, progress: { done: number; total: number }) => void;
+  onClustersSettled?: (clusterIds: number[], labels: Map<number, ClusterTopicLabel>) => void;
+  onDone?: (labels: Map<number, ClusterTopicLabel>) => void;
+  relays?: readonly string[];
+  timeoutMs?: number;
+  updateIntervalMs?: number;
+}): ClusterTopicLabelSession {
   let cancelled = false;
   const activeCancels: Array<() => void> = [];
-
+  const clustersById = new Map<number, ClusterSampleRequest>();
   const postsByAuthor = new Map<string, SampledAuthorPost[]>();
-  const missingAuthors: string[] = [];
-  const missingSet = new Set<string>();
+  const queuedOrFetchedAuthors = new Set<string>();
+  const authorToPendingClusters = new Map<string, Set<number>>();
+  const pendingCountByCluster = new Map<number, number>();
+  const settledClusterIds = new Set<number>();
+  const pendingBatches: string[][] = [];
 
-  for (let i = 0; i < clusters.length; i++) {
-    for (const rawPk of clusters[i].authors) {
-      const pk = rawPk.toLowerCase();
-      const cached = sessionAuthorPostsCache.get(pk);
-      if (cached !== undefined) {
-        postsByAuthor.set(pk, cached);
-      } else if (!missingSet.has(pk)) {
-        missingSet.add(pk);
-        missingAuthors.push(pk);
+  const BATCH_SIZE = 8;
+  const MAX_CONCURRENT = 6;
+  const updateIntervalMs = Math.max(0, options.updateIntervalMs ?? 380);
+
+  let totalBatches = 0;
+  let completedBatches = 0;
+  let lastEmitMs = 0;
+  let emitTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingDirty = false;
+  let pendingSettledBuffer: number[] = [];
+
+  const flushEmit = (forceFinal = false) => {
+    if (cancelled) return;
+    if (emitTimer !== null) {
+      clearTimeout(emitTimer);
+      emitTimer = null;
+    }
+    const allClusters = Array.from(clustersById.values());
+    if (allClusters.length === 0) return;
+
+    const settledNow = pendingSettledBuffer.length > 0 ? pendingSettledBuffer.splice(0) : [];
+    const shouldCompute = pendingDirty || settledNow.length > 0 || forceFinal;
+    if (!shouldCompute) return;
+
+    pendingDirty = false;
+    lastEmitMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const labels = computeClusterTopicLabels(allClusters, postsByAuthor);
+    options.onUpdate(labels, {
+      done: Math.max(completedBatches, totalBatches === 0 ? 1 : 0),
+      total: Math.max(1, totalBatches),
+    });
+    if (settledNow.length > 0) {
+      options.onClustersSettled?.(settledNow, labels);
+    }
+    if (forceFinal) {
+      options.onDone?.(labels);
+    }
+  };
+
+  const scheduleEmit = (forceImmediate = false) => {
+    if (cancelled) return;
+    pendingDirty = true;
+    const isIdle = pendingBatches.length === 0 && activeCancels.length === 0;
+    if (isIdle && (forceImmediate || updateIntervalMs === 0)) {
+      flushEmit(true);
+      return;
+    }
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const elapsed = now - lastEmitMs;
+    const delay =
+      forceImmediate || (lastEmitMs === 0 && isIdle)
+        ? 0
+        : isIdle
+          ? Math.min(40, Math.max(0, updateIntervalMs - elapsed))
+          : elapsed >= updateIntervalMs
+            ? 0
+            : updateIntervalMs - elapsed;
+    if (emitTimer !== null) return;
+    emitTimer = setTimeout(() => {
+      emitTimer = null;
+      const idleNow = pendingBatches.length === 0 && activeCancels.length === 0;
+      flushEmit(idleNow);
+    }, delay);
+  };
+
+  const resolvePendingAuthor = (pk: string) => {
+    const cids = authorToPendingClusters.get(pk);
+    if (!cids) return;
+    authorToPendingClusters.delete(pk);
+    for (const cid of cids) {
+      const rem = (pendingCountByCluster.get(cid) ?? 1) - 1;
+      if (rem <= 0) {
+        pendingCountByCluster.delete(cid);
+        if (!settledClusterIds.has(cid)) {
+          settledClusterIds.add(cid);
+          pendingSettledBuffer.push(cid);
+        }
+      } else {
+        pendingCountByCluster.set(cid, rem);
       }
     }
-  }
-
-  // Keep batches <= 8 authors so `fetchAuthorSamplePosts` sends independent per-author filters
-  // in a single NIP-01 REQ (stays safely under max_filters=10 while eliminating author starvation).
-  const BATCH_SIZE = 8;
-  const batches: string[][] = [];
-  for (let i = 0; i < missingAuthors.length; i += BATCH_SIZE) {
-    batches.push(missingAuthors.slice(i, i + BATCH_SIZE));
-  }
-
-  if (batches.length === 0) {
-    const labels = computeClusterTopicLabels(clusters, postsByAuthor);
-    options.onUpdate(labels, { done: 1, total: 1 });
-    options.onDone?.(labels);
-    return () => {};
-  }
-
-  if (postsByAuthor.size > 0) {
-    options.onUpdate(computeClusterTopicLabels(clusters, postsByAuthor), {
-      done: 0,
-      total: batches.length,
-    });
-  }
-
-  let completed = 0;
-  const MAX_CONCURRENT = 6;
-  let nextIdx = 0;
+  };
 
   const runNext = () => {
-    while (!cancelled && nextIdx < batches.length && activeCancels.length < MAX_CONCURRENT) {
-      const batch = batches[nextIdx++];
+    while (!cancelled && pendingBatches.length > 0 && activeCancels.length < MAX_CONCURRENT) {
+      const batch = pendingBatches.shift()!;
       const req = fetchAuthorSamplePosts(batch, {
         maxPerAuthor: 8,
         relays: options.relays,
@@ -1502,27 +1624,119 @@ export function startClusterTopicLabeling(
             rememberAuthorPosts(pk, list);
           }
           postsByAuthor.set(pk, list);
+          resolvePendingAuthor(pk);
         }
 
-        completed++;
-        const labels = computeClusterTopicLabels(clusters, postsByAuthor);
-        options.onUpdate(labels, { done: completed, total: batches.length });
-
-        if (completed >= batches.length) {
-          options.onDone?.(labels);
-        } else {
+        completedBatches++;
+        if (pendingBatches.length > 0) {
           runNext();
         }
+        const isIdle = pendingBatches.length === 0 && activeCancels.length === 0;
+        scheduleEmit(isIdle);
       });
     }
   };
 
-  runNext();
+  const addClusters = (extraClusters: readonly ClusterSampleRequest[]) => {
+    if (cancelled || extraClusters.length === 0) return;
+    const newlyMissingAuthors: string[] = [];
+    let addedAnyCluster = false;
+    let hasCachedHits = false;
 
-  return () => {
-    cancelled = true;
-    for (const cancel of activeCancels.splice(0)) {
-      cancel();
+    for (let i = 0; i < extraClusters.length; i++) {
+      const rawReq = extraClusters[i];
+      if (clustersById.has(rawReq.clusterId)) continue;
+      addedAnyCluster = true;
+      clustersById.set(rawReq.clusterId, rawReq);
+
+      let missingForCluster = 0;
+      const seenClusterAuthors = new Set<string>();
+      for (let a = 0; a < rawReq.authors.length; a++) {
+        const pk = rawReq.authors[a].toLowerCase();
+        if (seenClusterAuthors.has(pk)) continue;
+        seenClusterAuthors.add(pk);
+
+        const cached = sessionAuthorPostsCache.get(pk);
+        if (cached !== undefined) {
+          postsByAuthor.set(pk, cached);
+          hasCachedHits = true;
+          continue;
+        }
+        if (postsByAuthor.has(pk)) {
+          hasCachedHits = true;
+          continue;
+        }
+
+        missingForCluster++;
+        let waiting = authorToPendingClusters.get(pk);
+        if (!waiting) {
+          waiting = new Set<number>();
+          authorToPendingClusters.set(pk, waiting);
+        }
+        waiting.add(rawReq.clusterId);
+
+        if (!queuedOrFetchedAuthors.has(pk)) {
+          queuedOrFetchedAuthors.add(pk);
+          newlyMissingAuthors.push(pk);
+        }
+      }
+
+      if (missingForCluster > 0) {
+        pendingCountByCluster.set(rawReq.clusterId, missingForCluster);
+      } else if (!settledClusterIds.has(rawReq.clusterId)) {
+        settledClusterIds.add(rawReq.clusterId);
+        pendingSettledBuffer.push(rawReq.clusterId);
+      }
+    }
+
+    if (!addedAnyCluster) return;
+
+    // Keep batches <= 8 authors so `fetchAuthorSamplePosts` sends independent per-author filters
+    // in a single NIP-01 REQ (stays safely under max_filters=10 while eliminating author starvation).
+    for (let i = 0; i < newlyMissingAuthors.length; i += BATCH_SIZE) {
+      pendingBatches.push(newlyMissingAuthors.slice(i, i + BATCH_SIZE));
+      totalBatches++;
+    }
+
+    if (pendingBatches.length > 0) {
+      runNext();
+    }
+
+    const isIdle = pendingBatches.length === 0 && activeCancels.length === 0;
+    if (isIdle || hasCachedHits || pendingSettledBuffer.length > 0) {
+      scheduleEmit(false);
     }
   };
+
+  const cancel = () => {
+    cancelled = true;
+    if (emitTimer !== null) {
+      clearTimeout(emitTimer);
+      emitTimer = null;
+    }
+    pendingBatches.length = 0;
+    for (const stop of activeCancels.splice(0)) {
+      stop();
+    }
+  };
+
+  return { addClusters, cancel };
+}
+
+/**
+ * Sample recent kind-1 / kind-30023 posts from each cluster's top representative authors
+ * using zero-starvation per-author multi-filter REQs, then derive language + TF-IDF topic labels progressively.
+ */
+export function startClusterTopicLabeling(
+  clusters: readonly ClusterSampleRequest[],
+  options: {
+    onUpdate: (labels: Map<number, ClusterTopicLabel>, progress: { done: number; total: number }) => void;
+    onDone?: (labels: Map<number, ClusterTopicLabel>) => void;
+    relays?: readonly string[];
+    timeoutMs?: number;
+  }
+): () => void {
+  const session = createClusterTopicLabelSession(options);
+  session.addClusters(clusters);
+  return session.cancel;
 }

@@ -1434,6 +1434,8 @@ function selectTopHubs(
 
 const MAX_HALO_CLUSTERS = 14;
 const MAX_INFO_CLUSTERS = 1024;
+const MAX_VISIBLE_TOPIC_BADGES = 36;
+const MAX_TOPIC_OCCLUDERS_3D = 48;
 const MAX_LIVE_TWINKLES = 200;
 const MAX_LIVE_COMETS = 140;
 const COMET_TAIL_SEGMENTS = 10;
@@ -1734,8 +1736,11 @@ export class NetworkGraphRenderer {
   private clusterTopicAnim = new Map<number, number>();
   private requestedTopicClusterIds = new Set<number>();
   private settledTopicClusterIds = new Set<number>();
-  private lastTopicRequestMs = 0;
+  private viewportTopicTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastViewportTopicCameraSig = "";
   private cachedClusterCoreScore: Float32Array | null = null;
+  private cachedClusterMemberOffsets: Int32Array | null = null;
+  private cachedClusterMembers: Uint32Array | null = null;
   private topicHighlightIndices: Set<number> | null = null;
   private showAvatars = true;
   private yaw = 0;
@@ -2184,8 +2189,14 @@ export class NetworkGraphRenderer {
     this.clusterTopicAnim.clear();
     this.requestedTopicClusterIds.clear();
     this.settledTopicClusterIds.clear();
-    this.lastTopicRequestMs = 0;
+    if (this.viewportTopicTimer !== null) {
+      clearTimeout(this.viewportTopicTimer);
+      this.viewportTopicTimer = null;
+    }
+    this.lastViewportTopicCameraSig = "";
     this.cachedClusterCoreScore = null;
+    this.cachedClusterMemberOffsets = null;
+    this.cachedClusterMembers = null;
     this.topicHighlightIndices = null;
     this.activeTwinkles = [];
     this.activeComets = [];
@@ -2711,8 +2722,14 @@ export class NetworkGraphRenderer {
     this.clusterTopicAnim.clear();
     this.requestedTopicClusterIds.clear();
     this.settledTopicClusterIds.clear();
-    this.lastTopicRequestMs = 0;
+    if (this.viewportTopicTimer !== null) {
+      clearTimeout(this.viewportTopicTimer);
+      this.viewportTopicTimer = null;
+    }
+    this.lastViewportTopicCameraSig = "";
     this.cachedClusterCoreScore = null;
+    this.cachedClusterMemberOffsets = null;
+    this.cachedClusterMembers = null;
     this.drawnClusterTopicBoxes.length = 0;
     this.hoveredClusterId = -1;
 
@@ -3007,6 +3024,7 @@ export class NetworkGraphRenderer {
     if (now - this.lastLayoutRescanMs > 900) {
       this.lastLayoutRescanMs = now;
       this.lastViewportCameraSig = "";
+      this.lastViewportTopicCameraSig = "";
     }
   }
 
@@ -3578,7 +3596,13 @@ export class NetworkGraphRenderer {
     if (!show) {
       this.requestedTopicClusterIds.clear();
       this.settledTopicClusterIds.clear();
-      this.lastTopicRequestMs = 0;
+      if (this.viewportTopicTimer !== null) {
+        clearTimeout(this.viewportTopicTimer);
+        this.viewportTopicTimer = null;
+      }
+      this.lastViewportTopicCameraSig = "";
+    } else {
+      this.lastViewportTopicCameraSig = "";
     }
     this.labelsDirty = true;
   }
@@ -3589,8 +3613,12 @@ export class NetworkGraphRenderer {
   }
 
   markClusterTopicsRequested(clusterIds: readonly number[]): void {
+    const wasEmpty = this.requestedTopicClusterIds.size === 0;
     for (let i = 0; i < clusterIds.length; i++) {
       this.requestedTopicClusterIds.add(clusterIds[i]);
+    }
+    if (wasEmpty && this.requestedTopicClusterIds.size > 0) {
+      this.lastViewportTopicCameraSig = "";
     }
   }
 
@@ -3646,7 +3674,12 @@ export class NetworkGraphRenderer {
 
   private ensureClusterCoreScores(): Float32Array | null {
     if (!this.data || this.clusterIds.length !== this.data.nodeCount) return null;
-    if (this.cachedClusterCoreScore && this.cachedClusterCoreScore.length === this.data.nodeCount) {
+    if (
+      this.cachedClusterCoreScore &&
+      this.cachedClusterCoreScore.length === this.data.nodeCount &&
+      this.cachedClusterMemberOffsets &&
+      this.cachedClusterMembers
+    ) {
       return this.cachedClusterCoreScore;
     }
     const data = this.data;
@@ -3670,7 +3703,9 @@ export class NetworkGraphRenderer {
     const followers = data.followerCounts;
     const distances = data.distances;
     const coreScore = new Float32Array(N);
+    let maxCid = Math.max(0, this.clusterCount - 1);
     for (let i = 0; i < N; i++) {
+      if (cids[i] > maxCid) maxCid = cids[i];
       const inD = inClusterDeg[i];
       const d = distances[i] ?? 4;
       const distBoost = d <= 2 ? 1.6 : d === 3 ? 1.0 : 0.55;
@@ -3682,7 +3717,33 @@ export class NetworkGraphRenderer {
         coreScore[i] = 0.0001 * Math.log1p(followers[i]) * distBoost;
       }
     }
+
+    // Build flat CSR cluster -> member index once per cluster layout so lazy viewport topic
+    // sampling only inspects members of the requested clusters instead of scanning all N nodes.
+    const numBuckets = maxCid + 1;
+    const counts = new Int32Array(numBuckets);
+    for (let i = 0; i < N; i++) {
+      if (i === data.rootIndex) continue;
+      counts[cids[i]]++;
+    }
+    const offsets = new Int32Array(numBuckets + 1);
+    let acc = 0;
+    for (let c = 0; c < numBuckets; c++) {
+      offsets[c] = acc;
+      acc += counts[c];
+    }
+    offsets[numBuckets] = acc;
+    const members = new Uint32Array(acc);
+    const cursor = offsets.slice(0, numBuckets);
+    for (let i = 0; i < N; i++) {
+      if (i === data.rootIndex) continue;
+      const c = cids[i];
+      members[cursor[c]++] = i;
+    }
+
     this.cachedClusterCoreScore = coreScore;
+    this.cachedClusterMemberOffsets = offsets;
+    this.cachedClusterMembers = members;
     return coreScore;
   }
 
@@ -3701,31 +3762,15 @@ export class NetworkGraphRenderer {
     authorsPerCluster = 12
   ): ClusterSampleRequest[] {
     const coreScore = this.ensureClusterCoreScores();
-    if (!this.data || !coreScore || clusterIds.length === 0) {
+    const offsets = this.cachedClusterMemberOffsets;
+    const members = this.cachedClusterMembers;
+    if (!this.data || !coreScore || !offsets || !members || clusterIds.length === 0) {
       return [];
     }
     const data = this.data;
-    const N = data.nodeCount;
-    const cids = this.clusterIds;
-    const targetInfos: ClusterDisplayInfo[] = [];
-    const idToSlot = new Int32Array(Math.max(this.clusterCount, MAX_INFO_CLUSTERS)).fill(-1);
-    for (let i = 0; i < clusterIds.length; i++) {
-      const cid = clusterIds[i];
-      if (cid < 0 || cid >= idToSlot.length || idToSlot[cid] >= 0) continue;
-      const info = this.clusterInfoById.get(cid);
-      if (!info) continue;
-      idToSlot[cid] = targetInfos.length;
-      targetInfos.push(info);
-    }
-    const targetCount = targetInfos.length;
-    if (targetCount === 0) return [];
-
     const followings = data.followingCounts;
     const kCap = Math.max(1, authorsPerCluster);
-
-    const primaryBySlot: number[][] = Array.from({ length: targetCount }, () => []);
-    const activeBySlot: number[][] = Array.from({ length: targetCount }, () => []);
-    const anyBySlot: number[][] = Array.from({ length: targetCount }, () => []);
+    const seenClusters = new Set<number>();
 
     const insertTopK = (arr: number[], idx: number) => {
       const sc = coreScore[idx];
@@ -3737,27 +3782,33 @@ export class NetworkGraphRenderer {
       arr[pos] = idx;
     };
 
-    for (let i = 0; i < N; i++) {
-      if (i === data.rootIndex) continue;
-      const c = cids[i];
-      if (c >= idToSlot.length) continue;
-      const slot = idToSlot[c];
-      if (slot < 0) continue;
-      const active = followings[i] > 0;
-      const rawName = data.names[i]?.trim() ?? "";
-      const isDeletedName = /^deleted\b/i.test(rawName);
-      if (active && !isDeletedName && hasRealDisplayName(data.names[i], data.nip05s[i])) {
-        insertTopK(primaryBySlot[slot], i);
-      } else if (active && !isDeletedName) {
-        insertTopK(activeBySlot[slot], i);
-      } else {
-        insertTopK(anyBySlot[slot], i);
-      }
-    }
-
     const out: ClusterSampleRequest[] = [];
-    for (let s = 0; s < targetCount; s++) {
-      const info = targetInfos[s];
+    for (let cIdx = 0; cIdx < clusterIds.length; cIdx++) {
+      const cid = clusterIds[cIdx];
+      if (cid < 0 || cid + 1 >= offsets.length || seenClusters.has(cid)) continue;
+      seenClusters.add(cid);
+      const info = this.clusterInfoById.get(cid);
+      if (!info) continue;
+
+      const primary: number[] = [];
+      const activeList: number[] = [];
+      const anyList: number[] = [];
+      const start = offsets[cid];
+      const end = offsets[cid + 1];
+      for (let k = start; k < end; k++) {
+        const i = members[k];
+        const active = followings[i] > 0;
+        const rawName = data.names[i]?.trim() ?? "";
+        const isDeletedName = /^deleted\b/i.test(rawName);
+        if (active && !isDeletedName && hasRealDisplayName(data.names[i], data.nip05s[i])) {
+          insertTopK(primary, i);
+        } else if (active && !isDeletedName) {
+          insertTopK(activeList, i);
+        } else {
+          insertTopK(anyList, i);
+        }
+      }
+
       const authors: string[] = [];
       const seen = new Set<string>();
       const appendFrom = (list: number[]) => {
@@ -3769,9 +3820,9 @@ export class NetworkGraphRenderer {
           }
         }
       };
-      appendFrom(primaryBySlot[s]);
-      appendFrom(activeBySlot[s]);
-      appendFrom(anyBySlot[s]);
+      appendFrom(primary);
+      appendFrom(activeList);
+      appendFrom(anyList);
       if (authors.length > 0) {
         out.push({ clusterId: info.id, size: info.size, authors });
       }
@@ -6102,7 +6153,7 @@ export class NetworkGraphRenderer {
         const isActiveUser = idx === this.selectedIndex;
         const isTopicMatch = this.nodeHighlights[idx] > 2.5;
         const isRoot = idx === data.rootIndex;
-        const isGlowing = isSpotlight || isHovered || isActiveUser || isTopicMatch || isRoot;
+        const isPrimaryGlow = isSpotlight || isHovered || isActiveUser || isRoot;
         const dimmed = this.nodeHighlights[idx] < -0.5 && !isNodeInteracted(idx);
         const [cr, cg, cb] = isTopicMatch ? [1.0, 0.76, 0.18] : this.nodeColorRgb(idx);
         const r255 = Math.round(cr * 255);
@@ -6114,7 +6165,7 @@ export class NetworkGraphRenderer {
 
         // Soft starlike corona behind every avatar; radiant white-core glow + star glint on active/hovered/spotlighted
         if (!dimmed) {
-          if (isGlowing) {
+          if (isPrimaryGlow) {
             const glowR = radius * 2.55;
             const grad = ctx.createRadialGradient(sx, sy, radius * 0.6, sx, sy, glowR);
             if (isSpotlight || isHovered) {
@@ -6149,6 +6200,16 @@ export class NetworkGraphRenderer {
               ctx.fillStyle = vGrad;
               ctx.fillRect(sx - flareW * 0.5, sy - flareLen, flareW, flareLen * 2);
             }
+          } else if (isTopicMatch) {
+            // Two-ring golden halo without per-avatar radial gradient allocations in Topic View
+            ctx.fillStyle = "rgba(251, 191, 36, 0.16)";
+            ctx.beginPath();
+            ctx.arc(sx, sy, radius * 1.95, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = "rgba(251, 191, 36, 0.30)";
+            ctx.beginPath();
+            ctx.arc(sx, sy, radius * 1.38, 0, Math.PI * 2);
+            ctx.fill();
           } else {
             // Lightweight translucent corona disc avoids per-frame radial gradient allocations across 60+ ambient avatars
             ctx.fillStyle = `rgba(${r255}, ${g255}, ${b255}, 0.16)`;
@@ -6352,8 +6413,9 @@ export class NetworkGraphRenderer {
         : 0;
       const topicLerpK = dtSec > 0 ? 1 - Math.exp(-Math.min(dtSec, 0.08) * 10) : 1;
 
-      // Project all clusters (including unlabeled ones) so foreground clusters can occlude labels behind them in 3D
-      const allProjected: ProjectedClusterBadgeInput[] = [];
+      // Project clusters once; in 3D, keep only the closest on-screen foreground clusters as
+      // occluders (capped at MAX_TOPIC_OCCLUDERS_3D) to avoid O(C^2) scans in infinite-cluster mode.
+      const occluders: ProjectedClusterBadgeInput[] = [];
       const projectedById = new Map<number, ProjectedClusterBadgeInput>();
       for (let i = 0; i < this.clusterInfos.length; i++) {
         const info = this.clusterInfos[i];
@@ -6369,41 +6431,22 @@ export class NetworkGraphRenderer {
           worldRadius: info.radius,
           screenRad,
         };
-        allProjected.push(item);
         projectedById.set(info.id, item);
-      }
-
-      // Lazy on-demand topic sampling for visible zoomed-in clusters (essential for Clusters: ∞ mode)
-      if (
-        this.callbacks.onRequestClusterTopics &&
-        this.requestedTopicClusterIds.size > 0 &&
-        nowMs - this.lastTopicRequestMs >= 300
-      ) {
-        const missingVisible: Array<{ id: number; screenRad: number }> = [];
-        for (let i = 0; i < allProjected.length; i++) {
-          const p = allProjected[i];
-          if (this.requestedTopicClusterIds.has(p.id) || this.clusterTopicLabels.has(p.id)) {
-            continue;
-          }
-          if (p.sx < 0 || p.sx > this.width || p.sy < minY || p.sy > maxY) continue;
-          if (p.screenRad < 22) continue;
-          const visAlpha = computeClusterTopicBadgeAlpha(p, allProjected, {
-            is3D: this.is3D,
-            viewportHeight: this.height,
-            zoomRatio2D,
-            camCenterDist3D,
-            spotlightScale: 1.0,
-          });
-          if (visAlpha >= 0.14) {
-            missingVisible.push({ id: p.id, screenRad: p.screenRad });
-          }
+        if (
+          this.is3D &&
+          screenRad >= 18 &&
+          sx >= -80 &&
+          sx <= this.width + 80 &&
+          sy >= -80 &&
+          sy <= this.height + 80
+        ) {
+          occluders.push(item);
         }
-        if (missingVisible.length > 0) {
-          missingVisible.sort((a, b) => b.screenRad - a.screenRad);
-          const batchIds = missingVisible.slice(0, 8).map((item) => item.id);
-          this.markClusterTopicsRequested(batchIds);
-          this.lastTopicRequestMs = nowMs;
-          this.callbacks.onRequestClusterTopics(batchIds);
+      }
+      if (this.is3D && occluders.length > 1) {
+        occluders.sort((a, b) => a.cw - b.cw);
+        if (occluders.length > MAX_TOPIC_OCCLUDERS_3D) {
+          occluders.length = MAX_TOPIC_OCCLUDERS_3D;
         }
       }
 
@@ -6411,7 +6454,7 @@ export class NetworkGraphRenderer {
       const orderedInfos = this.is3D
         ? this.clusterInfos
             .filter((info) => projectedById.has(info.id))
-            .sort((a, b) => (projectedById.get(a.id)!.cw - projectedById.get(b.id)!.cw))
+            .sort((a, b) => projectedById.get(a.id)!.cw - projectedById.get(b.id)!.cw)
         : this.clusterInfos;
 
       const overlapsTopic = (x: number, y: number, w: number, h: number): boolean => {
@@ -6446,13 +6489,16 @@ export class NetworkGraphRenderer {
         const { sx, sy } = proj;
         if (sx < -80 || sx > this.width + 80 || sy < minY - 24 || sy > this.height + 24) continue;
 
-        let targetAlpha = computeClusterTopicBadgeAlpha(proj, allProjected, {
-          is3D: this.is3D,
-          viewportHeight: this.height,
-          zoomRatio2D,
-          camCenterDist3D,
-          spotlightScale: isFallback ? spotlightScale * 0.84 : spotlightScale,
-        });
+        let targetAlpha =
+          precomputedTopicBadges.length >= MAX_VISIBLE_TOPIC_BADGES
+            ? 0
+            : computeClusterTopicBadgeAlpha(proj, occluders, {
+                is3D: this.is3D,
+                viewportHeight: this.height,
+                zoomRatio2D,
+                camCenterDist3D,
+                spotlightScale: isFallback ? spotlightScale * 0.84 : spotlightScale,
+              });
 
         const labelText = truncateCodePoints(rawLabel, 28);
         const widthKey = `${isFallback ? "tf" : "t"}:${labelText}`;
@@ -6496,12 +6542,12 @@ export class NetworkGraphRenderer {
         seenAnimatedIds.add(info.id);
         const prevAlpha = this.clusterTopicAnim.get(info.id) ?? 0;
         let curAlpha = prevAlpha + (targetAlpha - prevAlpha) * topicLerpK;
-        if (Math.abs(targetAlpha - curAlpha) > 0.01) {
+        if (Math.abs(targetAlpha - curAlpha) > 0.015) {
           anyTopicBadgeAnimating = true;
         } else {
           curAlpha = targetAlpha;
         }
-        if (curAlpha <= 0.01 && targetAlpha === 0) {
+        if (curAlpha <= 0.015 && targetAlpha === 0) {
           this.clusterTopicAnim.delete(info.id);
           continue;
         }
@@ -7206,16 +7252,17 @@ export class NetworkGraphRenderer {
         const b255 = Math.round(cb * 255);
 
         ctx.globalAlpha = isHovered ? Math.min(1, alpha + 0.15) : alpha;
-        ctx.shadowColor = "rgba(0, 0, 0, 0.62)";
-        ctx.shadowBlur = isHovered ? 10 : 6;
-        ctx.shadowOffsetY = 1.5;
-        ctx.fillStyle = isHovered ? "rgba(22, 31, 56, 0.94)" : "rgba(10, 14, 28, 0.82)";
+        // Crisp zero-blur drop backing avoids expensive per-pill Retina shadowBlur passes
+        ctx.fillStyle = isHovered ? "rgba(2, 6, 16, 0.52)" : "rgba(2, 6, 16, 0.42)";
+        ctx.beginPath();
+        ctx.roundRect(bx - 1, by + 1.5, boxW + 2, boxH + 1, pillRadius + 0.5);
+        ctx.fill();
+
+        ctx.fillStyle = isHovered ? "rgba(22, 31, 56, 0.94)" : "rgba(10, 14, 28, 0.84)";
         ctx.beginPath();
         ctx.roundRect(bx, by, boxW, boxH, pillRadius);
         ctx.fill();
 
-        ctx.shadowBlur = 0;
-        ctx.shadowOffsetY = 0;
         ctx.strokeStyle = isHovered
           ? `rgba(${r255}, ${g255}, ${b255}, 0.96)`
           : `rgba(${r255}, ${g255}, ${b255}, ${isFallback ? "0.38" : "0.56"})`;
@@ -7299,15 +7346,14 @@ export class NetworkGraphRenderer {
         const ly = boxY + boxH * 0.5;
 
         ctx.save();
-        ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
-        ctx.shadowBlur = 8;
-        ctx.shadowOffsetY = 2;
+        ctx.fillStyle = "rgba(2, 6, 16, 0.46)";
+        ctx.beginPath();
+        ctx.roundRect(boxX - 1, boxY + 2, boxW + 2, boxH + 1, pillRadius + 0.5);
+        ctx.fill();
         ctx.fillStyle = "rgba(15, 22, 42, 0.95)";
         ctx.beginPath();
         ctx.roundRect(boxX, boxY, boxW, boxH, pillRadius);
         ctx.fill();
-        ctx.shadowBlur = 0;
-        ctx.shadowOffsetY = 0;
         ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
         ctx.lineWidth = 1.1;
         ctx.stroke();
@@ -7467,19 +7513,19 @@ export class NetworkGraphRenderer {
         ctx.translate(bx, by);
         ctx.globalAlpha = Math.min(1, alpha * 0.97);
 
-        // Dark-core circle badge with colored border & subtle outer glow
+        // Dark-core circle badge with colored border & lightweight zero-blur outer glow ring
+        ctx.beginPath();
+        ctx.arc(0, 0, 10.6, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(${r255}, ${g255}, ${b255}, 0.24)`;
+        ctx.fill();
+
         ctx.beginPath();
         ctx.arc(0, 0, 8.3, 0, Math.PI * 2);
-        ctx.shadowColor = `rgba(${r255}, ${g255}, ${b255}, 0.52)`;
-        ctx.shadowBlur = 5.5;
-        ctx.fillStyle = "rgba(9, 12, 24, 0.88)";
+        ctx.fillStyle = "rgba(9, 12, 24, 0.90)";
         ctx.fill();
         ctx.strokeStyle = badgeColor;
         ctx.lineWidth = 1.35;
         ctx.stroke();
-
-        // Keep inner glyph razor sharp inside the circle
-        ctx.shadowBlur = 0;
 
         const customImg = icon.emojiUrl ? this.avatarCache.getOrLoad(icon.emojiUrl, 900) : null;
         if (customImg) {
@@ -7855,6 +7901,7 @@ export class NetworkGraphRenderer {
 
       const recentZoomInput = now - this.lastCameraInputMs < 240;
       this.maybeScheduleViewportProfileScan(cameraMoving || recentZoomInput);
+      this.maybeScheduleViewportTopicScan(cameraMoving || recentZoomInput);
 
       this.fpsFrames++;
       if (now - this.fpsLastCheck >= 600) {
@@ -8247,6 +8294,7 @@ export class NetworkGraphRenderer {
         const dy = e.clientY - this.lastPointerY;
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
+        this.lastCameraInputMs = performance.now();
 
         if (!this.is3D) {
           // 1:1 pixel-exact 2D map pan
@@ -8896,11 +8944,147 @@ export class NetworkGraphRenderer {
     }
   }
 
+  private maybeScheduleViewportTopicScan(cameraMoving: boolean): void {
+    if (
+      !this.showClusterTopicLabels ||
+      !this.callbacks.onRequestClusterTopics ||
+      this.clusterInfos.length === 0 ||
+      this.requestedTopicClusterIds.size === 0 ||
+      !this.hasLayoutPositions
+    ) {
+      return;
+    }
+    if (cameraMoving) {
+      if (this.viewportTopicTimer !== null) {
+        clearTimeout(this.viewportTopicTimer);
+        this.viewportTopicTimer = null;
+        this.lastViewportTopicCameraSig = "";
+      }
+      return;
+    }
+
+    const sig = this.is3D
+      ? `3:${this.clusterInfos.length}:${Math.round(this.camX * 2)}:${Math.round(this.camY * 2)}:${Math.round(this.camZ * 2)}:${Math.round(this.yaw * 50)}:${Math.round(this.pitch * 50)}`
+      : `2:${this.clusterInfos.length}:${Math.round(this.targetX * 2)}:${Math.round(this.targetY * 2)}:${Math.round(this.distance * 2)}`;
+    if (sig === this.lastViewportTopicCameraSig) return;
+    this.lastViewportTopicCameraSig = sig;
+
+    if (this.viewportTopicTimer !== null) {
+      clearTimeout(this.viewportTopicTimer);
+    }
+    this.viewportTopicTimer = setTimeout(() => {
+      this.viewportTopicTimer = null;
+      this.runViewportTopicScan(sig);
+    }, 320);
+  }
+
+  private runViewportTopicScan(expectedSig: string): void {
+    if (
+      this.destroyed ||
+      !this.showClusterTopicLabels ||
+      !this.callbacks.onRequestClusterTopics ||
+      this.clusterInfos.length === 0 ||
+      this.requestedTopicClusterIds.size === 0 ||
+      expectedSig !== this.lastViewportTopicCameraSig
+    ) {
+      return;
+    }
+
+    const boxH = 22;
+    const minY = this.width < 768 ? 112 : 66;
+    const maxY = Math.max(minY + boxH, this.height - 46);
+    const zoomRatio2D = this.defaultDistance / Math.max(25, this.distance);
+    const camCenterDist3D = this.is3D
+      ? this.flyMode3D
+        ? this.defaultDistance * 1.15
+        : Math.hypot(
+            this.camX - this.targetX,
+            this.camY - this.targetY,
+            this.camZ - this.targetZ
+          )
+      : 0;
+
+    const candidates: ProjectedClusterBadgeInput[] = [];
+    const occluders: ProjectedClusterBadgeInput[] = [];
+    for (let i = 0; i < this.clusterInfos.length; i++) {
+      const info = this.clusterInfos[i];
+      const proj = this.projectPoint(info.cx, info.cy, info.cz);
+      if (!proj || proj[2] < -1 || proj[2] > 1) continue;
+      const [sx, sy, , cw] = proj;
+      const screenRad = (info.radius * this.projMat[5] * this.height * 0.5) / Math.max(cw, 1);
+      if (screenRad < 18) continue;
+      if (sx < -80 || sx > this.width + 80 || sy < -80 || sy > this.height + 80) continue;
+      const item: ProjectedClusterBadgeInput = {
+        id: info.id,
+        sx,
+        sy,
+        cw,
+        worldRadius: info.radius,
+        screenRad,
+      };
+      if (this.is3D) {
+        occluders.push(item);
+      }
+      if (
+        !this.requestedTopicClusterIds.has(info.id) &&
+        !this.clusterTopicLabels.has(info.id) &&
+        sx >= 0 &&
+        sx <= this.width &&
+        sy >= minY &&
+        sy <= maxY &&
+        screenRad >= 22
+      ) {
+        candidates.push(item);
+      }
+    }
+
+    if (candidates.length === 0) return;
+    if (this.is3D && occluders.length > 1) {
+      occluders.sort((a, b) => a.cw - b.cw);
+      if (occluders.length > MAX_TOPIC_OCCLUDERS_3D) {
+        occluders.length = MAX_TOPIC_OCCLUDERS_3D;
+      }
+    }
+
+    const missingVisible: Array<{ id: number; screenRad: number }> = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const p = candidates[i];
+      const visAlpha = computeClusterTopicBadgeAlpha(p, occluders, {
+        is3D: this.is3D,
+        viewportHeight: this.height,
+        zoomRatio2D,
+        camCenterDist3D,
+        spotlightScale: 1.0,
+      });
+      if (visAlpha >= 0.14) {
+        missingVisible.push({ id: p.id, screenRad: p.screenRad });
+      }
+    }
+
+    if (missingVisible.length === 0) return;
+    missingVisible.sort((a, b) => b.screenRad - a.screenRad);
+    const batchIds = missingVisible.slice(0, 8).map((item) => item.id);
+    this.markClusterTopicsRequested(batchIds);
+    this.callbacks.onRequestClusterTopics(batchIds);
+
+    // If more visible unlabeled clusters remain in this settled viewport, drain the next wave smoothly.
+    if (missingVisible.length > batchIds.length) {
+      this.viewportTopicTimer = setTimeout(() => {
+        this.viewportTopicTimer = null;
+        this.runViewportTopicScan(expectedSig);
+      }, 900);
+    }
+  }
+
   destroy(): void {
     this.destroyed = true;
     if (this.viewportProfileTimer !== null) {
       clearTimeout(this.viewportProfileTimer);
       this.viewportProfileTimer = null;
+    }
+    if (this.viewportTopicTimer !== null) {
+      clearTimeout(this.viewportTopicTimer);
+      this.viewportTopicTimer = null;
     }
     this.exitPointerLock();
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
