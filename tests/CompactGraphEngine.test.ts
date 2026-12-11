@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { SocialGraph } from "nostr-social-graph";
+import { SocialGraph, toBinary } from "nostr-social-graph";
 import { CompactSocialGraph } from "../src/worker/compactGraph";
 import { FastProfileStore } from "../src/worker/profileIndex";
 import { detectCommunities } from "../src/graph/community";
@@ -410,5 +410,75 @@ describe("CompactSocialGraph CSR engine", () => {
     }
     expect(zeroFollowCount).toBeGreaterThan(0);
     expect(orphanCount).toBe(0);
+  });
+
+  it("gates deep low-PPR airdrop/sybil swarms even when nodeLimit is Infinity", async () => {
+    const hex = (n: number) => n.toString(16).padStart(64, "0");
+    const root = hex(1);
+    const d1 = hex(2);
+    const d2Legit = hex(3);
+    const d3Legit = hex(4);
+    const d4Legit = hex(5);
+    const d2Mass = hex(6);
+    const d3Entry = hex(7);
+
+    const sg = new SocialGraph(root);
+    const follow = (author: string, targets: string[], createdAt: number) => {
+      sg.handleEvent(
+        {
+          id: hex(createdAt),
+          pubkey: author,
+          kind: 3,
+          created_at: createdAt,
+          tags: targets.map((t) => ["p", t]),
+          content: "",
+          sig: "",
+        },
+        true
+      );
+    };
+
+    follow(root, [d1], 100);
+    const d1Targets = [d2Legit, d2Mass];
+    for (let i = 100; i < 180; i++) d1Targets.push(hex(i));
+    follow(d1, d1Targets, 101);
+    follow(d2Legit, [d3Legit], 102);
+    follow(d3Legit, [d4Legit], 103);
+
+    const massTargets = [d3Entry];
+    for (let i = 1000; i < 1250; i++) massTargets.push(hex(i));
+    follow(d2Mass, massTargets, 104);
+
+    const d4Bots: string[] = [];
+    for (let i = 2000; i < 2300; i++) d4Bots.push(hex(i));
+    follow(d3Entry, d4Bots, 105);
+
+    const d5Bots: string[] = [];
+    for (let i = 3000; i < 3080; i++) d5Bots.push(hex(i));
+    follow(d4Bots[0]!, d5Bots, 106);
+
+    const bytes = await toBinary(sg);
+    const g = CompactSocialGraph.fromBinary(root, bytes);
+
+    const pprSub = g.extractVisualSubgraph({
+      maxDistance: 100,
+      nodeLimit: Infinity,
+      builder: "ppr",
+      pprMinRankRatio: 1e-6,
+    });
+    const pprSet = new Set(pprSub.pubKeys);
+    expect(pprSet.has(d4Legit)).toBe(true);
+    expect(pprSet.has(d3Entry)).toBe(true);
+    expect(pprSet.has(d4Bots[0]!)).toBe(false);
+    expect(pprSet.has(d5Bots[0]!)).toBe(false);
+    expect(pprSub.userCountByDistance[5] ?? 0).toBe(0);
+
+    const bfsSub = g.extractVisualSubgraph({
+      maxDistance: 100,
+      nodeLimit: Infinity,
+      builder: "bfs",
+    });
+    const bfsSet = new Set(bfsSub.pubKeys);
+    expect(bfsSet.has(d5Bots[0]!)).toBe(true);
   });
 });

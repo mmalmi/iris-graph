@@ -260,6 +260,8 @@ export interface VisualSubgraphOptions {
   focusPubKey?: string;
   /** Node-ranking builder strategy (`"ppr"` default, `"bfs"` optional). */
   builder?: VisualGraphBuilderMode;
+  /** Minimum PPR score relative to `directSeed` required at distance >= 3 (default `3e-8`). */
+  pprMinRankRatio?: number;
 }
 
 /**
@@ -270,6 +272,8 @@ export interface VisualSubgraphOptions {
 export const DEFAULT_OVERMUTE_THRESHOLD = 3;
 export const DEFAULT_BRIDGE_MIN_OVERMUTED_FOLLOWS = 10;
 export const DEFAULT_BRIDGE_MIN_OVERMUTED_RATIO = 0.1;
+export const DEFAULT_PPR_MIN_RANK_RATIO = 3e-8;
+export const DEFAULT_PPR_BFS_WARMUP_DISTANCE = 2;
 
 export interface VisualSubgraphData {
   nodeCount: number;
@@ -1333,7 +1337,22 @@ export class CompactSocialGraph {
     const tolerance = 1e-7;
     const maxIterations = 24;
 
-    const scales = new Float64Array(total);
+    // Pack active non-dangling sender nodes into contiguous typed arrays so the
+    // 24-iteration power loop skips ~70% dangling leaves and omits redundant
+    // per-edge overmute bitset checks (overmuted IDs are excluded from `activeOrder`,
+    // so writes to `nxt[overmuted]` are never read, summed, or exported).
+    const senderIds = new Uint32Array(activeCount);
+    const senderStarts = new Uint32Array(activeCount);
+    const senderEnds = new Uint32Array(activeCount);
+    const senderScales = new Float64Array(activeCount);
+    const senderSelfLoop = new Uint8Array(activeCount);
+    let senderCount = 0;
+    let overlaySenders: Array<{
+      id: number;
+      targets: Uint32Array;
+      scale: number;
+      selfLoop: boolean;
+    }> | null = null;
     let rootCleanOutDeg = 0;
 
     for (let k = 0; k < activeCount; k++) {
@@ -1347,96 +1366,133 @@ export class CompactSocialGraph {
         continue;
       }
       let deg = 0;
+      let hasSelf = false;
       const over = hasOverlay ? this.followOverlay.get(u) : undefined;
       if (over !== undefined) {
+        const len = over.length;
         if (includeOvermuted) {
-          deg = over.length;
+          for (let j = 0; j < len; j++) {
+            if (over[j] === u) hasSelf = true;
+            else deg++;
+          }
         } else {
-          for (let j = 0; j < over.length; j++) {
+          for (let j = 0; j < len; j++) {
             const v = over[j];
-            if (v === u) continue;
-            if (v !== rootId && (v >>> 5) < overmutedBitsLen && ((overmutedBits[v >>> 5] >>> (v & 31)) & 1) === 1) {
+            if (v === u) {
+              hasSelf = true;
+              continue;
+            }
+            if ((v >>> 5) < overmutedBitsLen && ((overmutedBits[v >>> 5] >>> (v & 31)) & 1) === 1) {
               continue;
             }
             deg++;
           }
+        }
+        if (u === rootId) rootCleanOutDeg = deg;
+        if (deg > 0) {
+          if (overlaySenders === null) overlaySenders = [];
+          overlaySenders.push({ id: u, targets: over, scale: damping / deg, selfLoop: hasSelf });
         }
       } else if (u < baseN) {
         const s = followOffsets[u];
         const e = followOffsets[u + 1];
+        if (s === e) continue;
         if (includeOvermuted) {
-          deg = e - s;
+          for (let p = s; p < e; p++) {
+            if (followTargets[p] === u) hasSelf = true;
+            else deg++;
+          }
+        } else if (overmutedBitsLen === 0) {
+          for (let p = s; p < e; p++) {
+            if (followTargets[p] === u) hasSelf = true;
+            else deg++;
+          }
         } else {
           for (let p = s; p < e; p++) {
             const v = followTargets[p];
-            if (v === u) continue;
-            if (v !== rootId && (v >>> 5) < overmutedBitsLen && ((overmutedBits[v >>> 5] >>> (v & 31)) & 1) === 1) {
+            if (v === u) {
+              hasSelf = true;
+              continue;
+            }
+            const w = v >>> 5;
+            if (w < overmutedBitsLen && ((overmutedBits[w] >>> (v & 31)) & 1) === 1) {
               continue;
             }
             deg++;
           }
         }
+        if (u === rootId) rootCleanOutDeg = deg;
+        if (deg > 0) {
+          senderIds[senderCount] = u;
+          senderStarts[senderCount] = s;
+          senderEnds[senderCount] = e;
+          senderScales[senderCount] = damping / deg;
+          senderSelfLoop[senderCount] = hasSelf ? 1 : 0;
+          senderCount++;
+        }
       }
-      if (u === rootId) rootCleanOutDeg = deg;
-      if (deg > 0) scales[u] = damping / deg;
     }
 
     let cur = new Float64Array(total);
     let nxt = new Float64Array(total);
     cur[rootId] = 1;
+    let activeTotalMass = 1;
 
     let iterations = 0;
     let residual = Infinity;
     let lastReportMs = performance.now();
     while (iterations < maxIterations && residual > tolerance) {
-      let danglingSum = 0;
-      for (let k = 0; k < activeCount; k++) {
-        const u = activeOrder[k];
+      let nonDanglingSum = 0;
+      for (let sIdx = 0; sIdx < senderCount; sIdx++) {
+        const u = senderIds[sIdx];
         const val = cur[u];
         if (val === 0) continue;
-        const sc = scales[u];
-        if (sc === 0) {
-          danglingSum += val;
-          continue;
+        nonDanglingSum += val;
+        const contrib = val * senderScales[sIdx];
+        let p = senderStarts[sIdx];
+        const e = senderEnds[sIdx];
+        const e4 = e - 3;
+        for (; p < e4; p += 4) {
+          nxt[followTargets[p]] += contrib;
+          nxt[followTargets[p + 1]] += contrib;
+          nxt[followTargets[p + 2]] += contrib;
+          nxt[followTargets[p + 3]] += contrib;
         }
-        const contrib = val * sc;
-        const over = hasOverlay ? this.followOverlay.get(u) : undefined;
-        if (over !== undefined) {
-          for (let j = 0; j < over.length; j++) {
-            const v = over[j];
-            if (v === u) continue;
-            if (!includeOvermuted && v !== rootId && (v >>> 5) < overmutedBitsLen && ((overmutedBits[v >>> 5] >>> (v & 31)) & 1) === 1) {
-              continue;
-            }
-            nxt[v] += contrib;
-          }
-        } else if (u < baseN) {
-          const s = followOffsets[u];
-          const e = followOffsets[u + 1];
-          if (includeOvermuted) {
-            for (let p = s; p < e; p++) {
-              nxt[followTargets[p]] += contrib;
-            }
-          } else {
-            for (let p = s; p < e; p++) {
-              const v = followTargets[p];
-              if (v === u) continue;
-              if (v !== rootId && (v >>> 5) < overmutedBitsLen && ((overmutedBits[v >>> 5] >>> (v & 31)) & 1) === 1) {
-                continue;
-              }
-              nxt[v] += contrib;
-            }
-          }
+        for (; p < e; p++) {
+          nxt[followTargets[p]] += contrib;
+        }
+        if (senderSelfLoop[sIdx] !== 0) {
+          nxt[u] -= contrib;
         }
       }
+      if (overlaySenders !== null) {
+        for (let i = 0; i < overlaySenders.length; i++) {
+          const item = overlaySenders[i];
+          const val = cur[item.id];
+          if (val === 0) continue;
+          nonDanglingSum += val;
+          const contrib = val * item.scale;
+          const targets = item.targets;
+          for (let j = 0; j < targets.length; j++) {
+            nxt[targets[j]] += contrib;
+          }
+          if (item.selfLoop) nxt[item.id] -= contrib;
+        }
+      }
+
+      const danglingSum = activeTotalMass > nonDanglingSum ? activeTotalMass - nonDanglingSum : 0;
       nxt[rootId] += restart + damping * danglingSum;
       residual = 0;
+      let nextTotalMass = 0;
       for (let k = 0; k < activeCount; k++) {
         const u = activeOrder[k];
-        const diff = nxt[u] - cur[u];
+        const nv = nxt[u];
+        nextTotalMass += nv;
+        const diff = nv - cur[u];
         residual += diff < 0 ? -diff : diff;
         cur[u] = 0;
       }
+      activeTotalMass = nextTotalMass;
       const tmp = cur;
       cur = nxt;
       nxt = tmp;
@@ -2391,6 +2447,14 @@ export class CompactSocialGraph {
         : Math.max(10, Math.min(requestedLimit, Math.max(1, totalNodes)));
     const focusGraphId = options.focusPubKey ? this.idOf(options.focusPubKey) : -1;
     const usePprBuilder = options.builder !== "bfs";
+    const pprMinRankRatio =
+      options.pprMinRankRatio !== undefined && Number.isFinite(options.pprMinRankRatio)
+        ? Math.max(0, options.pprMinRankRatio)
+        : DEFAULT_PPR_MIN_RANK_RATIO;
+    const gateDeepByPpr =
+      usePprBuilder &&
+      pprMinRankRatio > 0 &&
+      activeMaxDist > DEFAULT_PPR_BFS_WARMUP_DISTANCE;
     let lastProgressMs = 0;
     const reportProgress = (stage: string, progress: number, force = false) => {
       if (!onProgress) return;
@@ -2448,9 +2512,36 @@ export class CompactSocialGraph {
       return false;
     };
 
+    // Run Personalized PageRank up front whenever deep hops (>= 3) are present in PPR mode,
+    // so even `Users: ∞` enforces the same `relRank >= pprMinRankRatio` admission gate as
+    // `nostr-social-graph` and never dumps deep Sybil/airdrop swarms onto the canvas.
+    const bfsOrder = activeOrder;
+    const mutualCountsAll = this.getCachedMutualFriendCounts();
+    let pprData = gateDeepByPpr
+      ? this.computePageRankScores((frac) =>
+          reportProgress("Ranking graph", 0.04 + frac * 0.24)
+        )
+      : null;
+    let pprScores = pprData?.scores ?? null;
+    let pprInvSeed = pprData && pprData.directSeed > 0 ? 1 / pprData.directSeed : 0;
+    const minPprScore =
+      gateDeepByPpr && pprScores !== null && pprInvSeed > 0
+        ? pprData!.directSeed * pprMinRankRatio
+        : 0;
+
     const userCountByDistance: number[] = [];
     for (let d = 0; d <= activeMaxDist; d++) {
-      userCountByDistance.push(activeOffsets[d + 1] - activeOffsets[d]);
+      const start = activeOffsets[d];
+      const end = activeOffsets[d + 1];
+      if (d > DEFAULT_PPR_BFS_WARMUP_DISTANCE && minPprScore > 0 && pprScores !== null) {
+        let passed = 0;
+        for (let i = start; i < end; i++) {
+          if (pprScores[bfsOrder[i]] >= minPprScore) passed++;
+        }
+        userCountByDistance.push(passed);
+      } else {
+        userCountByDistance.push(end - start);
+      }
     }
 
     // Flat Int32Array replaces JS Map<number, number> for O(1) L1-cached node lookups (~10x faster)
@@ -2484,7 +2575,7 @@ export class CompactSocialGraph {
     const remainingTotal = Math.max(0, nodeLimit - nodeCount);
     const availablePerDist: number[] = [];
     for (let d = 1; d <= maxDist; d++) {
-      availablePerDist.push(d <= activeMaxDist ? activeOffsets[d + 1] - activeOffsets[d] : 0);
+      availablePerDist.push(d <= activeMaxDist ? (userCountByDistance[d] ?? 0) : 0);
     }
 
     const quotaPerDist: number[] = new Array(maxDist).fill(0);
@@ -2524,48 +2615,51 @@ export class CompactSocialGraph {
       }
     }
 
-    // Score & pick top non-overmuted nodes at each distance without sorting the entire bucket.
-    const bfsOrder = activeOrder;
-    const mutualCountsAll = this.getCachedMutualFriendCounts();
-    let needsDeepRanking = false;
-    for (let d = 2; d <= maxDist; d++) {
-      const want = quotaPerDist[d - 1];
-      if (want > 0 && d <= activeMaxDist && activeOffsets[d + 1] - activeOffsets[d] > want) {
-        needsDeepRanking = true;
-        break;
+    // If PPR did not already run for deep gating (e.g. maxDist <= 2), run it when distance 2
+    // needs top-K truncation under PPR mode.
+    if (pprData === null && usePprBuilder) {
+      let needsDeepRanking = false;
+      for (let d = 2; d <= maxDist; d++) {
+        const want = quotaPerDist[d - 1];
+        if (want > 0 && d <= activeMaxDist && availablePerDist[d - 1] > want) {
+          needsDeepRanking = true;
+          break;
+        }
+      }
+      if (needsDeepRanking) {
+        pprData = this.computePageRankScores((frac) =>
+          reportProgress("Ranking graph", 0.04 + frac * 0.24)
+        );
+        pprScores = pprData.scores;
+        pprInvSeed = pprData.directSeed > 0 ? 1 / pprData.directSeed : 0;
       }
     }
-    const pprData =
-      usePprBuilder && needsDeepRanking
-        ? this.computePageRankScores((frac) =>
-            reportProgress("Ranking graph", 0.04 + frac * 0.24)
-          )
-        : null;
-    const pprScores = pprData?.scores ?? null;
-    const pprInvSeed =
-      pprData && pprData.directSeed > 0 ? 1 / pprData.directSeed : 0;
 
     reportProgress("Selecting nodes", pprData ? 0.3 : 0.12, true);
     for (let d = 1; d <= maxDist; d++) {
       const want = quotaPerDist[d - 1];
-      if (want <= 0 || d > activeMaxDist) continue;
+      const eligibleLen = availablePerDist[d - 1];
+      if (want <= 0 || eligibleLen <= 0 || d > activeMaxDist) continue;
       const start = activeOffsets[d];
       const end = activeOffsets[d + 1];
-      const visibleLen = end - start;
-      if (visibleLen === 0) continue;
+      const applyPprGate =
+        d > DEFAULT_PPR_BFS_WARMUP_DISTANCE && minPprScore > 0 && pprScores !== null;
 
-      if (visibleLen <= want) {
+      if (eligibleLen <= want) {
         for (let i = start; i < end && nodeCount < nodeLimit; i++) {
-          addNode(bfsOrder[i]);
+          const gid = bfsOrder[i];
+          if (applyPprGate && pprScores![gid] < minPprScore) continue;
+          addNode(gid);
         }
         continue;
       }
 
-      const candidates = new Uint32Array(visibleLen);
-      const scores = new Float32Array(visibleLen);
+      const candidates = new Uint32Array(eligibleLen);
+      const scores = new Float32Array(eligibleLen);
       let candCount = 0;
       for (let i = start; i < end; i++) {
         const gid = bfsOrder[i];
+        if (applyPprGate && pprScores![gid] < minPprScore) continue;
         const followers =
           !hasFollowerDeltas && gid < baseN
             ? followerOffsets[gid + 1] - followerOffsets[gid]
