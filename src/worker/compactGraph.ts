@@ -260,7 +260,7 @@ export interface VisualSubgraphOptions {
   focusPubKey?: string;
   /** Node-ranking builder strategy (`"ppr"` default, `"bfs"` optional). */
   builder?: VisualGraphBuilderMode;
-  /** Optional opt-in minimum PPR score ratio at distance >= 3 (default `0`, ranking-only). */
+  /** Optional minimum PPR score ratio at distance >= 3 (default `DEFAULT_PPR_MIN_RANK_RATIO = 1e-9`; set `0` to disable). */
   pprMinRankRatio?: number;
 }
 
@@ -2451,7 +2451,7 @@ export class CompactSocialGraph {
     const pprMinRankRatio =
       options.pprMinRankRatio !== undefined && Number.isFinite(options.pprMinRankRatio)
         ? Math.max(0, options.pprMinRankRatio)
-        : 0;
+        : DEFAULT_PPR_MIN_RANK_RATIO;
     const gateDeepByPpr =
       usePprBuilder &&
       pprMinRankRatio > 0 &&
@@ -2513,9 +2513,9 @@ export class CompactSocialGraph {
       return false;
     };
 
-    // Run Personalized PageRank up front only when an explicit deep admission gate
-    // (`pprMinRankRatio > 0`) was requested; by default PPR ranks candidates whenever
-    // `nodeLimit` caps the graph without silently dropping longer follow distances.
+    // Run Personalized PageRank up front whenever deep admission gating is active
+    // (`pprMinRankRatio > 0`, default `1e-9` normalized against warmup neighborhood)
+    // so diluted Sybil/airdrop swarms are dropped without imposing a hard distance cap.
     const bfsOrder = activeOrder;
     const mutualCountsAll = this.getCachedMutualFriendCounts();
     let pprData = gateDeepByPpr

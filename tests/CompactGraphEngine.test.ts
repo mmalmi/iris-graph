@@ -412,15 +412,17 @@ describe("CompactSocialGraph CSR engine", () => {
     expect(orphanCount).toBe(0);
   });
 
-  it("preserves all reachable deeper hops by default and supports opt-in PPR admission gating", async () => {
+  it("enforces gentle 1e-9 PPR admission by default without a distance cap and supports raw BFS opt-out", async () => {
     const hex = (n: number) => n.toString(16).padStart(64, "0");
     const root = hex(1);
     const d1 = hex(2);
     const d2Legit = hex(3);
     const d3Legit = hex(4);
     const d4Legit = hex(5);
-    const d2Mass = hex(6);
-    const d3Entry = hex(7);
+    const d5Legit = hex(6);
+    const d6Legit = hex(7);
+    const d2Mass = hex(8);
+    const d3Entry = hex(9);
 
     const sg = new SocialGraph(root);
     const follow = (author: string, targets: string[], createdAt: number) => {
@@ -440,27 +442,31 @@ describe("CompactSocialGraph CSR engine", () => {
 
     follow(root, [d1], 100);
     const d1Targets = [d2Legit, d2Mass];
-    for (let i = 100; i < 180; i++) d1Targets.push(hex(i));
+    for (let i = 100; i < 300; i++) d1Targets.push(hex(i));
     follow(d1, d1Targets, 101);
     follow(d2Legit, [d3Legit], 102);
     follow(d3Legit, [d4Legit], 103);
+    follow(d4Legit, [d5Legit], 104);
+    follow(d5Legit, [d6Legit], 105);
 
+    // 2-hop Sybil tree (500 x 500 x 500 fanout, matching real airdrop bot swarms)
     const massTargets = [d3Entry];
-    for (let i = 1000; i < 1250; i++) massTargets.push(hex(i));
-    follow(d2Mass, massTargets, 104);
+    for (let i = 1000; i < 1500; i++) massTargets.push(hex(i));
+    follow(d2Mass, massTargets, 106);
 
     const d4Bots: string[] = [];
-    for (let i = 2000; i < 2300; i++) d4Bots.push(hex(i));
-    follow(d3Entry, d4Bots, 105);
+    for (let i = 2000; i < 2500; i++) d4Bots.push(hex(i));
+    follow(d3Entry, d4Bots, 107);
 
     const d5Bots: string[] = [];
-    for (let i = 3000; i < 3080; i++) d5Bots.push(hex(i));
-    follow(d4Bots[0]!, d5Bots, 106);
+    for (let i = 3000; i < 3500; i++) d5Bots.push(hex(i));
+    follow(d4Bots[0]!, d5Bots, 108);
 
     const bytes = await toBinary(sg);
     const g = CompactSocialGraph.fromBinary(root, bytes);
 
-    // By default (no pprMinRankRatio), Users: ∞ + Distance: ∞ shows all visible hops without dropping deep nodes
+    // By default (1e-9 root-degree-fair PPR, no hard distance cap):
+    // organic deep hops (d4..d6) remain visible while diluted d5 Sybil swarms are dropped
     const defaultSub = g.extractVisualSubgraph({
       maxDistance: 100,
       nodeLimit: Infinity,
@@ -468,31 +474,19 @@ describe("CompactSocialGraph CSR engine", () => {
     });
     const defaultSet = new Set(defaultSub.pubKeys);
     expect(defaultSet.has(d4Legit)).toBe(true);
-    expect(defaultSet.has(d5Bots[0]!)).toBe(true);
-    expect(defaultSub.userCountByDistance[5]).toBe(d5Bots.length);
+    expect(defaultSet.has(d5Legit)).toBe(true);
+    expect(defaultSet.has(d6Legit)).toBe(true);
+    expect(defaultSet.has(d5Bots[0]!)).toBe(false);
+    expect(defaultSub.userCountByDistance[6]).toBe(1);
 
-    // Explicit opt-in pprMinRankRatio still gates deep low-PPR swarms even when nodeLimit is Infinity
-    const pprSub = g.extractVisualSubgraph({
+    // Explicit pprMinRankRatio: 0 or builder: "bfs" exposes raw unfiltered BFS hops
+    const rawSub = g.extractVisualSubgraph({
       maxDistance: 100,
       nodeLimit: Infinity,
       builder: "ppr",
-      pprMinRankRatio: 1e-5,
+      pprMinRankRatio: 0,
     });
-    const pprSet = new Set(pprSub.pubKeys);
-    expect(pprSet.has(d4Legit)).toBe(true);
-    expect(pprSet.has(d3Entry)).toBe(true);
-    expect(pprSet.has(d4Bots[0]!)).toBe(false);
-    expect(pprSet.has(d5Bots[0]!)).toBe(false);
-    expect(pprSub.userCountByDistance[5] ?? 0).toBe(0);
-
-    // With DEFAULT_PPR_MIN_RANK_RATIO (1e-9), low-follow roots still admit deep organic hops
-    const gentleSub = g.extractVisualSubgraph({
-      maxDistance: 100,
-      nodeLimit: Infinity,
-      builder: "ppr",
-      pprMinRankRatio: DEFAULT_PPR_MIN_RANK_RATIO,
-    });
-    expect(new Set(gentleSub.pubKeys).has(d4Legit)).toBe(true);
+    expect(new Set(rawSub.pubKeys).has(d5Bots[0]!)).toBe(true);
 
     const bfsSub = g.extractVisualSubgraph({
       maxDistance: 100,
