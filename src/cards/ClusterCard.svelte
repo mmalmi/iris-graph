@@ -205,7 +205,9 @@
         </div>
         {#if displaySummary.size > 0}
           <div class="text-[11px] text-slate-400 leading-tight tabular-nums truncate">
-            {formatCompact(displaySummary.size)} users{#if feedScopeLabel} · {feedScopeLabel}{/if}
+            {feedScopeLabel
+              ? `${formatCompact(displaySummary.size)} users · ${feedScopeLabel}`
+              : `${formatCompact(displaySummary.size)} users`}
           </div>
         {/if}
       </div>

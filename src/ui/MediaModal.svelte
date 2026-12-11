@@ -352,6 +352,13 @@
   const slides = $derived(buildMediaModalSlides(centerSlot, items));
   const activeSlide = $derived(slides[0]);
   const settling = $derived(settleStep !== null);
+
+  function handleOpenSourcePost() {
+    const ev = activeSlide?.item.event;
+    if (!ev || !onOpenThread) return;
+    onClose();
+    onOpenThread(ev);
+  }
 </script>
 
 {#if open && slides.length > 0 && activeSlide}
@@ -390,15 +397,11 @@
       </button>
 
       {#if onOpenThread && activeSlide.item.event}
-        {@const sourceEvent = activeSlide.item.event}
         <button
           type="button"
           data-carousel-control
           data-testid="media-modal-open-post"
-          onclick={() => {
-            onClose();
-            onOpenThread(sourceEvent);
-          }}
+          onclick={handleOpenSourcePost}
           class="absolute right-3 top-3 z-30 inline-flex items-center gap-1.5 h-9 px-3.5 rounded-full bg-black/55 hover:bg-black/80 border border-white/15 text-xs font-semibold text-white transition cursor-pointer"
           title="Open original post"
         >
