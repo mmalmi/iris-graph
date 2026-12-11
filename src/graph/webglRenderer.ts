@@ -813,13 +813,13 @@ export function computeClusterTopicBadgeAlpha(
   let occlusionAlpha = 1;
   if (opts.is3D) {
     if (opts.camCenterDist3D > 1) {
-      // Gently attenuate clusters on the far hemisphere while keeping front-facing clusters crisp
+      // Fade far-hemisphere clusters smoothly out while keeping front-facing clusters crisp
       depthAlpha =
         1 -
-        0.82 *
+        0.95 *
           smoothstepRange(
             opts.camCenterDist3D * 1.05,
-            opts.camCenterDist3D * 1.75,
+            opts.camCenterDist3D * 1.65,
             target.cw
           );
     }
@@ -6395,7 +6395,7 @@ export class NetworkGraphRenderer {
           continue;
         }
         this.clusterTopicAnim.set(info.id, curAlpha);
-        if (!fits || curAlpha < 0.04) continue;
+        if (!fits || curAlpha < 0.12) continue;
 
         placedTopics.push([bx, by, boxW, boxH]);
         precomputedTopicBadges.push({ info, labelText, bx, by, boxW, boxH, alpha: curAlpha });
@@ -7086,9 +7086,7 @@ export class NetworkGraphRenderer {
         const { info, labelText, bx, by, boxW, boxH, alpha } = precomputedTopicBadges[i];
         const pillRadius = boxH * 0.5;
         const padLeft = 18;
-        if (alpha >= 0.25) {
-          this.drawnClusterTopicBoxes.push({ x: bx, y: by, w: boxW, h: boxH, clusterId: info.id });
-        }
+        this.drawnClusterTopicBoxes.push({ x: bx, y: by, w: boxW, h: boxH, clusterId: info.id });
 
         const isHovered = this.hoveredClusterId === info.id;
         const [cr, cg, cb] = info.colorRgb;
