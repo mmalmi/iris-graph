@@ -4,6 +4,7 @@
   import DistancePill from "./DistancePill.svelte";
   import LongformHeader from "./LongformHeader.svelte";
   import NoteMediaGrid from "./NoteMediaGrid.svelte";
+  import NotePoll from "./NotePoll.svelte";
   import NoteRichSegments from "./NoteRichSegments.svelte";
   import UserName from "./UserName.svelte";
   import {
@@ -266,6 +267,8 @@
             {onOpenMedia}
           />
         {/if}
+
+        <NotePoll event={resolvedEvent} compact={true} {active} />
       </div>
 
       {#if !expanded && canExpand}

@@ -1665,7 +1665,7 @@ export function fetchNoteEngagementEvents(
   return { promise, cancel: finish };
 }
 
-const INTERACTION_KINDS = [1, 6, 7, 16, 20, 1111, 30023];
+const INTERACTION_KINDS = [1, 6, 7, 16, 20, 1068, 1111, 30023];
 
 /**
  * Fetch a page of bidirectional interactions between `profilePubKey` and `viewerPubKey`

@@ -73,7 +73,11 @@ export interface ParseNoteContentOptions {
 }
 
 const MAX_NOTE_MEDIA = 6;
-const LONGFORM_KINDS = new Set([30023, 30024]);
+import {
+  getLongformMetadata as getSharedLongformMetadata,
+  isLongformEvent as isSharedLongformEvent,
+} from "@iris/nostr-content/longform";
+import { POLL_KIND } from "@iris/nostr-content/polls";
 const NSFW_HASHTAG_RE = /(?:^|[^\p{L}\p{N}_])#nsfw(?![\p{L}\p{N}_])/iu;
 
 function noteEmbedToMedia(embed: NoteEmbed): NoteMedia {
@@ -296,27 +300,17 @@ export function mergeNoteMedia(primary: NoteMedia[], extra: NoteMedia[]): NoteMe
 }
 
 export function isLongformEvent(event: { kind?: number } | null | undefined): boolean {
-  return typeof event?.kind === "number" && LONGFORM_KINDS.has(event.kind);
+  return typeof event?.kind === "number" && isSharedLongformEvent({ kind: event.kind });
 }
 
 export function getLongformMetadata(
   event: { kind?: number; tags?: readonly string[][] } | null | undefined
 ): LongformMetadata | null {
-  if (!event || !isLongformEvent(event)) return null;
-  const findTag = (name: string): string | null => {
-    if (!Array.isArray(event.tags)) return null;
-    for (const tag of event.tags) {
-      if (tag[0] === name && typeof tag[1] === "string" && tag[1].trim()) {
-        return tag[1].trim();
-      }
-    }
-    return null;
-  };
-  const title = findTag("title") || "Longform post";
-  const summary = findTag("summary");
-  const rawImage = findTag("image");
-  const image = rawImage && safeExternalUrl(rawImage) ? rawImage : null;
-  return { title, summary, image };
+  if (!event || typeof event.kind !== "number" || !Array.isArray(event.tags)) return null;
+  const shared = getSharedLongformMetadata({ kind: event.kind, tags: event.tags });
+  if (!shared) return null;
+  const image = shared.image && safeExternalUrl(shared.image) ? shared.image : null;
+  return { title: shared.title, summary: shared.summary, image };
 }
 
 export function getSensitiveMediaWarning(
@@ -907,7 +901,7 @@ export function buildReplyEventDraft(
   };
 }
 
-export const PROFILE_INTERACTION_KINDS = [1, 6, 7, 16, 20, 1111, 30023] as const;
+export const PROFILE_INTERACTION_KINDS = [1, 6, 7, 16, 20, POLL_KIND, 1111, 30023] as const;
 const PROFILE_INTERACTION_KIND_SET = new Set<number>(PROFILE_INTERACTION_KINDS);
 
 /**

@@ -16,6 +16,7 @@
   import NoteActionsMenu from "../ui/NoteActionsMenu.svelte";
   import NoteEngagementBar from "../ui/NoteEngagementBar.svelte";
   import NoteMediaGrid from "../ui/NoteMediaGrid.svelte";
+  import NotePoll from "../ui/NotePoll.svelte";
   import NoteRichSegments from "../ui/NoteRichSegments.svelte";
   import UserName from "../ui/UserName.svelte";
   import {
@@ -264,6 +265,14 @@
         {onOpenMedia}
       />
     {/if}
+
+    <NotePoll
+      {event}
+      viewerPubKey={signedInPubKey}
+      {canWrite}
+      {active}
+      {onRequireSignIn}
+    />
 
     {#if variant === "main" && fullTimeLabel}
       <div class="text-[11px] text-slate-400/90 pt-0.5">{fullTimeLabel}</div>

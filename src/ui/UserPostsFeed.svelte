@@ -134,7 +134,7 @@
   const INITIAL_FEED_COALESCE_MS = 140;
   const MEDIA_GRID_SKELETON_TILES = Array.from({ length: 9 }, (_, i) => i);
 
-  const NOTES_KINDS = [1, 20, 21, 22] as const;
+  const NOTES_KINDS = [1, 20, 21, 22, 1068] as const;
   const REPOST_KINDS = [6, 16] as const;
   const LIKE_KINDS = [7] as const;
 

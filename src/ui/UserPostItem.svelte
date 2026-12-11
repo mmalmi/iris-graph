@@ -19,6 +19,7 @@
   import NoteActionsMenu from "./NoteActionsMenu.svelte";
   import NoteEngagementBar from "./NoteEngagementBar.svelte";
   import NoteMediaGrid from "./NoteMediaGrid.svelte";
+  import NotePoll from "./NotePoll.svelte";
   import NoteRichSegments from "./NoteRichSegments.svelte";
   import ReactionGlyph from "./ReactionGlyph.svelte";
   import ReplyMiniItem from "./ReplyMiniItem.svelte";
@@ -374,6 +375,14 @@
     {sensitiveWarning}
     eventId={event.id}
     {onOpenMedia}
+  />
+
+  <NotePoll
+    {event}
+    {viewerPubKey}
+    {canWrite}
+    {active}
+    {onRequireSignIn}
   />
 
   <NoteEngagementBar
