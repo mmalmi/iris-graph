@@ -278,9 +278,13 @@
   );
   const clusterAuthorSet = $derived(isClusterMode ? new Set(normalizedAuthors) : null);
   const topicTagSet = $derived(isTopicMode ? new Set(topicSearchTags) : null);
+  const graphReady = $derived($graphStatus.ready);
+  const engagementScopeKey = $derived(
+    `${graphReady ? 1 : 0}:${$graphStatus.root.toLowerCase()}:${$graphStatus.datasetTier}:${$appSettings.showOvermuted ? 1 : 0}`
+  );
   const cacheScopeKey = $derived(
     isTopicMode
-      ? feedKey?.trim() || (normalizedTopicTag ? `topic:${normalizedTopicTag}` : "topic:empty")
+      ? `${feedKey?.trim() || (normalizedTopicTag ? `topic:${normalizedTopicTag}` : "topic:empty")}:${engagementScopeKey}:${$graphStatus.layoutVersion}`
       : isClusterMode
         ? feedKey?.trim() ||
             `cluster:${normalizedAuthors.length}:${normalizedAuthors[0] ?? ""}:${normalizedAuthors[normalizedAuthors.length - 1] ?? ""}`
@@ -288,7 +292,7 @@
   );
   const canQueryFeed = $derived(
     isTopicMode
-      ? topicSearchTags.length > 0
+      ? graphReady && topicSearchTags.length > 0
       : isClusterMode
         ? normalizedAuthors.length > 0
         : Boolean(normalizedPubKey)
@@ -349,11 +353,6 @@
   let initialPendingBatches: Partial<Record<FeedStreamKey, NostrEvent[]>> = {};
   let fullPageStarts = new Set<string>();
   let lastAppliedZapSeq = 0;
-
-  const graphReady = $derived($graphStatus.ready);
-  const engagementScopeKey = $derived(
-    `${graphReady ? 1 : 0}:${$graphStatus.root.toLowerCase()}:${$graphStatus.datasetTier}:${$appSettings.showOvermuted ? 1 : 0}`
-  );
 
   $effect(() => {
     return subscribeEngagementCache(() => {
@@ -506,7 +505,7 @@
   });
 
   async function filterEventsForTopicMode(events: NostrEvent[]): Promise<NostrEvent[]> {
-    if (events.length === 0 || !graphReady) return events;
+    if (events.length === 0 || !graphReady) return [];
     const pks = Array.from(new Set(events.map((ev) => ev.pubkey.toLowerCase())));
     const allowed = await graphClient.filterSocialGraphPubKeys(pks);
     return events.filter((ev) => allowed.has(ev.pubkey.toLowerCase()));
@@ -1073,12 +1072,12 @@
     return out;
   });
 
-  // When switching into Media Grid on a feed that only loaded a small text-only
-  // batch so far, automatically scan one larger media-sized page before declaring empty.
+  // When switching into Media Grid on a text-only batch, or when page 1 of a noisy topic
+  // hashtag only returned out-of-graph spam, automatically scan up to 2 older pages.
   $effect(() => {
     if (!active || !canQueryFeed) return;
-    if (!isMediaGridView) return;
-    const count = mediaGridItems.length;
+    if (!isMediaGridView && !isTopicMode) return;
+    const count = isMediaGridView ? mediaGridItems.length : visibleItems.length;
     if (
       count === 0 &&
       currentBucket.loaded &&

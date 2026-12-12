@@ -67,9 +67,14 @@ function matchesFilter(ev: VerifiedEvent, filter: Record<string, unknown>): bool
   return true;
 }
 
-function startMockRelay(seedEvents: VerifiedEvent[]): Promise<{ url: string; close: () => Promise<void> }> {
+function startMockRelay(seedEvents: VerifiedEvent[]): Promise<{
+  url: string;
+  topicFilters: Record<string, unknown>[];
+  close: () => Promise<void>;
+}> {
   return new Promise((resolve, reject) => {
     const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    const topicFilters: Record<string, unknown>[] = [];
     wss.once("error", reject);
     wss.once("listening", () => {
       const addr = wss.address();
@@ -91,6 +96,7 @@ function startMockRelay(seedEvents: VerifiedEvent[]): Promise<{ url: string; clo
             const filters = msg.slice(2) as Record<string, unknown>[];
             const sent = new Set<string>();
             for (const f of filters) {
+              if (Array.isArray(f["#t"])) topicFilters.push(f);
               const limit = typeof f.limit === "number" ? f.limit : Infinity;
               let count = 0;
               for (const ev of seedEvents) {
@@ -108,6 +114,7 @@ function startMockRelay(seedEvents: VerifiedEvent[]): Promise<{ url: string; clo
       });
       resolve({
         url: `ws://127.0.0.1:${addr.port}`,
+        topicFilters,
         close: () => new Promise<void>((res) => wss.close(() => res())),
       });
     });
@@ -117,7 +124,7 @@ function startMockRelay(seedEvents: VerifiedEvent[]): Promise<{ url: string; clo
 test.describe("Embeds, ProfileCard layout, Hashtree index setting, and People strips", () => {
   let server: http.Server;
   let baseUrl = "";
-  let relay: { url: string; close: () => Promise<void> };
+  let relay: { url: string; topicFilters: Record<string, unknown>[]; close: () => Promise<void> };
 
   const authorSk = new Uint8Array(32).fill(21);
   const authorPk = getPublicKey(authorSk);
@@ -215,6 +222,16 @@ test.describe("Embeds, ProfileCard layout, Hashtree index setting, and People st
       )
     );
   }
+  const strangerSk = new Uint8Array(32).fill(99);
+  const strangerCoffeePost = finalizeEvent(
+    {
+      kind: 1,
+      created_at: nowSec - 1,
+      tags: [["t", "coffee"]],
+      content: "Unapproved stranger spam #coffee",
+    },
+    strangerSk
+  );
   const viewerContacts = finalizeEvent(
     {
       kind: 3,
@@ -241,6 +258,7 @@ test.describe("Embeds, ProfileCard layout, Hashtree index setting, and People st
       authorProfile,
       richEmbedPost,
       sensitivePost,
+      strangerCoffeePost,
       viewerContacts,
       ...coffeeEvents,
     ]);
@@ -494,13 +512,33 @@ test.describe("Embeds, ProfileCard layout, Hashtree index setting, and People st
       )
       .not.toEqual(beforeTopicShuffle);
 
-    // Verify full feed renders under the People strip (with NO Media tab)
+    // Verify full feed renders under the People strip (with NO Media tab), queries #t across all
+    // users (no `authors` cap), includes approved users, and excludes out-of-graph strangers.
     const topicFeed = topicCard.getByTestId("topic-posts-section");
     await expect(topicFeed).toBeVisible();
     await expect(topicCard.getByTestId("topic-tab-media")).toHaveCount(0);
     await expect
       .poll(async () => topicFeed.getByTestId("profile-post-item").count(), { timeout: 10_000 })
       .toBeGreaterThan(0);
+    await expect(topicFeed).toContainText("Morning pour-over");
+    await expect(topicFeed).not.toContainText("Unapproved stranger spam");
+    expect(relay.topicFilters.length).toBeGreaterThan(0);
+    expect(relay.topicFilters.every((f) => f.authors === undefined)).toBe(true);
+
+    // Cold direct load of /t/coffee waits for social graph readiness before caching/showing posts
+    const coldTopicPage = await context.newPage();
+    coldTopicPage.on("pageerror", (err) => pageErrors.push(err.message));
+    await coldTopicPage.goto(`${baseUrl}/t/coffee`, { waitUntil: "domcontentloaded" });
+    const coldFeed = coldTopicPage
+      .locator('[data-card-active="true"] [data-testid="topic-view-card"]')
+      .getByTestId("topic-posts-section");
+    await expect(coldFeed).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(async () => coldFeed.getByTestId("profile-post-item").count(), { timeout: 15_000 })
+      .toBeGreaterThan(0);
+    await expect(coldFeed).toContainText("Morning pour-over");
+    await expect(coldFeed).not.toContainText("Unapproved stranger spam");
+    await coldTopicPage.close();
 
     if (SCREENSHOT_DIR) {
       await page.screenshot({ path: path.join(SCREENSHOT_DIR, "05-topic-card.png") });

@@ -495,7 +495,7 @@
     if (normalizedViewAs === DEFAULT_SOCIAL_GRAPH_ROOT) return;
     if (statusDirectFollows === 0) {
       viewAsStore.set(DEFAULT_SOCIAL_GRAPH_ROOT);
-      if (!paramSelectedUser) navigate("/", { replace: true });
+      if (!activeCardRoute) navigate("/", { replace: true });
     }
   });
 
