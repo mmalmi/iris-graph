@@ -457,6 +457,24 @@
     void graphClient.ensureInitialized(untrack(() => normalizedViewAs));
   });
 
+  const migratedReadOnlyViewAs = authStore.consumeMigratedViewAsPubkey();
+  let appliedMigratedViewAs = false;
+
+  // Preserve previous legacy read-only npub perspective as "Viewing as" when it has follows.
+  $effect(() => {
+    if (!migratedReadOnlyViewAs || appliedMigratedViewAs || !statusReady) return;
+    appliedMigratedViewAs = true;
+    if (signedInPubKey || manualViewAs) return;
+    void graphClient
+      .getFollowingPubKeys(migratedReadOnlyViewAs)
+      .then((follows) => {
+        if (follows.length > 0 && !untrack(() => signedInPubKey || manualViewAs)) {
+          viewAsStore.set(migratedReadOnlyViewAs);
+        }
+      })
+      .catch(() => {});
+  });
+
   // Sync graph root whenever normalizedViewAs changes.
   $effect(() => {
     if (!statusReady) return;
@@ -1978,5 +1996,6 @@
     }}
     onSignedIn={handleSignedIn}
     onSignedOut={handleSignedOutCleanup}
+    onViewAs={handleViewAs}
   />
 </div>

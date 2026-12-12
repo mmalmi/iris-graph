@@ -67,12 +67,36 @@
   let cacheMessage = $state<string | null>(null);
   let secretCopied = $state(false);
   let secretError = $state<string | null>(null);
+  let switchingPubkey = $state<string | null>(null);
+  let switchError = $state<string | null>(null);
   let topProfiles = $state<Partial<Record<TopProfileRanking, TopProfileItem[]>>>({});
   let loadingRanking = $state<Partial<Record<TopProfileRanking, boolean>>>({});
 
   const activeAccount = $derived(auth.activeAccount);
   const writable = $derived(canWriteAccount(activeAccount, auth.extensionPending));
   const otherAccounts = $derived(auth.accounts.filter((a) => a.pubkey !== activeAccount?.pubkey));
+
+  async function handleSelectAccount(account: GraphAccount) {
+    if (switchingPubkey) return;
+    switchError = null;
+    secretCopied = false;
+    secretError = null;
+    if (account.method === "shared") {
+      switchingPubkey = account.pubkey;
+      try {
+        const activated = await authStore.signInWithSharedLogin(account.pubkey);
+        onSwitchAccount(activated);
+      } catch (err) {
+        switchError =
+          err instanceof Error ? err.message : "Could not sign in with Iris Login.";
+      } finally {
+        switchingPubkey = null;
+      }
+      return;
+    }
+    authStore.switchAccount(account.pubkey);
+    onSwitchAccount(account);
+  }
   const disabledSet = $derived(new Set($appSettings.disabledRelays));
 
   const p2pLabel = $derived(
@@ -194,10 +218,10 @@
                 </div>
                 <div class="flex items-center gap-1.5 text-[11px] text-slate-400">
                   <span>{accountMethodLabel(activeAccount.method)}</span>
-                  <span>·</span>
-                  <span class={writable ? "text-emerald-300" : "text-slate-400"}>
-                    {writable ? "Can follow" : "Read-only"}
-                  </span>
+                  {#if !writable}
+                    <span>·</span>
+                    <span class="text-slate-400">Read-only</span>
+                  {/if}
                 </div>
               </div>
             </button>
@@ -277,13 +301,9 @@
                 <div class="flex items-center justify-between gap-2 rounded-xl px-1.5 py-1 hover:bg-slate-800/50 transition-colors">
                   <button
                     type="button"
-                    onclick={() => {
-                      authStore.switchAccount(account.pubkey);
-                      onSwitchAccount(account);
-                      secretCopied = false;
-                      secretError = null;
-                    }}
-                    class="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                    disabled={switchingPubkey !== null}
+                    onclick={() => void handleSelectAccount(account)}
+                    class="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer disabled:opacity-60"
                   >
                     <Avatar
                       width={24}
@@ -317,6 +337,9 @@
                   {/if}
                 </div>
               {/each}
+              {#if switchError}
+                <div class="text-[11px] text-rose-300 px-1.5">{switchError}</div>
+              {/if}
             </div>
           {/if}
 
@@ -363,6 +386,46 @@
               Sign in
             </button>
           </div>
+          {#if otherAccounts.length > 0}
+            <div class="px-3 py-2.5 flex flex-col gap-1.5">
+              <div class="text-[11px] font-medium text-slate-400">Saved profiles</div>
+              {#each otherAccounts as account (account.pubkey)}
+                <button
+                  type="button"
+                  disabled={switchingPubkey !== null}
+                  onclick={() => void handleSelectAccount(account)}
+                  class="flex items-center justify-between gap-2 rounded-xl px-1.5 py-1 hover:bg-slate-800/50 transition-colors text-left cursor-pointer disabled:opacity-60"
+                >
+                  <span class="flex items-center gap-2 min-w-0">
+                    <Avatar
+                      width={24}
+                      pubKey={account.pubkey}
+                      name={account.name}
+                      showBadge={false}
+                      showTooltip={false}
+                    />
+                    <span class="min-w-0 truncate">
+                      <UserName
+                        pubKey={account.pubkey}
+                        name={account.name}
+                        className="text-xs truncate block"
+                        realClassName="font-medium text-slate-100"
+                        placeholderClassName="italic text-slate-300"
+                      />
+                    </span>
+                  </span>
+                  <span class="text-[11px] text-violet-300 shrink-0">
+                    {switchingPubkey === account.pubkey
+                      ? "Connecting…"
+                      : accountMethodLabel(account.method)}
+                  </span>
+                </button>
+              {/each}
+              {#if switchError}
+                <div class="text-[11px] text-rose-300 px-1.5">{switchError}</div>
+              {/if}
+            </div>
+          {/if}
         {/if}
       </div>
     </div>

@@ -4,6 +4,7 @@ import path from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
+import * as nip19 from "nostr-tools/nip19";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, "..", "dist");
@@ -1546,6 +1547,163 @@ test.describe("iris-graph web app E2E", () => {
 
     await mobileContext.close();
     await context.close();
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("public key input sets Viewing as without read-only clutter and Iris Login works automatically and manually", async ({
+    browser,
+  }) => {
+    const pageErrors: string[] = [];
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    // 1. Public key entry in SignInModal sets "Viewing as" without read-only clutter
+    const viewPk = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2";
+    const viewNpub = nip19.npubEncode(viewPk);
+
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(
+      () => /[1-9][0-9,]*\s+stars/.test(document.body.innerText || ""),
+      null,
+      { timeout: 25_000 }
+    );
+
+    await page.getByTestId("topbar-sign-in").click();
+    const dialog = page.locator('[role="dialog"][aria-modal="true"]');
+    await dialog.getByTestId("open-sign-in").click();
+    await expect(dialog).not.toContainText("A public key gives read-only access");
+
+    const keyInput = dialog.getByTestId("account-key-input");
+    await keyInput.fill(viewNpub);
+    await expect(dialog.getByTestId("account-key-submit")).toHaveText("View as");
+    await dialog.getByTestId("account-key-submit").click();
+
+    await expect(dialog).toBeHidden();
+    await expect(page.getByTestId("topbar-sign-in")).toBeVisible();
+    await expect(page.getByTestId("topbar-viewing-as-toggle")).toBeVisible();
+    const storedAfterViewAs = await page.evaluate(() => ({
+      publicKey: localStorage.getItem("iris.search.currentUser"),
+      manualViewAs: localStorage.getItem("iris.graph.manualViewAs"),
+      accounts: localStorage.getItem("iris.graph.accounts.v1"),
+    }));
+    expect(JSON.parse(storedAfterViewAs.publicKey || "null")).toBe(viewPk);
+    expect(JSON.parse(storedAfterViewAs.manualViewAs || "false")).toBe(true);
+    expect(storedAfterViewAs.accounts).toBeNull();
+    await context.close();
+
+    // 2. Iris Login (?irisLogin=1) auto-signs in from bridge and exposes one-click Sign in after sign-out
+    const sharedPk = "aa".repeat(32);
+    const sharedNpub = nip19.npubEncode(sharedPk);
+
+    const buildBridgeHtml = (mode: "active" | "empty") => `<!doctype html>
+<html><body><script>
+const sharedAccount = ${JSON.stringify({
+      pubkey: sharedPk,
+      npub: sharedNpub,
+      method: "nsec",
+      name: "Iris Tester",
+      createdAt: 1700000000000,
+    })};
+let status = ${JSON.stringify(mode === "active" ? "active" : "signed_out")};
+let updatedAt = ${Date.now()};
+const accounts = ${mode === "active" ? "[sharedAccount]" : "[]"};
+window.addEventListener("message", (event) => {
+  const data = event.data;
+  if (!data || data.protocol !== "iris-login-v1" || typeof data.id !== "string") return;
+  const reply = (result) => {
+    event.source.postMessage({ protocol: "iris-login-v1", id: data.id, ok: true, result }, event.origin);
+  };
+  if (data.method === "ping") return reply({ version: 1 });
+  if (data.method === "getSession") {
+    return reply({
+      session: {
+        status,
+        activeAccount: status === "active" ? accounts[0] || null : null,
+        accounts,
+        updatedAt,
+      },
+    });
+  }
+  if (data.method === "getPublicKey") {
+    return reply({ pubkey: sharedAccount.pubkey });
+  }
+  if (data.method === "setActiveAccount") {
+    status = "active";
+    updatedAt = Date.now();
+    return reply({
+      session: { status, activeAccount: accounts[0] || null, accounts, updatedAt },
+    });
+  }
+  if (data.method === "signOut") {
+    status = "signed_out";
+    updatedAt = Date.now();
+    return reply({
+      session: { status, activeAccount: null, accounts, updatedAt },
+    });
+  }
+});
+</script></body></html>`;
+
+    const sharedCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const sharedPage = await sharedCtx.newPage();
+    sharedPage.on("pageerror", (err) => pageErrors.push(err.message));
+    sharedPage.on("dialog", (d) => d.accept());
+    await sharedPage.route("https://login.iris.to/bridge", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: buildBridgeHtml("active"),
+      });
+    });
+
+    await sharedPage.goto(`${baseUrl}/?irisLogin=1`, { waitUntil: "domcontentloaded" });
+    await expect(sharedPage.getByTestId("topbar-account-btn")).toBeVisible({ timeout: 10_000 });
+    await expect(sharedPage.getByTestId("topbar-account-btn")).toContainText("Iris Tester");
+
+    // Sign out through Account settings, then sign back in with one click from SignInModal
+    await sharedPage.getByTestId("topbar-menu-btn").click();
+    await sharedPage.getByTestId("menu-item-account").click();
+    await sharedPage.getByTestId("settings-sign-out").click();
+    await expect(sharedPage.getByTestId("topbar-sign-in")).toBeVisible();
+
+    await sharedPage.getByTestId("topbar-sign-in").click();
+    const sharedDialog = sharedPage.locator('[role="dialog"][aria-modal="true"]');
+    await expect(sharedDialog.getByTestId("create-mode-shared-login")).toContainText("Iris Tester");
+    await sharedDialog.getByTestId("open-sign-in").click();
+    await expect(sharedDialog.getByTestId("shared-login-account")).toContainText("Iris Tester");
+    await sharedDialog.getByTestId("shared-login-account").click();
+    await expect(sharedDialog).toBeHidden();
+    await expect(sharedPage.getByTestId("topbar-account-btn")).toBeVisible({ timeout: 5_000 });
+    await sharedCtx.close();
+
+    // 3. When Iris Login has no saved identity, SignInModal shows "Sign in with Iris Login" and helpful link on click
+    const emptyCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const emptyPage = await emptyCtx.newPage();
+    emptyPage.on("pageerror", (err) => pageErrors.push(err.message));
+    await emptyPage.route("https://login.iris.to/bridge", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: buildBridgeHtml("empty"),
+      });
+    });
+
+    await emptyPage.goto(`${baseUrl}/?irisLogin=1`, { waitUntil: "domcontentloaded" });
+    await expect(emptyPage.getByTestId("topbar-sign-in")).toBeVisible({ timeout: 10_000 });
+    await emptyPage.getByTestId("topbar-sign-in").click();
+    const emptyDialog = emptyPage.locator('[role="dialog"][aria-modal="true"]');
+    await emptyDialog.getByTestId("open-sign-in").click();
+    const irisLoginBtn = emptyDialog.getByTestId("shared-login-btn");
+    await expect(irisLoginBtn).toHaveText("Sign in with Iris Login");
+    await irisLoginBtn.click();
+    await expect(emptyDialog.getByRole("alert")).toContainText("No Iris Login profile found");
+    await expect(emptyDialog.getByRole("link", { name: "Open login.iris.to" })).toHaveAttribute(
+      "href",
+      "https://login.iris.to"
+    );
+    await emptyCtx.close();
+
     expect(pageErrors).toEqual([]);
   });
 });

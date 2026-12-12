@@ -12,7 +12,13 @@ import {
   type SharedLoginSession,
   type SharedLoginStorage,
 } from "@iris/identity/sharedLogin";
-import { ACCOUNTS_STORAGE_KEY, accountMethodLabel, authStore, canWriteAccount } from "./auth";
+import {
+  ACCOUNTS_STORAGE_KEY,
+  accountMethodLabel,
+  authStore,
+  canWriteAccount,
+  partitionStoredAccountsForMigration,
+} from "./auth";
 import {
   getSharedLoginBackupUrl,
   getSharedLoginOrigin,
@@ -166,6 +172,14 @@ function makeFakeClient() {
       activePubkey = input.pubkey;
       updatedAt += 100;
       return entry;
+    },
+    async setActiveAccount(pubkey: string) {
+      calls.push(`setActiveAccount:${pubkey}`);
+      failIfUnavailable();
+      status = "active";
+      activePubkey = pubkey;
+      updatedAt += 100;
+      return buildSession();
     },
     async signOut() {
       calls.push("signOut");
@@ -343,8 +357,16 @@ describe("graph examples shared login", () => {
       await authStore.hydrateSharedAccounts();
       expect(authStore.getSnapshot().activePubkey).toBeNull();
 
+      // 9b. manual signInWithSharedLogin reactivates a saved Iris Login identity and syncs global active state
+      const reactivated = await authStore.signInWithSharedLogin(nsecPubkey);
+      expect(reactivated.method).toBe("shared");
+      expect(reactivated.pubkey).toBe(nsecPubkey);
+      expect(authStore.getSnapshot().activePubkey).toBe(nsecPubkey);
+      expect(fake.calls).toContain(`setActiveAccount:${nsecPubkey}`);
+
       // 10. unavailable bridge falls back to local nsec storage
       fake.setState({ unavailable: true });
+      await expect(authStore.signInWithSharedLogin()).rejects.toThrow(/login\.iris\.to/i);
       const localSk = generateSecretKey();
       const localAcc = await authStore.signInWithKeyInput(nip19.nsecEncode(localSk));
       expect(localAcc.method).toBe("nsec");
@@ -352,5 +374,51 @@ describe("graph examples shared login", () => {
     } finally {
       setSharedLoginForTests(null);
     }
+  });
+
+  it("migrates legacy stored read-only npub accounts out of auth storage into view-as", () => {
+    const roPk = getPublicKey(generateSecretKey());
+    const realSk = generateSecretKey();
+    const realPk = getPublicKey(realSk);
+
+    const onlyReadOnly = partitionStoredAccountsForMigration(
+      [
+        {
+          pubkey: roPk,
+          npub: nip19.npubEncode(roPk),
+          method: "npub",
+          createdAt: 1,
+        },
+      ],
+      roPk
+    );
+    expect(onlyReadOnly.changed).toBe(true);
+    expect(onlyReadOnly.accounts).toEqual([]);
+    expect(onlyReadOnly.activePubkey).toBeNull();
+    expect(onlyReadOnly.migratedViewAsPubkey).toBe(roPk);
+
+    const mixed = partitionStoredAccountsForMigration(
+      [
+        {
+          pubkey: roPk,
+          npub: nip19.npubEncode(roPk),
+          method: "npub",
+          createdAt: 1,
+        },
+        {
+          pubkey: realPk,
+          npub: nip19.npubEncode(realPk),
+          method: "nsec",
+          nsec: nip19.nsecEncode(realSk),
+          createdAt: 2,
+        },
+      ],
+      realPk
+    );
+    expect(mixed.changed).toBe(true);
+    expect(mixed.accounts).toHaveLength(1);
+    expect(mixed.accounts[0]?.pubkey).toBe(realPk);
+    expect(mixed.activePubkey).toBe(realPk);
+    expect(mixed.migratedViewAsPubkey).toBeNull();
   });
 });

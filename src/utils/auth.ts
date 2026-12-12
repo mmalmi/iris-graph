@@ -11,6 +11,7 @@ import {
 import type { BunkerPointer, BunkerSigner } from "nostr-tools/nip46";
 import {
   initSharedLoginFlag,
+  isSharedLoginUnavailableError,
   sharedLogin,
   SHARED_LOGIN_REMOTE_SIGNER_PERMISSIONS,
   type SharedLoginAccount,
@@ -534,19 +535,73 @@ function formatSecretFreeBunkerUrl(pubkey: string, relays: readonly string[]): s
   return url.toString();
 }
 
+export function partitionStoredAccountsForMigration(
+  accounts: readonly GraphAccount[],
+  activePubkey: string | null
+): {
+  accounts: GraphAccount[];
+  activePubkey: string | null;
+  migratedViewAsPubkey: string | null;
+  changed: boolean;
+} {
+  const activeAccount = activePubkey
+    ? accounts.find((a) => a.pubkey === activePubkey) ?? null
+    : null;
+  const nonReadOnly = accounts.filter((a) => a.method !== "npub");
+  if (nonReadOnly.length === accounts.length) {
+    return {
+      accounts: [...accounts],
+      activePubkey,
+      migratedViewAsPubkey: null,
+      changed: false,
+    };
+  }
+  const migratedViewAsPubkey =
+    activeAccount?.method === "npub" ? activeAccount.pubkey : null;
+  const nextActivePubkey =
+    activePubkey && nonReadOnly.some((a) => a.pubkey === activePubkey)
+      ? activePubkey
+      : null;
+  return {
+    accounts: nonReadOnly,
+    activePubkey: nextActivePubkey,
+    migratedViewAsPubkey,
+    changed: true,
+  };
+}
+
 class GraphAuthStore {
   private accounts: GraphAccount[];
   private activePubkey: string | null;
+  private migratedViewAsPubkey: string | null = null;
   private extensionAvailable = false;
   private extensionPending = false;
   private listeners = new Set<AuthListener>();
   private probeStarted = false;
   private sharedHydrationStarted = false;
+  private sharedHydrationPromise: Promise<void> | null = null;
+  private lastSharedHydrationAt = 0;
 
   constructor() {
     initSharedLoginFlag();
-    this.accounts = loadStoredAccounts();
-    this.activePubkey = loadStoredActivePubkey(this.accounts);
+    const loaded = loadStoredAccounts();
+    const rawActive = loadStoredActivePubkey(loaded);
+    const migrated = partitionStoredAccountsForMigration(loaded, rawActive);
+    this.accounts = migrated.accounts;
+    this.activePubkey = migrated.activePubkey;
+    this.migratedViewAsPubkey = migrated.migratedViewAsPubkey;
+    if (migrated.changed) {
+      saveAccounts(this.accounts, this.activePubkey);
+      if (migrated.migratedViewAsPubkey && sharedLogin.isEnabled()) {
+        const selection = sharedLogin.readSelection();
+        if (
+          selection?.kind === "local" &&
+          selection.pubkey === migrated.migratedViewAsPubkey
+        ) {
+          sharedLogin.writeSelection(null);
+        }
+      }
+    }
     if (sharedLogin.isEnabled() && !this.activePubkey) {
       const selection = sharedLogin.readSelection();
       if (selection?.kind === "shared") {
@@ -567,6 +622,12 @@ class GraphAuthStore {
     }
     this.extensionAvailable = getNostrExtension() !== null;
     this.extensionPending = !this.extensionAvailable && typeof window !== "undefined";
+  }
+
+  consumeMigratedViewAsPubkey(): string | null {
+    const pk = this.migratedViewAsPubkey;
+    this.migratedViewAsPubkey = null;
+    return pk;
   }
 
   private snapshot(): AuthSnapshot {
@@ -598,16 +659,42 @@ class GraphAuthStore {
     return () => this.listeners.delete(listener);
   }
 
+  private maybeRefreshSharedAccounts(): void {
+    if (!sharedLogin.isEnabled()) return;
+    if (this.sharedHydrationPromise) return;
+    if (this.lastSharedHydrationAt > 0 && Date.now() - this.lastSharedHydrationAt < 1_500) {
+      return;
+    }
+    void this.hydrateSharedAccounts();
+  }
+
   private ensureSharedHydration(): void {
     if (this.sharedHydrationStarted || typeof window === "undefined") return;
     this.sharedHydrationStarted = true;
     initSharedLoginFlag();
     if (!sharedLogin.isEnabled()) return;
+    const onFocus = () => {
+      this.maybeRefreshSharedAccounts();
+    };
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        this.maybeRefreshSharedAccounts();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
     void this.hydrateSharedAccounts();
   }
 
   private mergeSharedAccounts(sharedAccounts: readonly SharedLoginAccount[]): void {
-    const localAccounts = this.accounts.filter((entry) => entry.method !== "shared");
+    const sharedPubkeys = new Set(sharedAccounts.map((item) => item.pubkey));
+    const localAccounts = this.accounts.filter(
+      (entry) =>
+        entry.method !== "shared" &&
+        !(entry.method === "npub" && sharedPubkeys.has(entry.pubkey))
+    );
     const localPubkeys = new Set(localAccounts.map((entry) => entry.pubkey));
     const mergedShared: GraphAccount[] = [];
     for (const item of sharedAccounts) {
@@ -626,52 +713,65 @@ class GraphAuthStore {
     this.accounts = [...localAccounts, ...mergedShared].sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  async hydrateSharedAccounts(): Promise<void> {
+  async hydrateSharedAccounts(options: { timeoutMs?: number } = {}): Promise<void> {
     if (!sharedLogin.isEnabled()) return;
-    const current = this.activePubkey
-      ? this.accounts.find((a) => a.pubkey === this.activePubkey) ?? null
-      : null;
-    const resolution = await sharedLogin.resolveStartupSession({
-      currentAccountKind: current ? (current.method === "shared" ? "shared" : "local") : "none",
-      currentPubkey: current?.pubkey ?? null,
-      timeoutMs: 3_500,
-    });
-    if (!sharedLogin.isEnabled()) return;
-    if (resolution.session) {
-      this.mergeSharedAccounts(resolution.accounts);
+    if (this.sharedHydrationPromise) {
+      return this.sharedHydrationPromise;
     }
-
-    if (resolution.action === "activate") {
-      if (!this.accounts.some((a) => a.pubkey === resolution.account.pubkey)) {
-        this.accounts = [
-          ...this.accounts,
-          {
-            pubkey: resolution.account.pubkey,
-            npub: resolution.account.npub,
-            method: "shared" as const,
-            name: resolution.account.name,
-            createdAt: resolution.account.createdAt || Date.now(),
-          },
-        ].sort((a, b) => a.createdAt - b.createdAt);
-      }
-      this.activePubkey = resolution.account.pubkey;
-      this.emit();
-      return;
-    }
-
-    if (resolution.action === "sign_out") {
-      const active = this.activePubkey
+    const run = (async () => {
+      const current = this.activePubkey
         ? this.accounts.find((a) => a.pubkey === this.activePubkey) ?? null
         : null;
-      if (!active || active.method === "shared") {
-        this.activePubkey = null;
-        saveAccounts(this.accounts, this.activePubkey);
+      const resolution = await sharedLogin.resolveStartupSession({
+        currentAccountKind: current ? (current.method === "shared" ? "shared" : "local") : "none",
+        currentPubkey: current?.pubkey ?? null,
+        timeoutMs: options.timeoutMs ?? 6_000,
+      });
+      if (!sharedLogin.isEnabled()) return;
+      if (resolution.session) {
+        this.mergeSharedAccounts(resolution.accounts);
       }
-      this.emit();
-      return;
-    }
 
-    this.emit();
+      if (resolution.action === "activate") {
+        const existing = this.accounts.find((a) => a.pubkey === resolution.account.pubkey);
+        if (!existing || existing.method === "npub") {
+          this.accounts = [
+            ...this.accounts.filter((a) => a.pubkey !== resolution.account.pubkey),
+            {
+              pubkey: resolution.account.pubkey,
+              npub: resolution.account.npub,
+              method: "shared" as const,
+              name: resolution.account.name,
+              createdAt: resolution.account.createdAt || Date.now(),
+            },
+          ].sort((a, b) => a.createdAt - b.createdAt);
+        }
+        this.activePubkey = resolution.account.pubkey;
+        this.emit();
+        return;
+      }
+
+      if (resolution.action === "sign_out") {
+        const active = this.activePubkey
+          ? this.accounts.find((a) => a.pubkey === this.activePubkey) ?? null
+          : null;
+        if (!active || active.method === "shared") {
+          this.activePubkey = null;
+          saveAccounts(this.accounts, this.activePubkey);
+        }
+        this.emit();
+        return;
+      }
+
+      this.emit();
+    })().finally(() => {
+      this.lastSharedHydrationAt = Date.now();
+      if (this.sharedHydrationPromise === run) {
+        this.sharedHydrationPromise = null;
+      }
+    });
+    this.sharedHydrationPromise = run;
+    return run;
   }
 
   private persistSharedSelectionForActive(): void {
@@ -707,13 +807,22 @@ class GraphAuthStore {
     if (this.syncExtensionAvailability()) return;
 
     const onFocus = () => {
-      this.syncExtensionAvailability();
+      const wasAvailable = this.extensionAvailable;
+      if (this.syncExtensionAvailability() && !wasAvailable && sharedLogin.isEnabled()) {
+        void this.hydrateSharedAccounts();
+      }
     };
     window.addEventListener("focus", onFocus);
 
     let idx = 0;
     const runProbe = () => {
-      if (this.syncExtensionAvailability()) return;
+      const wasAvailable = this.extensionAvailable;
+      if (this.syncExtensionAvailability()) {
+        if (!wasAvailable && sharedLogin.isEnabled()) {
+          void this.hydrateSharedAccounts();
+        }
+        return;
+      }
       if (idx >= EXTENSION_PROBE_DELAYS_MS.length) {
         if (this.extensionPending) {
           this.extensionPending = false;
@@ -792,21 +901,36 @@ class GraphAuthStore {
     this.emit();
   }
 
-  async signInWithSharedLogin(pubkey?: string): Promise<GraphAccount> {
-    const session = await sharedLogin.getSession({ timeoutMs: 3_500 });
+  async signInWithSharedLogin(pubkey?: string, signal?: AbortSignal): Promise<GraphAccount> {
+    if (!sharedLogin.isEnabled()) {
+      throw new Error("Iris Login is not enabled on this origin.");
+    }
+    let session;
+    try {
+      session = await sharedLogin.getSession({ timeoutMs: 6_000, signal });
+    } catch (err) {
+      if (isSharedLoginUnavailableError(err)) {
+        throw new Error(
+          "Could not reach login.iris.to. Check browser privacy settings or open login.iris.to."
+        );
+      }
+      throw err;
+    }
     this.mergeSharedAccounts(session.accounts);
     const normalized = pubkey?.trim().toLowerCase();
     const target = normalized
       ? session.accounts.find((item) => item.pubkey === normalized)
       : (session.activeAccount ?? session.accounts.at(-1));
     if (!target) {
-      throw new Error("No Iris Login profile was found.");
+      this.emit();
+      throw new Error("No Iris Login profile found in this browser.");
     }
-    const verifiedPubkey = await sharedLogin.getClient().getPublicKey(target.pubkey);
-    await sharedLogin.selectSharedAccount(
-      verifiedPubkey,
-      target.name ? { name: target.name } : undefined
-    );
+    const verifiedPubkey = await sharedLogin.getClient().getPublicKey(target.pubkey, { signal });
+    await sharedLogin.selectSharedAccount(verifiedPubkey, {
+      ...(target.name ? { name: target.name } : {}),
+      syncGlobal: true,
+      signal,
+    });
     return this.upsertAndActivate(
       {
         pubkey: verifiedPubkey,

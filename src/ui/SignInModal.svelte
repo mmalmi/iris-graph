@@ -38,6 +38,7 @@
     onClose: () => void;
     onSignedIn?: (account: GraphAccount) => void;
     onSignedOut?: (pubkey: string) => void;
+    onViewAs?: (pubkey: string) => void;
   }
 
   let {
@@ -46,6 +47,7 @@
     onClose,
     onSignedIn = undefined,
     onSignedOut = undefined,
+    onViewAs = undefined,
   }: Props = $props();
 
   let mode = $state<SignInModalMode>("create-profile");
@@ -53,15 +55,31 @@
   let bunkerOpen = $state(false);
   let bunkerInput = $state("");
   let profileName = $state("");
-  let busy = $state<null | "extension" | "bunker" | "key" | "create">(null);
+  let busy = $state<null | "extension" | "bunker" | "key" | "create" | "shared">(null);
   let error = $state<string | null>(null);
   let secretCopied = $state(false);
+  let sharedLoginEnabled = $state(isSharedLoginEnabled());
+  let hadActiveOnOpen = false;
 
   let abortCtrl: AbortController | null = null;
   let bunkerInputEl = $state<HTMLInputElement | null>(null);
   let nameInputEl = $state<HTMLInputElement | null>(null);
 
   const activeAccount = $derived($authState.activeAccount);
+  const availableSharedAccounts = $derived(
+    $authState.accounts.filter(
+      (account) => account.method === "shared" && account.pubkey !== activeAccount?.pubkey
+    )
+  );
+  const parsedKeyInput = $derived(
+    keyInput.trim().length > 0 ? parseAccountInput(keyInput) : null
+  );
+  const isPublicKeyInput = $derived(
+    parsedKeyInput?.kind === "account" && parsedKeyInput.account.method === "npub"
+  );
+  const showSharedLoginLink = $derived(
+    Boolean(sharedLoginEnabled && error && /login\.iris\.to|Iris Login/i.test(error))
+  );
   const hasLocalSecret = $derived(
     Boolean(
       activeAccount?.nsec && (activeAccount.method === "generated" || activeAccount.method === "nsec")
@@ -85,8 +103,22 @@
       return;
     }
     authStore.syncExtensionAvailability();
-    mode = initMode ?? (authStore.getSnapshot().activeAccount ? "account" : "create-profile");
+    sharedLoginEnabled = isSharedLoginEnabled();
+    const initialActive = authStore.getSnapshot().activeAccount;
+    hadActiveOnOpen = Boolean(initialActive);
+    if (sharedLoginEnabled) {
+      void authStore.hydrateSharedAccounts();
+    }
+    mode = initMode ?? (initialActive ? "account" : "create-profile");
     error = null;
+  });
+
+  $effect(() => {
+    if (!open || hadActiveOnOpen || busy !== null) return;
+    if (activeAccount && activeAccount.method === "shared") {
+      onSignedIn?.(activeAccount);
+      onClose();
+    }
   });
 
   $effect(() => {
@@ -128,6 +160,27 @@
     error = null;
     bunkerOpen = false;
     mode = next;
+  }
+
+  async function handleSharedLogin(pubkey?: string) {
+    if (busy) return;
+    const ctrl = new AbortController();
+    abortCtrl = ctrl;
+    busy = "shared";
+    error = null;
+    try {
+      const account = await authStore.signInWithSharedLogin(pubkey, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      onSignedIn?.(account);
+      onClose();
+    } catch (err) {
+      if (!ctrl.signal.aborted) {
+        error = err instanceof Error ? err.message : "Could not sign in with Iris Login.";
+      }
+    } finally {
+      if (abortCtrl === ctrl) abortCtrl = null;
+      busy = null;
+    }
   }
 
   async function handleExtensionLogin() {
@@ -178,6 +231,11 @@
     const parsed = parseAccountInput(trimmed);
     if (parsed.kind === "invalid") {
       error = "Enter a valid nsec, npub, hex key, or bunker:// URI.";
+      return;
+    }
+    if (parsed.kind === "account" && parsed.account.method === "npub" && onViewAs) {
+      onViewAs(parsed.account.pubkey);
+      onClose();
       return;
     }
     const ctrl = new AbortController();
@@ -332,15 +390,67 @@
           <img src={iconSrc} alt="" width={48} height={48} class="w-12 h-12 rounded-2xl shadow-lg" />
           <h2 class="text-xl font-bold tracking-tight">Sign in</h2>
 
+          {#if sharedLoginEnabled && availableSharedAccounts.length > 0}
+            <div class="w-full flex flex-col gap-2">
+              {#each availableSharedAccounts as account (account.pubkey)}
+                <button
+                  type="button"
+                  data-testid="shared-login-account"
+                  disabled={busy !== null}
+                  onclick={() => void handleSharedLogin(account.pubkey)}
+                  class={`${PRIMARY_BTN} justify-between px-3.5 py-2 min-h-12 text-left`}
+                >
+                  <span class="flex items-center gap-2.5 min-w-0">
+                    <Avatar
+                      width={28}
+                      pubKey={account.pubkey}
+                      name={account.name}
+                      showBadge={false}
+                      showTooltip={false}
+                    />
+                    <span class="min-w-0 flex flex-col leading-tight">
+                      <span class="text-sm font-semibold truncate">
+                        <UserName
+                          pubKey={account.pubkey}
+                          name={account.name}
+                          realClassName="text-white"
+                          placeholderClassName="italic text-violet-100/90"
+                        />
+                      </span>
+                      <span class="text-[11px] font-normal text-violet-100/80">
+                        {busy === "shared" ? "Connecting…" : "Iris Login"}
+                      </span>
+                    </span>
+                  </span>
+                  <span class="text-xs font-semibold text-white/90 shrink-0">Continue</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+
           {#if $authState.extensionAvailable}
             <button
               type="button"
               data-testid="extension-login"
               disabled={busy !== null}
               onclick={() => void handleExtensionLogin()}
-              class={PRIMARY_BTN}
+              class={sharedLoginEnabled && availableSharedAccounts.length > 0
+                ? NEUTRAL_BTN
+                : PRIMARY_BTN}
             >
               {busy === "extension" ? "Connecting…" : "Sign in with Nostr extension"}
+            </button>
+          {/if}
+
+          {#if sharedLoginEnabled && availableSharedAccounts.length === 0}
+            <button
+              type="button"
+              data-testid="shared-login-btn"
+              disabled={busy !== null}
+              onclick={() => void handleSharedLogin()}
+              class={$authState.extensionAvailable ? NEUTRAL_BTN : PRIMARY_BTN}
+            >
+              {busy === "shared" ? "Connecting…" : "Sign in with Iris Login"}
             </button>
           {/if}
 
@@ -353,7 +463,9 @@
                 error = null;
                 bunkerOpen = true;
               }}
-              class={$authState.extensionAvailable ? NEUTRAL_BTN : PRIMARY_BTN}
+              class={$authState.extensionAvailable || sharedLoginEnabled
+                ? NEUTRAL_BTN
+                : PRIMARY_BTN}
             >
               Sign in with remote signer
             </button>
@@ -437,20 +549,31 @@
                 disabled={busy !== null}
                 class={`${PRIMARY_BTN} min-h-10`}
               >
-                {busy === "key" || busy === "bunker" ? "Signing in…" : "Continue"}
+                {busy === "key" || busy === "bunker"
+                  ? "Signing in…"
+                  : isPublicKeyInput
+                    ? "View as"
+                    : "Continue"}
               </button>
             {/if}
-            <p class="text-center text-xs text-slate-400">
-              A public key gives read-only access.
-            </p>
           </form>
 
           {#if error}
             <div
               role="alert"
-              class="w-full rounded-xl bg-rose-500/15 border border-rose-400/40 px-3 py-2 text-center text-xs text-rose-200"
+              class="w-full rounded-xl bg-rose-500/15 border border-rose-400/40 px-3 py-2 text-center text-xs text-rose-200 flex flex-col items-center gap-1"
             >
-              {error}
+              <span>{error}</span>
+              {#if showSharedLoginLink}
+                <a
+                  href={getSharedLoginOrigin()}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="font-semibold text-white underline hover:text-violet-200"
+                >
+                  Open login.iris.to
+                </a>
+              {/if}
             </div>
           {/if}
 
@@ -470,7 +593,7 @@
             >
               Create a profile
             </button>
-            {#if $authState.accounts.length > 0}
+            {#if activeAccount}
               <button
                 type="button"
                 onclick={() => switchMode("account")}
@@ -519,6 +642,40 @@
                   : "Go"}
             </button>
           </form>
+          {#if !activeAccount && sharedLoginEnabled && availableSharedAccounts.length > 0}
+            {@const primaryShared = availableSharedAccounts[0]}
+            <button
+              type="button"
+              data-testid="create-mode-shared-login"
+              disabled={busy !== null}
+              onclick={() => void handleSharedLogin(primaryShared.pubkey)}
+              class={`${NEUTRAL_BTN} justify-between px-3.5 py-2 min-h-11 text-left`}
+            >
+              <span class="flex items-center gap-2.5 min-w-0">
+                <Avatar
+                  width={26}
+                  pubKey={primaryShared.pubkey}
+                  name={primaryShared.name}
+                  showBadge={false}
+                  showTooltip={false}
+                />
+                <span class="min-w-0 flex flex-col leading-tight">
+                  <span class="text-xs font-semibold text-slate-100 truncate">
+                    <UserName
+                      pubKey={primaryShared.pubkey}
+                      name={primaryShared.name}
+                      realClassName="text-slate-100"
+                      placeholderClassName="italic text-slate-300"
+                    />
+                  </span>
+                  <span class="text-[11px] font-normal text-slate-400">
+                    {busy === "shared" ? "Connecting…" : "Continue with Iris Login"}
+                  </span>
+                </span>
+              </span>
+              <span class="text-xs font-semibold text-violet-300 shrink-0">Use</span>
+            </button>
+          {/if}
           <div class="mt-1 w-full flex flex-col items-center gap-2.5 border-t border-slate-800/90 pt-4">
             <button
               type="button"
@@ -535,7 +692,7 @@
             >
               Sign in
             </button>
-            {#if $authState.accounts.length > 0}
+            {#if activeAccount}
               <button
                 type="button"
                 onclick={() => switchMode("account")}
@@ -564,10 +721,15 @@
                 >
                   <button
                     type="button"
+                    disabled={busy !== null}
                     onclick={() => {
                       if (!isActive) {
-                        authStore.switchAccount(account.pubkey);
-                        onSignedIn?.(account);
+                        if (account.method === "shared") {
+                          void handleSharedLogin(account.pubkey);
+                        } else {
+                          authStore.switchAccount(account.pubkey);
+                          onSignedIn?.(account);
+                        }
                       }
                     }}
                     class="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
@@ -590,10 +752,10 @@
                       </div>
                       <div class="flex items-center gap-1.5 text-[11px] text-slate-400">
                         <span>{accountMethodLabel(account.method)}</span>
-                        <span>·</span>
-                        <span class={writable ? "text-emerald-300" : "text-slate-400"}>
-                          {writable ? "Write access" : "Read-only"}
-                        </span>
+                        {#if !writable}
+                          <span>·</span>
+                          <span class="text-slate-400">Read-only</span>
+                        {/if}
                       </div>
                     </div>
                   </button>
