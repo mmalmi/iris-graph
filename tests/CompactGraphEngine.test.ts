@@ -6,7 +6,7 @@ import { SocialGraph, toBinary } from "nostr-social-graph";
 import { CompactSocialGraph, DEFAULT_PPR_MIN_RANK_RATIO } from "../src/worker/compactGraph";
 import { FastProfileStore } from "../src/worker/profileIndex";
 import { detectCommunities } from "../src/graph/community";
-import { computeCommunityBridges, extractBridgePairs } from "../src/graph/bridges";
+import { computeCommunityBridges, extractBridgeMembers } from "../src/graph/bridges";
 import {
   DEFAULT_SPOTLIGHT_FILTER,
   resolveInitialSpotlightFilter,
@@ -555,38 +555,52 @@ describe("CompactSocialGraph CSR engine", () => {
       seenKeys.add(key);
     }
 
-    // Verify extractBridgePairs preserves exact cluster membership and flips direction when called as (b, a)
+    // Verify extractBridgeMembers returns unique interleaved members with accurate direction masks and flips cleanly on (b, a)
     const top = bridges[0]!;
-    const forward = extractBridgePairs(
+    const forward = extractBridgeMembers(
       sub.topology,
       comm.clusterIds,
       sub.followerCounts,
       top.a,
       top.b,
-      40
+      120
     );
-    expect(forward.total).toBe(top.pairs);
-    expect(forward.dirs.length).toBe(Math.min(40, top.pairs));
-    for (let i = 0; i < forward.dirs.length; i++) {
-      const left = forward.pairs[i * 2]!;
-      const right = forward.pairs[i * 2 + 1]!;
-      expect(comm.clusterIds[left]).toBe(top.a);
-      expect(comm.clusterIds[right]).toBe(top.b);
-      expect([1, 2, 3]).toContain(forward.dirs[i]);
+    expect(forward.pairs).toBe(top.pairs);
+    expect(forward.mutual).toBe(top.mutual);
+    expect(forward.aToB).toBe(top.aToB);
+    expect(forward.bToA).toBe(top.bToA);
+    expect(forward.totalAll).toBeGreaterThan(0);
+    expect(forward.members.length).toBe(Math.min(120, forward.totalAll));
+    const seenMembers = new Set<number>();
+    let hasSideA = false;
+    let hasSideB = false;
+    for (let i = 0; i < forward.members.length; i++) {
+      const idx = forward.members[i]!;
+      expect(seenMembers.has(idx)).toBe(false);
+      seenMembers.add(idx);
+      const cid = comm.clusterIds[idx];
+      expect(cid === top.a || cid === top.b).toBe(true);
+      if (cid === top.a) hasSideA = true;
+      else hasSideB = true;
+      expect(forward.masks[i]! & 7).toBeGreaterThan(0);
     }
+    expect(hasSideA && hasSideB).toBe(true);
 
-    const reverse = extractBridgePairs(
+    const reverse = extractBridgeMembers(
       sub.topology,
       comm.clusterIds,
       sub.followerCounts,
       top.b,
       top.a,
-      40
+      120
     );
-    expect(reverse.total).toBe(top.pairs);
-    for (let i = 0; i < reverse.dirs.length; i++) {
-      expect(comm.clusterIds[reverse.pairs[i * 2]!]).toBe(top.b);
-      expect(comm.clusterIds[reverse.pairs[i * 2 + 1]!]).toBe(top.a);
-    }
+    expect(reverse.pairs).toBe(top.pairs);
+    expect(reverse.mutual).toBe(top.mutual);
+    expect(reverse.aToB).toBe(top.bToA);
+    expect(reverse.bToA).toBe(top.aToB);
+    expect(reverse.totalAll).toBe(forward.totalAll);
+    expect(reverse.totalMutual).toBe(forward.totalMutual);
+    expect(reverse.totalAToB).toBe(forward.totalBToA);
+    expect(reverse.totalBToA).toBe(forward.totalAToB);
   });
 });

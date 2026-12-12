@@ -36,13 +36,10 @@
   import type { NostrEvent } from "nostr-pubsub";
   import { copyToClipboard } from "@iris/svelte-ui/clipboard";
   import CardHeader from "../ui/CardHeader.svelte";
-  import HorizontalAvatarStrip from "../ui/HorizontalAvatarStrip.svelte";
-  import MediaModal from "../ui/MediaModal.svelte";
-  import UserPostsFeed from "../ui/UserPostsFeed.svelte";
-  import ZapModal, { type ZapModalTarget } from "../ui/ZapModal.svelte";
-  import type { MediaModalItem } from "../utils/mediaModal";
+  import CardPostsFeed from "../ui/CardPostsFeed.svelte";
+  import PeopleShuffleStrip from "../ui/PeopleShuffleStrip.svelte";
   import { encodeTopicRoutePath } from "../utils/router";
-  import { nextShuffleSeed, paginateRelationItems } from "../utils/seededShuffle";
+  import { paginateRelationItems } from "../utils/seededShuffle";
   import type { RelationUserItem } from "../worker/protocol";
 
   interface Props {
@@ -100,10 +97,6 @@
   let localScrollEl = $state<HTMLDivElement | null>(null);
   let linkCopied = $state(false);
   let linkCopiedTimer: ReturnType<typeof setTimeout> | null = null;
-  let shuffleSeed = $state(0);
-  let mediaModal = $state<{ items: MediaModalItem[]; index: number } | null>(null);
-  let zapTarget = $state<ZapModalTarget | null>(null);
-  let lastPaidZap = $state<{ noteId: string; amountSats: number; seq: number } | null>(null);
 
   const isTouchDevice =
     typeof window !== "undefined" &&
@@ -133,11 +126,8 @@
     }))
   );
 
-  // Key changes when the tag, shuffle seed, or initial empty->non-empty transition occurs;
-  // avoids snapping scroll back to 0 while the user is browsing as late topic matches stream in.
-  const topicPeopleResetKey = $derived(
-    `topic:${displaySummary.tag}:${topicPeople.length > 0 ? 1 : 0}:${shuffleSeed}`
-  );
+  // Key changes when the tag changes; PeopleShuffleStrip manages its own shuffle seed & empty->non-empty transition.
+  const topicResetKey = $derived(`topic:${displaySummary.tag}`);
 
   const topicFeedKey = $derived(`topic:${displaySummary.tag.toLowerCase()}`);
 
@@ -145,42 +135,6 @@
     if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
     if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1)}k`;
     return String(n);
-  }
-
-  function handleShufflePeople() {
-    shuffleSeed = nextShuffleSeed(shuffleSeed);
-  }
-
-  function handleOpenMedia(items: MediaModalItem[], index: number) {
-    if (items.length === 0) return;
-    mediaModal = { items, index };
-  }
-
-  function handleCloseMedia() {
-    mediaModal = null;
-  }
-
-  function handleMediaIndexChange(index: number) {
-    if (mediaModal) mediaModal = { ...mediaModal, index };
-  }
-
-  function handleOpenZap(target: ZapModalTarget) {
-    zapTarget = target;
-  }
-
-  function handleCloseZap() {
-    zapTarget = null;
-  }
-
-  function handleZapPaid(amountSats: number, paidTarget: ZapModalTarget) {
-    if (paidTarget.targetEvent?.id) {
-      const noteId = paidTarget.targetEvent.id.toLowerCase();
-      lastPaidZap = {
-        noteId,
-        amountSats,
-        seq: (lastPaidZap?.seq ?? 0) + 1,
-      };
-    }
   }
 
   $effect(() => {
@@ -193,9 +147,6 @@
   $effect(() => {
     void tag;
     linkCopied = false;
-    shuffleSeed = 0;
-    mediaModal = null;
-    zapTarget = null;
     if (linkCopiedTimer) {
       clearTimeout(linkCopiedTimer);
       linkCopiedTimer = null;
@@ -356,65 +307,29 @@
     {/if}
 
     {#if topicPeople.length > 0}
-      <HorizontalAvatarStrip
+      <PeopleShuffleStrip
         testId="topic-people-strip"
+        shuffleTestId="topic-shuffle-btn"
         totalCount={topicPeople.length}
-        resetKey={topicPeopleResetKey}
+        resetKey={topicResetKey}
         ready={topicPeople.length > 0}
         {active}
-        pageSize={24}
-        avatarSize={34}
-        showNames={true}
-        stripClassName="flex items-start gap-2 overflow-x-auto overscroll-x-contain no-scrollbar py-1 px-0.5 min-h-[60px]"
-        getCachedFirstPage={() => paginateRelationItems(topicPeople, 0, 24, shuffleSeed)}
-        fetchPage={(offset, limit) =>
-          Promise.resolve(paginateRelationItems(topicPeople, offset, limit, shuffleSeed))}
-      >
-        {#snippet headerLeft()}
-          <div class="flex items-baseline gap-1.5 shrink-0">
-            <span class="text-[11px] font-medium text-slate-400">People</span>
-            <span class="text-[11px] text-slate-500 tabular-nums">
-              {formatCompact(topicPeople.length)}
-            </span>
-          </div>
-        {/snippet}
-        {#snippet headerRight()}
-          {#if topicPeople.length > 1}
-            <button
-              type="button"
-              data-testid="topic-shuffle-btn"
-              onclick={handleShufflePeople}
-              title="Shuffle people"
-              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800/65 hover:bg-slate-700/80 border border-slate-600/50 text-[10.5px] font-medium text-slate-200 hover:text-white transition-colors cursor-pointer"
-            >
-              <svg
-                viewBox="0 0 24 24"
-                fill="currentColor"
-                class="w-3 h-3 opacity-85 shrink-0"
-                aria-hidden="true"
-              >
-                <path
-                  d="M10.59 9.17L5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41l-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"
-                />
-              </svg>
-              <span>Shuffle</span>
-            </button>
-          {/if}
-        {/snippet}
-      </HorizontalAvatarStrip>
+        getPage={(offset, limit, seed) => paginateRelationItems(topicPeople, offset, limit, seed)}
+      />
     {:else if !displaySummary.loading}
       <div class="py-1 text-xs text-slate-400">
         No visible graph people matched #{displaySummary.tag} yet.
       </div>
     {/if}
 
-    <UserPostsFeed
+    <CardPostsFeed
       mode="topic"
       topicTag={displaySummary.tag}
       feedKey={topicFeedKey}
+      resetKey={topicResetKey}
       authorHints={displaySummary.authorHints}
       {active}
-      viewerPubKey={signedInPubKey ?? currentUser}
+      {currentUser}
       {signedInPubKey}
       {canWrite}
       {viewerFollowedSet}
@@ -424,27 +339,8 @@
       {onLikePost}
       {onRepostPost}
       {onReplyPost}
-      onOpenMedia={handleOpenMedia}
-      onOpenZap={handleOpenZap}
       {onOpenThread}
-      {lastPaidZap}
       {onRequireSignIn}
     />
   </div>
-
-  <MediaModal
-    open={mediaModal !== null}
-    items={mediaModal?.items ?? []}
-    index={mediaModal?.index ?? 0}
-    onClose={handleCloseMedia}
-    onIndexChange={handleMediaIndexChange}
-    {onOpenThread}
-  />
-
-  <ZapModal
-    open={zapTarget !== null}
-    target={zapTarget}
-    onClose={handleCloseZap}
-    onPaid={handleZapPaid}
-  />
 </div>

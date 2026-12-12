@@ -30,7 +30,6 @@
   import { ensureExchangeRates, isFiatCurrency } from "../utils/exchangeRates";
   import { subscribeHoveredGraphUser } from "../utils/hoverHighlight";
   import { horizontalWheelScroll } from "../utils/infiniteScroll";
-  import { openTopicView } from "../utils/topicFocus";
   import type { TopicSearchState } from "../utils/topicSearch";
   import { createTopicLabelSession, startTopicSearch } from "../worker/topicClient";
   import type {
@@ -55,12 +54,13 @@
     MAX_FINITE_GRAPH_DISTANCE,
     settingsStore,
     VALID_GRAPH_LABEL_MODES,
+    type ActiveGraphLabelMode,
     type GraphLabelMode,
   } from "../utils/settings";
   import { appSettings, exchangeRateState } from "../utils/stores";
   import { graphClient } from "../worker/graphClient";
   import type { NostrListEvent, VisualGraphPayload } from "../worker/protocol";
-  import type { BridgeAccountRef, BridgeCardSummary, BridgePairRow } from "./BridgeCard.svelte";
+  import type { BridgeCardSummary, BridgeMemberItem } from "./BridgeCard.svelte";
   import type {
     ClusterCardSummary,
     ClusterConnectionPreview,
@@ -81,8 +81,7 @@
     { value: "distance", label: "Distance" },
   ];
 
-  const LABEL_MODE_OPTIONS: readonly { value: GraphLabelMode; label: string }[] = [
-    { value: "off", label: "Off" },
+  const LABEL_MODE_OPTIONS: readonly { value: ActiveGraphLabelMode; label: string }[] = [
     { value: "topics", label: "Topics" },
     { value: "users", label: "Top users" },
   ];
@@ -205,7 +204,7 @@
   let lastCenterSeq = 0;
   let lastFocusClusterSeq = 0;
   let lastFocusBridgeSeq = 0;
-  let bridgePairsRequestSeq = 0;
+  let bridgeMembersRequestSeq = 0;
   let liveStickToBottom = true;
   let liveProgrammaticScrollUntil = 0;
   let pendingLive: LiveWhisperItem[] = [];
@@ -216,31 +215,6 @@
   let liveFeedSeq = 0;
   let topicLabelSession: ClusterTopicLabelSession | null = null;
   let topicLabelGeneration = 0;
-  let hoverClusterHideTimer: ReturnType<typeof setTimeout> | null = null;
-  let hoverCardPointerInside = false;
-
-  function cancelClusterHoverHide() {
-    if (hoverClusterHideTimer !== null) {
-      clearTimeout(hoverClusterHideTimer);
-      hoverClusterHideTimer = null;
-    }
-  }
-
-  function dismissClusterHover() {
-    cancelClusterHoverHide();
-    hoverCardPointerInside = false;
-    hoveredCluster = null;
-  }
-
-  function scheduleClusterHoverHide(delayMs = 180) {
-    cancelClusterHoverHide();
-    hoverClusterHideTimer = setTimeout(() => {
-      hoverClusterHideTimer = null;
-      if (!hoverCardPointerInside) {
-        hoveredCluster = null;
-      }
-    }, delayMs);
-  }
 
   let liveOpenedAt = $state(Date.now());
   let pointerLocked = $state(false);
@@ -270,24 +244,25 @@
   let bridgesRevision = $state(0);
   let graphDataRevision = $state(0);
   let clusterTopicLabelsMap = $state<Map<number, ClusterTopicLabel>>(new Map());
-  let hoveredCluster = $state<{
-    id: number;
-    anchorX: number;
-    anchorY: number;
-    anchorH: number;
-  } | null>(null);
   let hoveredBridge = $state<{
     link: CommunityBridge;
     anchorX: number;
     anchorY: number;
   } | null>(null);
-  let bridgePairsState = $state<{
+  let bridgeMembersState = $state<{
     key: string;
     a: number;
     b: number;
-    pairs: Uint32Array;
-    dirs: Uint8Array;
-    total: number;
+    members: Uint32Array;
+    masks: Uint8Array;
+    totalAll: number;
+    totalMutual: number;
+    totalAToB: number;
+    totalBToA: number;
+    pairs: number;
+    mutual: number;
+    aToB: number;
+    bToA: number;
     loading: boolean;
   } | null>(null);
   let topicSearch = $state<TopicSearchState | null>(null);
@@ -310,6 +285,8 @@
   const colorMode = $derived($appSettings.graphColorMode);
   const showAvatars = $derived($appSettings.showAvatars);
   const labelMode = $derived($appSettings.graphLabelMode);
+  const labelStyle = $derived($appSettings.graphLabelStyle);
+  const labelsEnabled = $derived(labelMode !== "off");
   const showClusterLabels = $derived(labelMode === "users");
   const showClusterTopics = $derived(labelMode === "topics");
   const is3D = $derived($appSettings.graphIs3D);
@@ -367,16 +344,7 @@
           });
         }
       },
-      onHoverCluster: (clusterId, anchorX, anchorY, anchorH) => {
-        if (clusterId < 0) {
-          scheduleClusterHoverHide(180);
-        } else {
-          cancelClusterHoverHide();
-          hoveredCluster = { id: clusterId, anchorX, anchorY, anchorH };
-        }
-      },
       onClickCluster: (clusterId) => {
-        dismissClusterHover();
         hoveredBridge = null;
         untrack(() => onSelectCluster)?.(clusterId);
       },
@@ -384,12 +352,10 @@
         if (!preview) {
           hoveredBridge = null;
         } else {
-          dismissClusterHover();
           hoveredBridge = preview;
         }
       },
       onClickBridge: (link) => {
-        dismissClusterHover();
         hoveredBridge = null;
         const curCid = untrack(() => activeClusterId);
         const a = curCid !== null && (link.a === curCid || link.b === curCid) ? curCid : link.a;
@@ -397,7 +363,6 @@
         untrack(() => onSelectBridge)?.(a, b);
       },
       onClickNode: (index, liveEvent) => {
-        dismissClusterHover();
         hoveredBridge = null;
         const d = graphData;
         if (!d || !d.pubKeys[index]) return;
@@ -416,7 +381,6 @@
         untrack(() => onSelectUser)(d.pubKeys[index]);
       },
       onClickBackground: () => {
-        dismissClusterHover();
         hoveredBridge = null;
         untrack(() => onClickBackground)?.();
       },
@@ -446,7 +410,6 @@
       onClustersChange: (clusters, overviewCount) => {
         clusterCount = overviewCount;
         clusterSummaryById = new Map(clusters.map((c) => [c.id, c]));
-        hoveredCluster = null;
         hoveredBridge = null;
         clustersRevision++;
       },
@@ -525,16 +488,23 @@
       } else if (msg.type === "bridges") {
         r.setBridges(msg.bridges);
         bridgesRevision++;
-      } else if (msg.type === "bridgePairs") {
-        if (msg.requestId === bridgePairsRequestSeq) {
+      } else if (msg.type === "bridgeMembers") {
+        if (msg.requestId === bridgeMembersRequestSeq) {
           const key = `${Math.min(msg.a, msg.b)}:${Math.max(msg.a, msg.b)}`;
-          bridgePairsState = {
+          bridgeMembersState = {
             key,
             a: msg.a,
             b: msg.b,
+            members: msg.members,
+            masks: msg.masks,
+            totalAll: msg.totalAll,
+            totalMutual: msg.totalMutual,
+            totalAToB: msg.totalAToB,
+            totalBToA: msg.totalBToA,
             pairs: msg.pairs,
-            dirs: msg.dirs,
-            total: msg.total,
+            mutual: msg.mutual,
+            aToB: msg.aToB,
+            bToA: msg.bToA,
             loading: false,
           };
         }
@@ -561,7 +531,6 @@
 
     return () => {
       unsubExternalHover();
-      cancelClusterHoverHide();
       ro.disconnect();
       if (liveListFlushTimer !== null) {
         clearTimeout(liveListFlushTimer);
@@ -602,13 +571,10 @@
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  // Clear hover tooltip when opening a topic, cluster, or bridge route.
+  // Clear bridge hover tooltip when opening a topic or bridge route.
   $effect(() => {
-    if (activeTopicTag || activeClusterId !== null || activeBridge !== null) {
-      hoveredCluster = null;
-      if (activeBridge !== null || activeTopicTag) {
-        hoveredBridge = null;
-      }
+    if (activeBridge !== null || activeTopicTag) {
+      hoveredBridge = null;
     }
   });
 
@@ -625,28 +591,35 @@
     renderer?.setActiveBridge(activeBridge);
   });
 
-  // Request real cross-cluster follow pairs on demand when a BridgeCard is open.
+  // Request participating cross-cluster bridge people on demand when a BridgeCard is open.
   $effect(() => {
     void clustersRevision;
     void bridgesRevision;
     const b = activeBridge;
     const w = layoutWorker;
     if (!b || !w) {
-      bridgePairsState = null;
+      bridgeMembersState = null;
       return;
     }
     const key = `${Math.min(b.a, b.b)}:${Math.max(b.a, b.b)}`;
-    const reqId = ++bridgePairsRequestSeq;
-    bridgePairsState = {
+    const reqId = ++bridgeMembersRequestSeq;
+    bridgeMembersState = {
       key,
       a: b.a,
       b: b.b,
-      pairs: new Uint32Array(0),
-      dirs: new Uint8Array(0),
-      total: 0,
+      members: new Uint32Array(0),
+      masks: new Uint8Array(0),
+      totalAll: 0,
+      totalMutual: 0,
+      totalAToB: 0,
+      totalBToA: 0,
+      pairs: 0,
+      mutual: 0,
+      aToB: 0,
+      bToA: 0,
       loading: true,
     };
-    w.postMessage({ type: "getBridgePairs", requestId: reqId, a: b.a, b: b.b, limit: 160 });
+    w.postMessage({ type: "getBridgeMembers", requestId: reqId, a: b.a, b: b.b, limit: 600 });
   });
 
   // Run bandwidth-optimized single-REQ `#hashtag` Topic View search and sparkle matching authors.
@@ -762,7 +735,6 @@
     const gen = ++topicLabelGeneration;
     if (!enabled || rev <= 0 || !r) {
       clusterTopicLabelsMap = new Map();
-      hoveredCluster = null;
       return;
     }
     const reqs = r.getClusterSampleRequests(28, 16);
@@ -1527,8 +1499,14 @@
   function setColorMode(next: GraphColorMode) {
     settingsStore.update({ graphColorMode: next });
   }
-  function handleLabelModeChange(nextMode: GraphLabelMode) {
-    settingsStore.update({ graphLabelMode: nextMode });
+  function handleLabelModeChange(nextStyle: ActiveGraphLabelMode) {
+    settingsStore.update({ graphLabelMode: nextStyle });
+  }
+  function toggleLabels() {
+    const state = settingsStore.getState();
+    settingsStore.update({
+      graphLabelMode: state.graphLabelMode === "off" ? state.graphLabelStyle : "off",
+    });
   }
   function toggleIs3D() {
     settingsStore.update({ graphIs3D: !settingsStore.getState().graphIs3D });
@@ -1798,36 +1776,6 @@
     };
   });
 
-  const hoveredClusterPreview = $derived.by(() => {
-    const hc = hoveredCluster;
-    if (!hc || isTouchDevice || activeClusterId === hc.id) return null;
-    const topic = clusterTopicLabelsMap.get(hc.id);
-    const summary = clusterSummaryById.get(hc.id);
-    if (!topic && !summary) return null;
-    const users = resolveClusterUsers(hc.id, 4);
-    const w = typeof window !== "undefined" ? window.innerWidth : 1200;
-    const h = typeof window !== "undefined" ? window.innerHeight : 800;
-    const cardW = 264;
-    const left = Math.max(12, Math.min(w - cardW - 12, hc.anchorX - cardW * 0.5));
-    const showAbove = hc.anchorY + hc.anchorH + 175 > h;
-    // Anchor flush against the cluster pill; outer wrapper padding creates an invisible zero-gap hover bridge.
-    const top = showAbove
-      ? Math.max(68, hc.anchorY)
-      : Math.min(h - 168, hc.anchorY + hc.anchorH);
-    return {
-      id: hc.id,
-      title: topic?.label || summary?.label || `Cluster ${hc.id + 1}`,
-      size: summary?.size ?? 0,
-      parentLabel: parentLabel(summary),
-      colorCss: summary?.colorCss ?? "#a78bfa",
-      topic,
-      users,
-      left,
-      top,
-      showAbove,
-    };
-  });
-
   // Keep cluster feed authors & author hints decoupled from async topic label updates
   // so ClusterCard's feed starts loading immediately and never resets when labels settle.
   const activeClusterFeedSource = $derived.by<{
@@ -1903,59 +1851,99 @@
     };
   });
 
-  const activeBridgeCardSummary = $derived.by<BridgeCardSummary | null>(() => {
+  // Keep bridge member list & authorHints decoupled from async topic label updates
+  // so BridgeCard's People strip and Posts feed never reset when labels settle.
+  const activeBridgeMembersSource = $derived.by<{
+    key: string;
+    a: number;
+    b: number;
+    members: BridgeMemberItem[];
+    memberCounts: { all: number; mutual: number; aToB: number; bToA: number };
+    authorHints: Map<string, PostAuthorMeta>;
+    pairs: number;
+    mutual: number;
+    aToB: number;
+    bToA: number;
+    loading: boolean;
+  } | null>(() => {
     void graphDataRevision;
+    const b = activeBridge;
+    const d = graphData;
+    if (!b) return null;
+    const key = `${Math.min(b.a, b.b)}:${Math.max(b.a, b.b)}`;
+    const st = bridgeMembersState && bridgeMembersState.key === key ? bridgeMembersState : null;
+    const members: BridgeMemberItem[] = [];
+    const authorHints = new Map<string, PostAuthorMeta>();
+    const swapFromWorker = Boolean(st && st.a === b.b && st.b === b.a);
+    if (d && st && !st.loading) {
+      for (let i = 0; i < st.members.length; i++) {
+        const idx = st.members[i]!;
+        if (idx < 0 || idx >= d.nodeCount) continue;
+        const pk = d.pubKeys[idx]?.toLowerCase();
+        if (!pk) continue;
+        const rawMask = st.masks[i]!;
+        const mask = swapFromWorker
+          ? (rawMask & 1) | ((rawMask & 2) << 1) | ((rawMask & 4) >> 1)
+          : rawMask;
+        const name = d.names[idx] ?? "";
+        const nip05 = d.nip05s[idx] || undefined;
+        const picture = d.pictures[idx];
+        const distance = d.distances[idx] ?? 1000;
+        const mutualCount = d.mutualFriendCounts[idx] ?? 0;
+        const followerCount = d.followerCounts[idx] ?? 0;
+        members.push({
+          pubKey: pk,
+          name,
+          nip05,
+          picture,
+          distance,
+          followedByFriendsCount: mutualCount,
+          followerCount,
+          mask,
+        });
+        authorHints.set(pk, { name, nip05, picture, distance, mutualCount });
+      }
+    }
+    return {
+      key,
+      a: b.a,
+      b: b.b,
+      members,
+      memberCounts: {
+        all: st?.totalAll ?? 0,
+        mutual: st?.totalMutual ?? 0,
+        aToB: st ? (swapFromWorker ? st.totalBToA : st.totalAToB) : 0,
+        bToA: st ? (swapFromWorker ? st.totalAToB : st.totalBToA) : 0,
+      },
+      authorHints,
+      pairs: st?.pairs ?? 0,
+      mutual: st?.mutual ?? 0,
+      aToB: st ? (swapFromWorker ? st.bToA : st.aToB) : 0,
+      bToA: st ? (swapFromWorker ? st.aToB : st.bToA) : 0,
+      loading: st ? st.loading : true,
+    };
+  });
+
+  const activeBridgeCardSummary = $derived.by<BridgeCardSummary | null>(() => {
     void clustersRevision;
     void bridgesRevision;
     const b = activeBridge;
     if (!b) return null;
     const r = renderer;
-    const d = graphData;
     const summaryA = clusterSummaryById.get(b.a);
     const summaryB = clusterSummaryById.get(b.b);
     const link = r ? r.getBridgeBetween(b.a, b.b) : null;
-    const key = `${Math.min(b.a, b.b)}:${Math.max(b.a, b.b)}`;
-    const pairsState = bridgePairsState && bridgePairsState.key === key ? bridgePairsState : null;
+    const src =
+      activeBridgeMembersSource &&
+      activeBridgeMembersSource.a === b.a &&
+      activeBridgeMembersSource.b === b.b
+        ? activeBridgeMembersSource
+        : null;
 
-    const rows: BridgePairRow[] = [];
-    let countedMutual = 0;
-    let countedAToB = 0;
-    let countedBToA = 0;
-    if (d && pairsState && !pairsState.loading) {
-      const swapFromWorker = pairsState.a === b.b && pairsState.b === b.a;
-      const pairCount = pairsState.dirs.length;
-      const toRef = (idx: number): BridgeAccountRef | null => {
-        if (idx < 0 || idx >= d.nodeCount) return null;
-        const pk = d.pubKeys[idx]?.toLowerCase();
-        if (!pk) return null;
-        return {
-          pubKey: pk,
-          name: d.names[idx] ?? "",
-          nip05: d.nip05s[idx] || undefined,
-          picture: d.pictures[idx] ?? null,
-          distance: d.distances[idx] ?? 1000,
-        };
-      };
-      for (let i = 0; i < pairCount; i++) {
-        const rawLeft = pairsState.pairs[i * 2];
-        const rawRight = pairsState.pairs[i * 2 + 1];
-        const rawDir = pairsState.dirs[i] as 1 | 2 | 3;
-        const left = toRef(swapFromWorker ? rawRight : rawLeft);
-        const right = toRef(swapFromWorker ? rawLeft : rawRight);
-        if (!left || !right) continue;
-        const dir: 1 | 2 | 3 =
-          rawDir === 1 ? 1 : swapFromWorker ? (rawDir === 2 ? 3 : 2) : rawDir;
-        if (dir === 1) countedMutual++;
-        else if (dir === 2) countedAToB++;
-        else countedBToA++;
-        rows.push({ left, right, dir });
-      }
-    }
-
-    const pairs = link ? link.pairs : (pairsState?.total ?? 0);
-    const mutual = link ? link.mutual : countedMutual;
-    const aToB = link ? (link.a === b.a ? link.aToB : link.bToA) : countedAToB;
-    const bToA = link ? (link.a === b.a ? link.bToA : link.aToB) : countedBToA;
+    const pairs = link ? link.pairs : (src?.pairs ?? 0);
+    const mutual = link ? link.mutual : (src?.mutual ?? 0);
+    const aToB = link ? (link.a === b.a ? link.aToB : link.bToA) : (src?.aToB ?? 0);
+    const bToA = link ? (link.a === b.a ? link.bToA : link.aToB) : (src?.bToA ?? 0);
 
     return {
       clusterA: {
@@ -1974,8 +1962,10 @@
       mutual,
       aToB,
       bToA,
-      rows,
-      loading: pairsState ? pairsState.loading : true,
+      members: src?.members ?? [],
+      memberCounts: src?.memberCounts ?? { all: 0, mutual: 0, aToB: 0, bToA: 0 },
+      authorHints: src?.authorHints,
+      loading: src ? src.loading : true,
     };
   });
 
@@ -2145,8 +2135,11 @@
         <GlassSelect
           ariaLabel="Cluster labels"
           label="Labels"
-          title="Show cluster topics or top representative users"
-          value={labelMode}
+          title="Choose cluster topics or top representative users"
+          toggleTitle={labelsEnabled ? "Hide cluster labels" : "Show cluster labels"}
+          checked={labelsEnabled}
+          onToggle={toggleLabels}
+          value={labelStyle}
           options={LABEL_MODE_OPTIONS}
           onChange={handleLabelModeChange}
           minMenuWidth={128}
@@ -2167,92 +2160,6 @@
       </div>
     </div>
   </div>
-
-  <!-- Desktop hover preview tooltip for cluster topic pills (zero-gap hover bridge, clickable topics & card) -->
-  {#if hoveredClusterPreview}
-    <div
-      role="tooltip"
-      data-testid="cluster-hover-preview"
-      onpointerenter={() => {
-        hoverCardPointerInside = true;
-        cancelClusterHoverHide();
-      }}
-      onpointerleave={() => {
-        hoverCardPointerInside = false;
-        scheduleClusterHoverHide(140);
-      }}
-      class={`pointer-events-auto fixed z-40 w-[264px] ${hoveredClusterPreview.showAbove ? "pb-2" : "pt-2"}`}
-      style:left={`${hoveredClusterPreview.left}px`}
-      style:top={`${hoveredClusterPreview.top}px`}
-      style:transform={hoveredClusterPreview.showAbove ? "translateY(-100%)" : undefined}
-    >
-      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-      <div
-        onclick={() => {
-          const cid = hoveredClusterPreview.id;
-          dismissClusterHover();
-          renderer?.focusCluster(cid);
-          onSelectCluster?.(cid);
-        }}
-        class="rounded-2xl border glass-popover p-3 text-xs text-slate-100 shadow-2xl cursor-pointer hover:border-white/25 transition-colors"
-      >
-        <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2 min-w-0">
-            <span
-              class="w-2.5 h-2.5 rounded-full shrink-0"
-              style:background-color={hoveredClusterPreview.colorCss}
-            ></span>
-            <span class="font-semibold text-white truncate">{hoveredClusterPreview.title}</span>
-          </div>
-          {#if hoveredClusterPreview.size > 0}
-            <span class="text-[11px] text-slate-400 tabular-nums shrink-0">
-              {formatCompact(hoveredClusterPreview.size)}
-            </span>
-          {/if}
-        </div>
-
-        {#if hoveredClusterPreview.parentLabel}
-          <div class="mt-1 truncate text-[11px] text-slate-300">Subgroup of {hoveredClusterPreview.parentLabel}</div>
-        {/if}
-        {#if hoveredClusterPreview.topic?.languageBreakdown?.length}
-          <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
-            {#each hoveredClusterPreview.topic.languageBreakdown.slice(0, 3) as lang}
-              <span class="px-1.5 py-0.5 rounded-md bg-white/5 border border-white/10">
-                {lang.name} {Math.round(lang.share * 100)}%
-              </span>
-            {/each}
-          </div>
-        {/if}
-
-        {#if hoveredClusterPreview.topic?.topTerms?.length}
-          <div class="mt-2 flex flex-wrap gap-1">
-            {#each hoveredClusterPreview.topic.topTerms.slice(0, 6) as term}
-              <button
-                type="button"
-                data-testid="cluster-hover-topic-btn"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  dismissClusterHover();
-                  openTopicView(term.searchTag);
-                }}
-                class="px-2 py-0.5 rounded-full bg-violet-500/15 hover:bg-amber-400/20 border border-violet-300/25 hover:border-amber-300/60 text-[11px] text-violet-100 hover:text-amber-100 transition-colors cursor-pointer"
-                title={`Highlight #${term.searchTag} authors across the graph`}
-              >
-                #{term.searchTag.toLowerCase()}
-              </button>
-            {/each}
-          </div>
-        {/if}
-
-        {#if hoveredClusterPreview.users.length > 0}
-          <div class="mt-2 text-[11px] text-slate-400 truncate">
-            {hoveredClusterPreview.users.map((u) => u.name || u.pubKey.slice(0, 8)).join(" · ")}
-          </div>
-        {/if}
-        <div class="mt-1.5 text-[10px] text-slate-400/80">Click to explore cluster & topics</div>
-      </div>
-    </div>
-  {/if}
 
   <!-- Lightweight non-blocking hover preview for active cluster connection arcs -->
   {#if hoveredBridgePreview}

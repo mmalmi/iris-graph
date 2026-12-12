@@ -1905,6 +1905,18 @@
                 clusterB={entry.clusterB}
                 summary={bridgeSummariesByKey[entry.key] ?? null}
                 active={isActive}
+                currentUser={normalizedViewAs}
+                {signedInPubKey}
+                {canWrite}
+                {viewerFollowedSet}
+                {viewerMutedSet}
+                onToggleFollow={handleToggleFollow}
+                onToggleMute={handleToggleMute}
+                onLikePost={handleLikePost}
+                onRepostPost={handleRepostPost}
+                onReplyPost={handleReplyPost}
+                onOpenThread={handleOpenThread}
+                onRequireSignIn={() => openSignInModal("create-profile")}
                 onScrollEl={getCardScrollRef(entry.key)}
                 onBack={canGoBackInCard ? handleCardBack : undefined}
                 onClose={closePanel}

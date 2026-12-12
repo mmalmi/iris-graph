@@ -1343,24 +1343,29 @@ test.describe("iris-graph web app E2E", () => {
     await expect(page.getByTestId("community-bridge")).toHaveCount(0);
 
     for (let i = 0; i < 4; i++) await page.getByLabel("Zoom in").click();
-    const tooltip = page.getByTestId("cluster-hover-preview");
+    const clusterCard = page.getByTestId("cluster-topic-card");
+    const hoverCard = page.getByTestId("cluster-hover-preview");
     await expect(async () => {
       const pills = await page.evaluate(() => (window as MapView).pills ?? []);
       expect(pills.length).toBeGreaterThan(0);
+      await page.mouse.move(pills[0]!.x, pills[0]!.y);
+      await page.waitForTimeout(120);
+      await expect(hoverCard).toHaveCount(0);
+
       let foundSubgroup = false;
-      for (const p of pills.slice(0, 14)) {
-        await page.mouse.move(p.x, p.y);
-        await page.waitForTimeout(80);
-        const txt = await tooltip.innerText().catch(() => "");
+      for (const p of pills.filter((item) => item.x > 390).slice(0, 14)) {
+        await page.mouse.click(p.x, p.y);
+        await page.waitForTimeout(120);
+        const txt = await clusterCard.innerText().catch(() => "");
         if (txt.includes("Subgroup of")) {
           foundSubgroup = true;
           break;
         }
       }
       expect(foundSubgroup).toBe(true);
-    }).toPass({ timeout: 12_000 });
-    await tooltip.click({ position: { x: 25, y: 30 }, timeout: 3000 });
-    await expect(page.getByTestId("cluster-topic-card")).toContainText("Subgroup of");
+    }).toPass({ timeout: 15_000 });
+    await expect(hoverCard).toHaveCount(0);
+    await expect(clusterCard).toContainText("Subgroup of");
     await context.close();
   });
 
@@ -1379,8 +1384,35 @@ test.describe("iris-graph web app E2E", () => {
       null,
       { timeout: 25_000 }
     );
+    const labelsCheckbox = page.getByRole("checkbox", { name: "Labels" });
+    await expect(labelsCheckbox).toBeVisible();
+    await expect(labelsCheckbox).toBeChecked();
     const labelBtn = page.getByRole("button", { name: "Cluster labels" });
     await expect(labelBtn).toBeVisible();
+    await expect(labelBtn).toContainText(/Topics/);
+
+    // Dropdown lists Topics and Top users without an Off option; checkbox toggles labels on/off while preserving selection
+    await labelBtn.click();
+    await expect(page.getByRole("option", { name: "Off" })).toHaveCount(0);
+    await expect(page.getByRole("option", { name: "Topics", exact: true })).toBeVisible();
+    await page.getByRole("option", { name: "Top users", exact: true }).click();
+    await expect(labelsCheckbox).toBeChecked();
+    await expect(labelBtn).toContainText(/Top users/);
+
+    await labelsCheckbox.click();
+    await expect(labelsCheckbox).not.toBeChecked();
+    await expect(labelBtn).toContainText(/Top users/);
+
+    await labelsCheckbox.click();
+    await expect(labelsCheckbox).toBeChecked();
+    await expect(labelBtn).toContainText(/Top users/);
+
+    // Picking a mode from the dropdown while unchecked turns labels back on with that mode
+    await labelsCheckbox.click();
+    await expect(labelsCheckbox).not.toBeChecked();
+    await labelBtn.click();
+    await page.getByRole("option", { name: "Topics", exact: true }).click();
+    await expect(labelsCheckbox).toBeChecked();
     await expect(labelBtn).toContainText(/Topics/);
 
     const activeBackBtn = page.locator('[data-card-active="true"] [data-testid="card-back-btn"]');
@@ -1406,9 +1438,14 @@ test.describe("iris-graph web app E2E", () => {
     await expect(page).toHaveURL(/\/$/);
     const bridgeCard = page.locator('[data-card-active="true"] [data-testid="bridge-card"]');
     await expect(bridgeCard).toBeVisible();
-    await expect(bridgeCard.locator('[data-testid="bridge-pair-row"]').first()).toBeVisible({
+    await expect(bridgeCard.getByTestId("bridge-people-strip")).toBeVisible({
       timeout: 10_000,
     });
+    const bridgeShuffleBtn = bridgeCard.getByTestId("bridge-shuffle-btn");
+    if ((await bridgeShuffleBtn.count()) > 0) {
+      await bridgeShuffleBtn.click();
+    }
+    await expect(bridgeCard.getByRole("tab", { name: "Posts" })).toBeVisible();
     await activeBackBtn.click();
     await expect(
       page.locator('[data-card-active="true"] [data-testid="cluster-topic-card"]')

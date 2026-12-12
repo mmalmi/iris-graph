@@ -4,7 +4,7 @@
 // a sparse set of springs with Barnes-Hut or grid repulsion off the UI thread.
 
 import type { GraphTopology } from "../worker/compactGraph";
-import { computeCommunityBridges, extractBridgePairs, type CommunityBridge } from "./bridges";
+import { computeCommunityBridges, extractBridgeMembers, type CommunityBridge } from "./bridges";
 import { detectCommunities } from "./community";
 import { GridRepulsionSolver } from "./gridRepulsion";
 
@@ -43,7 +43,7 @@ export type LayoutWorkerIn =
   | { type: "setMode"; is3D: boolean }
   | { type: "setPaused"; paused: boolean }
   | { type: "reheat" }
-  | { type: "getBridgePairs"; requestId: number; a: number; b: number; limit?: number }
+  | { type: "getBridgeMembers"; requestId: number; a: number; b: number; limit?: number }
   | { type: "stop" };
 
 export type LayoutWorkerOut =
@@ -70,14 +70,21 @@ export type LayoutWorkerOut =
       bridges: CommunityBridge[];
     }
   | {
-      type: "bridgePairs";
+      type: "bridgeMembers";
       runId: number;
       requestId: number;
       a: number;
       b: number;
-      pairs: Uint32Array;
-      dirs: Uint8Array;
-      total: number;
+      members: Uint32Array;
+      masks: Uint8Array;
+      totalAll: number;
+      totalMutual: number;
+      totalAToB: number;
+      totalBToA: number;
+      pairs: number;
+      mutual: number;
+      aToB: number;
+      bToA: number;
     }
   | {
       type: "positions";
@@ -2335,40 +2342,54 @@ self.onmessage = (event: MessageEvent<LayoutWorkerIn>) => {
       if (!paused && N > 1) loop();
       break;
     }
-    case "getBridgePairs": {
+    case "getBridgeMembers": {
       if (!topology || clusterIds.length !== N || lastFollowerCounts.length !== N) {
         self.postMessage({
-          type: "bridgePairs",
+          type: "bridgeMembers",
           runId,
           requestId: msg.requestId,
           a: msg.a,
           b: msg.b,
-          pairs: new Uint32Array(0),
-          dirs: new Uint8Array(0),
-          total: 0,
+          members: new Uint32Array(0),
+          masks: new Uint8Array(0),
+          totalAll: 0,
+          totalMutual: 0,
+          totalAToB: 0,
+          totalBToA: 0,
+          pairs: 0,
+          mutual: 0,
+          aToB: 0,
+          bToA: 0,
         } satisfies LayoutWorkerOut);
         break;
       }
-      const res = extractBridgePairs(
+      const res = extractBridgeMembers(
         topology,
         clusterIds,
         lastFollowerCounts,
         msg.a,
         msg.b,
-        msg.limit ?? 160
+        msg.limit ?? 600
       );
       self.postMessage(
         {
-          type: "bridgePairs",
+          type: "bridgeMembers",
           runId,
           requestId: msg.requestId,
           a: msg.a,
           b: msg.b,
+          members: res.members,
+          masks: res.masks,
+          totalAll: res.totalAll,
+          totalMutual: res.totalMutual,
+          totalAToB: res.totalAToB,
+          totalBToA: res.totalBToA,
           pairs: res.pairs,
-          dirs: res.dirs,
-          total: res.total,
+          mutual: res.mutual,
+          aToB: res.aToB,
+          bToA: res.bToA,
         } satisfies LayoutWorkerOut,
-        [res.pairs.buffer, res.dirs.buffer]
+        [res.members.buffer, res.masks.buffer]
       );
       break;
     }

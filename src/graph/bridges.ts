@@ -10,12 +10,21 @@ export interface CommunityBridge {
   strength: number;
 }
 
-export interface BridgePairsResult {
-  /** Flat interleaved [nodeInA, nodeInB, ...] indices, always with clusterIds[nodeInA] === a and clusterIds[nodeInB] === b. */
-  pairs: Uint32Array;
-  /** Direction per pair: 1 = mutual, 2 = a -> b, 3 = b -> a. */
-  dirs: Uint8Array;
-  total: number;
+export interface BridgeMembersResult {
+  /** Unique participating node indices, interleaved between cluster `a` and `b` and ranked by cross-bridge prominence. */
+  members: Uint32Array;
+  /** Bitmask of cross-bridge directions each member participates in: 1 = mutual, 2 = a -> b, 4 = b -> a. */
+  masks: Uint8Array;
+  /** Exact unique member counts across the full bridge (before `limit` cap). */
+  totalAll: number;
+  totalMutual: number;
+  totalAToB: number;
+  totalBToA: number;
+  /** Exact edge counts across the full bridge. */
+  pairs: number;
+  mutual: number;
+  aToB: number;
+  bToA: number;
 }
 
 /**
@@ -101,43 +110,58 @@ export function computeCommunityBridges(
 }
 
 /**
- * Extract prioritized real cross-community follow pairs between communities `a` and `b`
- * on demand when opening a BridgeCard. Every emitted pair keeps `a`'s member in column 0
- * and `b`'s member in column 1, sorted mutual-first then by combined cross-bridge prominence.
+ * Extract unique participating bridge members between communities `a` and `b` on demand
+ * when opening a BridgeCard. Ranks members on both sides by cross-bridge strength,
+ * guarantees coverage across mutual / a->b / b->a directions, and interleaves `a` and `b`
+ * so both connected clusters appear fairly in the horizontal People strip and Posts feed.
  */
-export function extractBridgePairs(
+export function extractBridgeMembers(
   { edges, edgeFlags }: GraphTopology,
   ids: Uint16Array,
   followerCounts: Uint32Array,
   a: number,
   b: number,
-  limit = 160
-): BridgePairsResult {
-  if (a === b || a < 0 || b < 0) {
-    return { pairs: new Uint32Array(0), dirs: new Uint8Array(0), total: 0 };
+  limit = 600
+): BridgeMembersResult {
+  const empty: BridgeMembersResult = {
+    members: new Uint32Array(0),
+    masks: new Uint8Array(0),
+    totalAll: 0,
+    totalMutual: 0,
+    totalAToB: 0,
+    totalBToA: 0,
+    pairs: 0,
+    mutual: 0,
+    aToB: 0,
+    bToA: 0,
+  };
+  if (a === b || a < 0 || b < 0) return empty;
+
+  interface NodeAcc {
+    idx: number;
+    side: 0 | 1;
+    mask: number;
+    deg: number;
+    mutualDeg: number;
   }
 
-  // First pass: count cross-bridge degree per participating endpoint so true bridge hubs rank first.
-  const crossDeg = new Map<number, number>();
-  let total = 0;
-  for (let e = 0; e < edgeFlags.length; e++) {
-    const u = edges[e * 2];
-    const v = edges[e * 2 + 1];
-    const cu = ids[u];
-    const cv = ids[v];
-    if (!((cu === a && cv === b) || (cu === b && cv === a))) continue;
-    total++;
-    const bonus = edgeFlags[e] & 1 ? 2 : 1;
-    crossDeg.set(u, (crossDeg.get(u) ?? 0) + bonus);
-    crossDeg.set(v, (crossDeg.get(v) ?? 0) + bonus);
-  }
+  const accByNode = new Map<number, NodeAcc>();
+  let pairs = 0;
+  let mutual = 0;
+  let aToB = 0;
+  let bToA = 0;
 
-  if (total === 0) {
-    return { pairs: new Uint32Array(0), dirs: new Uint8Array(0), total: 0 };
-  }
+  const touch = (idx: number, side: 0 | 1, bit: number, isMutual: boolean) => {
+    let acc = accByNode.get(idx);
+    if (!acc) {
+      acc = { idx, side, mask: 0, deg: 0, mutualDeg: 0 };
+      accByNode.set(idx, acc);
+    }
+    acc.mask |= bit;
+    acc.deg += isMutual ? 2 : 1;
+    if (isMutual) acc.mutualDeg++;
+  };
 
-  type CandidateRow = { nodeA: number; nodeB: number; dir: 1 | 2 | 3; score: number };
-  const byDir: Record<1 | 2 | 3, CandidateRow[]> = { 1: [], 2: [], 3: [] };
   for (let e = 0; e < edgeFlags.length; e++) {
     const u = edges[e * 2];
     const v = edges[e * 2 + 1];
@@ -145,94 +169,118 @@ export function extractBridgePairs(
     const cv = ids[v];
     let nodeA: number;
     let nodeB: number;
-    let dir: 1 | 2 | 3;
+    let bit: number;
+    const isMutual = (edgeFlags[e] & 1) !== 0;
     if (cu === a && cv === b) {
       nodeA = u;
       nodeB = v;
-      dir = edgeFlags[e] & 1 ? 1 : 2;
+      bit = isMutual ? 1 : 2;
     } else if (cu === b && cv === a) {
       nodeA = v;
       nodeB = u;
-      dir = edgeFlags[e] & 1 ? 1 : 3;
+      bit = isMutual ? 1 : 4;
     } else {
       continue;
     }
-    const du = crossDeg.get(nodeA) ?? 1;
-    const dv = crossDeg.get(nodeB) ?? 1;
-    const harmonicCross = (2 * du * dv) / (du + dv);
-    const pop = Math.log1p(followerCounts[nodeA] ?? 0) + Math.log1p(followerCounts[nodeB] ?? 0);
-    const score = (dir === 1 ? 1.4 : 1.0) * (Math.log1p(harmonicCross) * 18 + pop);
-    byDir[dir].push({ nodeA, nodeB, dir, score });
+    pairs++;
+    if (bit === 1) mutual++;
+    else if (bit === 2) aToB++;
+    else bToA++;
+    touch(nodeA, 0, bit, isMutual);
+    touch(nodeB, 1, bit, isMutual);
   }
 
-  const pickDiverse = (bucket: CandidateRow[], cap: number): CandidateRow[] => {
-    if (bucket.length === 0 || cap <= 0) return [];
-    bucket.sort((x, y) => y.score - x.score || x.nodeA - y.nodeA || x.nodeB - y.nodeB);
-    const pool = bucket.length > cap * 6 ? bucket.slice(0, cap * 6) : bucket;
-    const picked: CandidateRow[] = [];
-    const used = new Uint8Array(pool.length);
-    const seenA = new Map<number, number>();
-    const seenB = new Map<number, number>();
-    const want = Math.min(pool.length, cap);
-    for (let k = 0; k < want; k++) {
-      let bestIdx = -1;
-      let bestEff = -1;
-      for (let i = 0; i < pool.length; i++) {
-        if (used[i]) continue;
-        const r = pool[i];
-        const penalty = 1 + (seenA.get(r.nodeA) ?? 0) * 1.15 + (seenB.get(r.nodeB) ?? 0) * 1.15;
-        const eff = r.score / penalty;
-        if (eff > bestEff) {
-          bestEff = eff;
-          bestIdx = i;
-        }
+  if (pairs === 0) return empty;
+
+  interface ScoredMember {
+    idx: number;
+    side: 0 | 1;
+    mask: number;
+    score: number;
+  }
+
+  let totalMutual = 0;
+  let totalAToB = 0;
+  let totalBToA = 0;
+  const sideA: ScoredMember[] = [];
+  const sideB: ScoredMember[] = [];
+
+  for (const acc of accByNode.values()) {
+    if (acc.mask & 1) totalMutual++;
+    if (acc.mask & 2) totalAToB++;
+    if (acc.mask & 4) totalBToA++;
+    const score =
+      Math.log1p(acc.deg) * 20 +
+      Math.log1p(acc.mutualDeg) * 14 +
+      Math.log1p(followerCounts[acc.idx] ?? 0) * 1.4;
+    const item: ScoredMember = { idx: acc.idx, side: acc.side, mask: acc.mask, score };
+    if (acc.side === 0) sideA.push(item);
+    else sideB.push(item);
+  }
+
+  const cmp = (x: ScoredMember, y: ScoredMember) => y.score - x.score || x.idx - y.idx;
+  sideA.sort(cmp);
+  sideB.sort(cmp);
+
+  // Interleave A and B so both clusters are equally represented at every prefix length.
+  const interleaved: ScoredMember[] = [];
+  const maxSide = Math.max(sideA.length, sideB.length);
+  for (let i = 0; i < maxSide; i++) {
+    if (i < sideA.length) interleaved.push(sideA[i]);
+    if (i < sideB.length) interleaved.push(sideB[i]);
+  }
+
+  const cap = Math.min(interleaved.length, Math.max(1, limit));
+  let selected: ScoredMember[];
+  if (interleaved.length <= cap) {
+    selected = interleaved;
+  } else {
+    // Ensure each present direction (mutual, a->b, b->a) retains strong representation inside the cap.
+    const pickedSet = new Set<number>();
+    const chosen: ScoredMember[] = [];
+    const addByBit = (bit: number, quota: number) => {
+      let added = 0;
+      for (let i = 0; i < interleaved.length && added < quota; i++) {
+        const m = interleaved[i];
+        if ((m.mask & bit) === 0 || pickedSet.has(m.idx)) continue;
+        pickedSet.add(m.idx);
+        chosen.push(m);
+        added++;
       }
-      if (bestIdx < 0) break;
-      used[bestIdx] = 1;
-      const chosen = pool[bestIdx];
-      picked.push(chosen);
-      seenA.set(chosen.nodeA, (seenA.get(chosen.nodeA) ?? 0) + 1);
-      seenB.set(chosen.nodeB, (seenB.get(chosen.nodeB) ?? 0) + 1);
+    };
+    addByBit(1, Math.floor(cap * 0.5));
+    addByBit(2, Math.floor(cap * 0.25));
+    addByBit(4, Math.floor(cap * 0.25));
+    for (let i = 0; i < interleaved.length && chosen.length < cap; i++) {
+      const m = interleaved[i];
+      if (pickedSet.has(m.idx)) continue;
+      pickedSet.add(m.idx);
+      chosen.push(m);
     }
-    return picked;
-  };
-
-  const outCap = Math.min(total, Math.max(1, limit));
-  // Reserve balanced representation for every active direction so All / ↔ / → / ← tabs all populate cleanly.
-  const baseMutual = Math.min(byDir[1].length, Math.ceil(outCap * 0.44));
-  const baseAToB = Math.min(byDir[2].length, Math.floor(outCap * 0.28));
-  const baseBToA = Math.min(byDir[3].length, Math.floor(outCap * 0.28));
-  let rem = outCap - (baseMutual + baseAToB + baseBToA);
-  let cap1 = baseMutual;
-  let cap2 = baseAToB;
-  let cap3 = baseBToA;
-  if (rem > 0 && byDir[1].length > cap1) {
-    const add = Math.min(rem, byDir[1].length - cap1);
-    cap1 += add;
-    rem -= add;
-  }
-  if (rem > 0 && byDir[2].length > cap2) {
-    const add = Math.min(rem, byDir[2].length - cap2);
-    cap2 += add;
-    rem -= add;
-  }
-  if (rem > 0 && byDir[3].length > cap3) {
-    const add = Math.min(rem, byDir[3].length - cap3);
-    cap3 += add;
-    rem -= add;
+    // Preserve natural interleaved rank order
+    const order = new Map<number, number>();
+    for (let i = 0; i < interleaved.length; i++) order.set(interleaved[i].idx, i);
+    chosen.sort((x, y) => (order.get(x.idx) ?? 0) - (order.get(y.idx) ?? 0));
+    selected = chosen;
   }
 
-  const picked1 = pickDiverse(byDir[1], cap1);
-  const picked2 = pickDiverse(byDir[2], cap2);
-  const picked3 = pickDiverse(byDir[3], cap3);
-  const selected = [...picked1, ...picked2, ...picked3];
-
-  const pairs = new Uint32Array(selected.length * 2);
-  const dirs = new Uint8Array(selected.length);
+  const members = new Uint32Array(selected.length);
+  const masks = new Uint8Array(selected.length);
   for (let i = 0; i < selected.length; i++) {
-    pairs[i * 2] = selected[i].nodeA;
-    pairs[i * 2 + 1] = selected[i].nodeB;
-    dirs[i] = selected[i].dir;
+    members[i] = selected[i].idx;
+    masks[i] = selected[i].mask;
   }
-  return { pairs, dirs, total };
+
+  return {
+    members,
+    masks,
+    totalAll: accByNode.size,
+    totalMutual,
+    totalAToB,
+    totalBToA,
+    pairs,
+    mutual,
+    aToB,
+    bToA,
+  };
 }
