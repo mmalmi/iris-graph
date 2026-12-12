@@ -12,9 +12,10 @@ export const DEFAULT_GRAPH_RELAYS = [
 ] as const;
 
 export type GraphDisplayColorMode = "clusters" | "distance";
-export type GraphLabelMode = "off" | "users" | "topics";
+export type ActiveGraphLabelMode = "users" | "topics";
+export type GraphLabelMode = "off" | ActiveGraphLabelMode;
 
-export const DEFAULT_GRAPH_LABEL_MODE: GraphLabelMode = "topics";
+export const DEFAULT_GRAPH_LABEL_MODE: ActiveGraphLabelMode = "topics";
 export const VALID_GRAPH_LABEL_MODES = new Set<GraphLabelMode>(["off", "users", "topics"]);
 
 export const INFINITE_GRAPH_DISTANCE = 1000;
@@ -85,6 +86,7 @@ export interface GraphAppSettings {
   autoplayVideos: boolean;
   showClusterLabels: boolean;
   graphLabelMode: GraphLabelMode;
+  graphLabelStyle: ActiveGraphLabelMode;
   graphMaxDistance: number;
   graphNodeLimit: number | null;
   graphColorMode: GraphDisplayColorMode;
@@ -110,6 +112,7 @@ export const DEFAULT_APP_SETTINGS: GraphAppSettings = {
   autoplayVideos: true,
   showClusterLabels: false,
   graphLabelMode: DEFAULT_GRAPH_LABEL_MODE,
+  graphLabelStyle: DEFAULT_GRAPH_LABEL_MODE,
   graphMaxDistance: INFINITE_GRAPH_DISTANCE,
   graphNodeLimit: null,
   graphColorMode: "clusters",
@@ -179,6 +182,12 @@ export function normalizeAppSettings(raw: unknown): GraphAppSettings {
       : obj.showClusterLabels === true
         ? "users"
         : DEFAULT_APP_SETTINGS.graphLabelMode;
+  const graphLabelStyle: ActiveGraphLabelMode =
+    graphLabelMode !== "off"
+      ? graphLabelMode
+      : obj.graphLabelStyle === "users" || obj.graphLabelStyle === "topics"
+        ? obj.graphLabelStyle
+        : DEFAULT_GRAPH_LABEL_MODE;
   const primaryCurrency: ExchangeRateCurrency = isValidCurrency(obj.primaryCurrency)
     ? obj.primaryCurrency
     : DEFAULT_APP_SETTINGS.primaryCurrency;
@@ -205,6 +214,7 @@ export function normalizeAppSettings(raw: unknown): GraphAppSettings {
     autoplayVideos: obj.autoplayVideos !== false,
     showClusterLabels: graphLabelMode === "users",
     graphLabelMode,
+    graphLabelStyle,
     graphMaxDistance,
     graphNodeLimit,
     graphColorMode,
@@ -232,6 +242,7 @@ function cloneSettings(s: GraphAppSettings): GraphAppSettings {
     autoplayVideos: s.autoplayVideos,
     showClusterLabels: s.showClusterLabels,
     graphLabelMode: s.graphLabelMode,
+    graphLabelStyle: s.graphLabelStyle,
     graphMaxDistance: s.graphMaxDistance,
     graphNodeLimit: s.graphNodeLimit,
     graphColorMode: s.graphColorMode,

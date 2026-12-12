@@ -283,6 +283,7 @@ describe("examples settings store", () => {
     expect(settingsStore.getState().showAvatars).toBe(true);
     expect(settingsStore.getState().showClusterLabels).toBe(false);
     expect(settingsStore.getState().graphLabelMode).toBe("topics");
+    expect(settingsStore.getState().graphLabelStyle).toBe("topics");
     expect(settingsStore.getState().graphMaxDistance).toBe(INFINITE_GRAPH_DISTANCE);
     expect(settingsStore.getState().graphNodeLimit).toBeNull();
     expect(settingsStore.getState().graphColorMode).toBe("clusters");
@@ -311,6 +312,7 @@ describe("examples settings store", () => {
       showAvatars: false,
       showClusterLabels: true,
       graphLabelMode: "users",
+      graphLabelStyle: "users",
       graphMaxDistance: 2,
       graphNodeLimit: 10000,
       graphColorMode: "distance",
@@ -318,6 +320,26 @@ describe("examples settings store", () => {
       graph3DFlyMode: true,
       liveEnabled: false,
       liveFeedOpen: false,
+    });
+
+    // Turning labels off remembers the last active label style ("users" vs "topics")
+    settingsStore.update({ graphLabelMode: "off" });
+    expect(settingsStore.getState()).toMatchObject({
+      showClusterLabels: false,
+      graphLabelMode: "off",
+      graphLabelStyle: "users",
+    });
+    expect(normalizeAppSettings({ graphLabelMode: "off", graphLabelStyle: "users" })).toMatchObject({
+      graphLabelMode: "off",
+      graphLabelStyle: "users",
+    });
+    expect(normalizeAppSettings({ graphLabelMode: "off" })).toMatchObject({
+      graphLabelMode: "off",
+      graphLabelStyle: "topics",
+    });
+    expect(normalizeAppSettings({ graphLabelMode: "topics", graphLabelStyle: "users" })).toMatchObject({
+      graphLabelMode: "topics",
+      graphLabelStyle: "topics",
     });
 
     // Compact node limit ladder (1k, 10k, 50k, 100k, 500k, ∞) & device-aware defaults

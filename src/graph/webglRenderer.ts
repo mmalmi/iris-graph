@@ -1330,12 +1330,6 @@ export interface RendererCallbacks {
     clusterId: number,
     clusterLabel: string
   ) => void;
-  onHoverCluster?: (
-    clusterId: number,
-    anchorX: number,
-    anchorY: number,
-    anchorH: number
-  ) => void;
   onClickCluster?: (clusterId: number) => void;
   onClickNode?: (index: number, liveEvent?: LiveLabelEventRef) => void;
   onClickBackground?: () => void;
@@ -8823,7 +8817,6 @@ export class NetworkGraphRenderer {
       if (cameraMoving) {
         if (this.hoveredClusterId >= 0 && (!this.dragging || this.dragMoved)) {
           this.hoveredClusterId = -1;
-          this.callbacks.onHoverCluster?.(-1, 0, 0, 0);
         }
         this.clearHoveredBridge();
         this.webglDirty = true;
@@ -9022,18 +9015,8 @@ export class NetworkGraphRenderer {
         this.labelsDirty = true;
         const cid = hit >= 0 ? (this.clusterIds[hit] ?? 0) : -1;
         this.callbacks.onHoverNode?.(hit, x, y, cid, cid >= 0 ? this.clusterLabelFor(cid) : "");
-        if (clusterHit !== prevCluster) {
-          if (clusterHit >= 0 && hoveredTopicBox) {
-            this.requestBridgeNeighborTopics(clusterHit);
-            this.callbacks.onHoverCluster?.(
-              clusterHit,
-              hoveredTopicBox.x + hoveredTopicBox.w * 0.5,
-              hoveredTopicBox.y,
-              hoveredTopicBox.h
-            );
-          } else {
-            this.callbacks.onHoverCluster?.(-1, 0, 0, 0);
-          }
+        if (clusterHit !== prevCluster && clusterHit >= 0 && hoveredTopicBox) {
+          this.requestBridgeNeighborTopics(clusterHit);
         }
       } else if (!hoveredBridge && hit < 0 && clusterHit < 0 && allowCursorUpdate) {
         el.style.cursor = "grab";
@@ -9598,7 +9581,6 @@ export class NetworkGraphRenderer {
         this.hoveredClusterId = -1;
         this.labelsDirty = true;
         this.callbacks.onHoverNode?.(-1, 0, 0, -1, "");
-        this.callbacks.onHoverCluster?.(-1, 0, 0, 0);
       }
     };
 
