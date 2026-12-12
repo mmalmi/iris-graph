@@ -36,6 +36,8 @@ import {
   TOPIC_DIM,
   computeClusterTopicBadgeAlpha,
   computeVoidReturnDirection,
+  formatClusterFallbackLabel,
+  resolveClusterDisplayTitle,
   type CameraBasis3D,
 } from "../src/graph/webglRenderer";
 import { FastProfileStore } from "../src/worker/profileIndex";
@@ -72,6 +74,51 @@ describe("placeholder display name resolution", () => {
     expect(resolved.isPlaceholder).toBe(true);
     expect(resolved.text).toBe(formatDisplayName("", SAMPLE_PUBKEY, "_@iris.to"));
     expect(resolved.text.length).toBeGreaterThan(3);
+  });
+
+  it("falls back to Cluster N / Cluster N.M instead of top-user names when Topics style is selected", () => {
+    expect(formatClusterFallbackLabel(0)).toBe("Cluster 1");
+    expect(formatClusterFallbackLabel(912, 3, 2)).toBe("Cluster 4.2");
+
+    expect(
+      resolveClusterDisplayTitle({
+        clusterId: 13,
+        topicLabel: "",
+        usersLabel: "Alice · Bob",
+        fallbackLabel: "Cluster 14",
+        preferTopics: true,
+      })
+    ).toBe("Cluster 14");
+
+    expect(
+      resolveClusterDisplayTitle({
+        clusterId: 912,
+        topicLabel: undefined,
+        usersLabel: "Alice",
+        fallbackLabel: "Cluster 4.2",
+        preferTopics: true,
+      })
+    ).toBe("Cluster 4.2");
+
+    expect(
+      resolveClusterDisplayTitle({
+        clusterId: 13,
+        topicLabel: "Thai · #siamstr",
+        usersLabel: "Alice · Bob",
+        fallbackLabel: "Cluster 14",
+        preferTopics: true,
+      })
+    ).toBe("Thai · #siamstr");
+
+    expect(
+      resolveClusterDisplayTitle({
+        clusterId: 13,
+        topicLabel: "",
+        usersLabel: "Alice · Bob",
+        fallbackLabel: "Cluster 14",
+        preferTopics: false,
+      })
+    ).toBe("Alice · Bob");
   });
 });
 

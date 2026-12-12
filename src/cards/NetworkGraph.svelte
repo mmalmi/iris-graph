@@ -12,6 +12,7 @@
     EDGE_MUTUAL_CSS,
     EDGE_OUTGOING_CSS,
     NetworkGraphRenderer,
+    resolveClusterDisplayTitle,
     type GraphColorMode,
     type ClusterSummary,
     type SpotlightSummary,
@@ -727,6 +728,10 @@
   });
 
   $effect(() => {
+    renderer?.setPreferTopicClusterTitles(labelStyle === "topics");
+  });
+
+  $effect(() => {
     const enabled = showClusterTopics;
     const rev = clustersRevision;
     const r = renderer;
@@ -761,6 +766,28 @@
     });
     topicLabelSession = session;
     session.addClusters(reqs);
+    // Ensure any already-open cluster, bridge, or selected profile's cluster is sampled too.
+    const extraVisibleIds: number[] = [];
+    const curCid = untrack(() => activeClusterId);
+    if (curCid !== null) {
+      extraVisibleIds.push(curCid);
+      for (const link of r.getBridgesForCluster(curCid)) {
+        extraVisibleIds.push(link.a, link.b);
+      }
+    }
+    const curBridge = untrack(() => activeBridge);
+    if (curBridge) extraVisibleIds.push(curBridge.a, curBridge.b);
+    const curPk = untrack(() => selectedPubKey);
+    if (curPk) {
+      const idx = pubKeyIndexMap.get(curPk.toLowerCase());
+      if (idx !== undefined) {
+        const pkCid = r.getClusterIdForNode(idx);
+        if (pkCid >= 0) extraVisibleIds.push(pkCid);
+      }
+    }
+    if (extraVisibleIds.length > 0) {
+      r.requestClusterTopicsIfMissing(extraVisibleIds);
+    }
     return () => {
       topicLabelGeneration++;
       session.cancel();
@@ -1733,11 +1760,14 @@
   }
 
   function resolveClusterTitle(clusterId: number): string {
-    return (
-      clusterTopicLabelsMap.get(clusterId)?.label ||
-      clusterSummaryById.get(clusterId)?.label ||
-      `Cluster ${clusterId + 1}`
-    );
+    const summary = clusterSummaryById.get(clusterId);
+    return resolveClusterDisplayTitle({
+      clusterId,
+      topicLabel: clusterTopicLabelsMap.get(clusterId)?.label,
+      usersLabel: summary?.label,
+      fallbackLabel: summary?.fallbackLabel,
+      preferTopics: labelStyle === "topics",
+    });
   }
 
   function parentLabel(summary: ClusterSummary | undefined): string | undefined {
@@ -2023,12 +2053,11 @@
       .sort((a, b) => b[1] - a[1])
       .slice(0, 4)
       .map(([cid, count]) => {
-        const topic = clusterTopicLabelsMap.get(cid);
         const summary = clusterSummaryById.get(cid);
         return {
           id: cid,
           count,
-          label: topic?.label || summary?.label || `Cluster ${cid + 1}`,
+          label: resolveClusterTitle(cid),
           colorCss: summary?.colorCss ?? "#a78bfa",
         };
       });
@@ -2041,6 +2070,26 @@
       authors,
       authorHints,
     };
+  });
+
+  $effect(() => {
+    if (!showClusterTopics || !topicViewSummary || !renderer) return;
+    const ids = topicViewSummary.topClusters.map((c) => c.id);
+    if (ids.length > 0) {
+      renderer.requestClusterTopicsIfMissing(ids);
+    }
+  });
+
+  $effect(() => {
+    if (!showClusterTopics || !selectedPubKey || !renderer) return;
+    void graphDataRevision;
+    void clustersRevision;
+    const idx = pubKeyIndexMap.get(selectedPubKey.toLowerCase());
+    if (idx === undefined) return;
+    const cid = renderer.getClusterIdForNode(idx);
+    if (cid >= 0) {
+      renderer.requestClusterTopicsIfMissing([cid]);
+    }
   });
 
   $effect(() => {
@@ -2061,6 +2110,7 @@
     void graphDataRevision;
     void clustersRevision;
     const labelsMap = clusterTopicLabelsMap;
+    const preferTopics = labelStyle === "topics";
     const pkMap = pubKeyIndexMap;
     const r = renderer;
     onClusterLookupChange?.((pubKey: string): ProfileClusterBadge | null => {
@@ -2072,7 +2122,13 @@
       const info = r.getClusterInfoById(cid);
       if (!info) return null;
       const topic = labelsMap.get(cid);
-      const label = topic?.label || info.label;
+      const label = resolveClusterDisplayTitle({
+        clusterId: cid,
+        topicLabel: topic?.label,
+        usersLabel: info.label,
+        fallbackLabel: info.fallbackLabel,
+        preferTopics,
+      });
       if (!label) return null;
       return { id: cid, label, colorCss: info.colorCss };
     });

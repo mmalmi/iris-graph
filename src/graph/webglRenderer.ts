@@ -94,7 +94,33 @@ export interface ClusterSummary {
   id: number;
   size: number;
   label: string;
+  fallbackLabel: string;
   colorCss: string;
+}
+
+export function formatClusterFallbackLabel(
+  clusterId: number,
+  parentId?: number,
+  subOrdinal?: number
+): string {
+  if (parentId !== undefined && subOrdinal !== undefined && subOrdinal > 0) {
+    return `Cluster ${parentId + 1}.${subOrdinal}`;
+  }
+  return `Cluster ${clusterId + 1}`;
+}
+
+export function resolveClusterDisplayTitle(options: {
+  clusterId: number;
+  topicLabel?: string | null;
+  usersLabel?: string | null;
+  fallbackLabel?: string | null;
+  preferTopics: boolean;
+}): string {
+  const topic = options.topicLabel?.trim();
+  if (topic) return topic;
+  const fallback = options.fallbackLabel?.trim() || `Cluster ${options.clusterId + 1}`;
+  if (options.preferTopics) return fallback;
+  return options.usersLabel?.trim() || fallback;
 }
 
 export interface VoidReturnIndicator {
@@ -1349,6 +1375,7 @@ interface ClusterDisplayInfo {
   id: number;
   size: number;
   label: string;
+  fallbackLabel: string;
   isPlaceholder: boolean;
   representativeIndices: number[];
   colorRgb: [number, number, number];
@@ -1746,6 +1773,7 @@ export class NetworkGraphRenderer {
   private showLabels = true;
   private showClusterLabels = false;
   private showClusterTopicLabels = false;
+  private preferTopicClusterTitles = true;
   private clusterTopicLabels = new Map<number, ClusterTopicLabel>();
   private clusterTopicAnim = new Map<
     number,
@@ -2138,13 +2166,16 @@ export class NetworkGraphRenderer {
   }
 
   private clusterLabelFor(cid: number): string {
-    if (this.showClusterTopicLabels) {
-      const topic = this.clusterTopicLabels.get(cid);
-      if (topic?.label) return topic.label;
-    }
     const info = this.clusterInfoById.get(cid);
-    if (info) return info.label;
-    return `Cluster ${cid + 1}`;
+    return resolveClusterDisplayTitle({
+      clusterId: cid,
+      topicLabel: this.showClusterTopicLabels || this.preferTopicClusterTitles
+        ? this.clusterTopicLabels.get(cid)?.label
+        : undefined,
+      usersLabel: info?.label,
+      fallbackLabel: info?.fallbackLabel,
+      preferTopics: this.showClusterTopicLabels || this.preferTopicClusterTitles,
+    });
   }
 
   private drawRootCommunityRing(
@@ -2669,33 +2700,39 @@ export class NetworkGraphRenderer {
     return this.bridgeByKey.get(NetworkGraphRenderer.bridgeKey(a, b)) ?? null;
   }
 
-  private requestBridgeNeighborTopics(clusterId: number): void {
-    if (!this.showClusterTopicLabels || !this.callbacks.onRequestClusterTopics) return;
-    const links = this.getBridgesForCluster(clusterId);
-    if (links.length === 0) return;
+  requestClusterTopicsIfMissing(clusterIds: readonly number[]): void {
+    if (!this.showClusterTopicLabels || !this.callbacks.onRequestClusterTopics || clusterIds.length === 0) {
+      return;
+    }
     const missing: number[] = [];
     const seen = new Set<number>();
-    const maybeAdd = (cid: number) => {
+    for (let i = 0; i < clusterIds.length; i++) {
+      const cid = clusterIds[i];
       if (
         seen.has(cid) ||
         this.requestedTopicClusterIds.has(cid) ||
         this.clusterTopicLabels.has(cid) ||
         !this.clusterInfoById.has(cid)
       ) {
-        return;
+        continue;
       }
       seen.add(cid);
       missing.push(cid);
-    };
-    maybeAdd(clusterId);
-    for (let i = 0; i < links.length; i++) {
-      maybeAdd(links[i].a);
-      maybeAdd(links[i].b);
     }
     if (missing.length > 0) {
       this.markClusterTopicsRequested(missing);
       this.callbacks.onRequestClusterTopics(missing);
     }
+  }
+
+  private requestBridgeNeighborTopics(clusterId: number): void {
+    if (!this.showClusterTopicLabels || !this.callbacks.onRequestClusterTopics) return;
+    const links = this.getBridgesForCluster(clusterId);
+    const ids: number[] = [clusterId];
+    for (let i = 0; i < links.length; i++) {
+      ids.push(links[i].a, links[i].b);
+    }
+    this.requestClusterTopicsIfMissing(ids);
   }
 
   setActiveClusterId(clusterId: number | null): void {
@@ -2846,11 +2883,13 @@ export class NetworkGraphRenderer {
           truncateCodePoints(formatDisplayName("", data.pubKeys[m0], data.nip05s[m0]), 16)
         );
       }
-      const label = hubNames.length > 0 ? hubNames.join(" · ") : `Cluster ${c + 1}`;
+      const fallbackLabel = formatClusterFallbackLabel(c);
+      const label = hubNames.length > 0 ? hubNames.join(" · ") : fallbackLabel;
       const info: ClusterDisplayInfo = {
         id: c,
         size,
         label,
+        fallbackLabel,
         isPlaceholder,
         representativeIndices: repIndices,
         colorRgb: colorForClusterRgb(c),
@@ -2883,14 +2922,18 @@ export class NetworkGraphRenderer {
     const ranked = Array.from(children.entries())
       .filter(([, child]) => child.size >= 18 && child.size <= child.parent.size * 0.9)
       .sort((a, b) => b[1].size - a[1].size);
+    const subOrdinalByParent = new Map<number, number>();
     for (const [id, { parent, size, rep }] of ranked.slice(0, MAX_INFO_CLUSTERS)) {
       const accent = colorForClusterRgb(id);
       const rgb = parent.colorRgb.map((v, k) => 0.56 * v + 0.44 * accent[k]) as [number, number, number];
+      const subOrdinal = (subOrdinalByParent.get(parent.id) ?? 0) + 1;
+      subOrdinalByParent.set(parent.id, subOrdinal);
       const info: ClusterDisplayInfo = {
         id, parent, size, cx: 0, cy: 0, cz: 0, radius: 32, colorRgb: rgb,
         colorCss: rgbTupleToCss(rgb), representativeIndices: [rep],
         isPlaceholder: !hasRealDisplayName(data.names[rep], data.nip05s[rep]),
         label: truncateCodePoints(formatDisplayName(data.names[rep], data.pubKeys[rep], data.nip05s[rep]), 18),
+        fallbackLabel: formatClusterFallbackLabel(id, parent.id, subOrdinal),
       };
       this.clusterInfoById.set(id, info);
       infos.push(info);
@@ -2934,7 +2977,14 @@ export class NetworkGraphRenderer {
     this.clusterRepIndices = reps;
     this.primaryClusterRepCount = primaryCount;
     this.callbacks.onClustersChange?.(
-      infos.map((c) => ({ id: c.id, parentId: c.parent?.id, size: c.size, label: c.label, colorCss: c.colorCss })),
+      infos.map((c) => ({
+        id: c.id,
+        parentId: c.parent?.id,
+        size: c.size,
+        label: c.label,
+        fallbackLabel: c.fallbackLabel,
+        colorCss: c.colorCss,
+      })),
       this.overviewCount
     );
 
@@ -3860,6 +3910,12 @@ export class NetworkGraphRenderer {
     this.labelsDirty = true;
   }
 
+  setPreferTopicClusterTitles(prefer: boolean): void {
+    if (this.preferTopicClusterTitles === prefer) return;
+    this.preferTopicClusterTitles = prefer;
+    this.labelsDirty = true;
+  }
+
   setClusterTopicLabels(labels: ReadonlyMap<number, ClusterTopicLabel>): void {
     this.clusterTopicLabels = new Map(labels);
     this.labelsDirty = true;
@@ -3909,6 +3965,7 @@ export class NetworkGraphRenderer {
     id: number;
     size: number;
     label: string;
+    fallbackLabel: string;
     colorCss: string;
     colorRgb: [number, number, number];
     representativeIndices: number[];
@@ -3919,6 +3976,7 @@ export class NetworkGraphRenderer {
       id: info.id,
       size: info.size,
       label: info.label,
+      fallbackLabel: info.fallbackLabel,
       colorCss: info.colorCss,
       colorRgb: info.colorRgb,
       representativeIndices: [...info.representativeIndices],
@@ -7315,10 +7373,10 @@ export class NetworkGraphRenderer {
         let rawLabel = topic?.label || "";
         let isFallback = false;
         if (!rawLabel) {
-          // Wait for topic sampling to settle before falling back to representative names
-          // so zoomed-in subgroups never flash user names and morph into topics mid-zoom.
-          if (this.settledTopicClusterIds.has(info.id) && !info.isPlaceholder && info.label) {
-            rawLabel = info.label.split(" · ")[0] ?? info.label;
+          // Wait for topic sampling to settle before falling back to `Cluster N`
+          // so clusters never flash numbered placeholders and morph into topics mid-zoom.
+          if (this.settledTopicClusterIds.has(info.id)) {
+            rawLabel = info.fallbackLabel;
             isFallback = true;
           } else if (!prevAnim) {
             continue;
