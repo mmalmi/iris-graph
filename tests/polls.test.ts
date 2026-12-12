@@ -8,6 +8,13 @@ import {
 } from "@iris/nostr-content/polls";
 import { tallySocialGraphPollResponses } from "../src/utils/pollResponses";
 import { createReportDraft, REPORT_EVENT_KIND } from "../src/utils/reporting";
+import {
+  buildIrisEventUrl,
+  classifyEventCategory,
+  extractEventPreview,
+  P2P_ALLOWED_KINDS,
+  SOCIAL_LIVE_KINDS,
+} from "../src/utils/liveActivityStream";
 import { getLongformMetadata, PROFILE_INTERACTION_KINDS } from "../src/utils/noteParser";
 
 const VIEWER = "1".repeat(64);
@@ -83,5 +90,35 @@ describe("iris-graph NIP-88 polls and shared iris-kit helpers", () => {
       summary: null,
       image: null,
     });
+  });
+
+  it("includes kind 1068 polls and kind 1018 votes in live whisper stream previews and links", () => {
+    expect(SOCIAL_LIVE_KINDS).toContain(POLL_KIND);
+    expect(SOCIAL_LIVE_KINDS).toContain(POLL_RESPONSE_KIND);
+    expect(P2P_ALLOWED_KINDS).toContain(POLL_KIND);
+    expect(P2P_ALLOWED_KINDS).toContain(POLL_RESPONSE_KIND);
+    expect(classifyEventCategory(POLL_KIND)).toBe("note");
+    expect(classifyEventCategory(POLL_RESPONSE_KIND)).toBe("reaction");
+    expect(extractEventPreview({ kind: POLL_KIND, content: "Best Nostr client?", tags: [] })).toEqual({
+      kind: POLL_KIND,
+      icon: "poll",
+      text: "Best Nostr client?",
+    });
+    expect(
+      extractEventPreview({ kind: POLL_RESPONSE_KIND, content: "", tags: [["e", POLL_ID], ["response", "a"]] })
+    ).toEqual({
+      kind: POLL_RESPONSE_KIND,
+      icon: "poll",
+      text: "voted in a poll",
+    });
+    const pollUrl = buildIrisEventUrl({ id: POLL_ID, kind: POLL_KIND, pubkey: FOLLOWED, tags: [] });
+    const voteUrl = buildIrisEventUrl({
+      id: "b".repeat(64),
+      kind: POLL_RESPONSE_KIND,
+      pubkey: VIEWER,
+      tags: [["e", POLL_ID], ["response", "a"]],
+    });
+    expect(pollUrl).toBeDefined();
+    expect(voteUrl).toBe(pollUrl);
   });
 });

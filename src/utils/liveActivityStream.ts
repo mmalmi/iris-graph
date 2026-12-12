@@ -36,6 +36,7 @@ export interface LiveActivityStats {
 
 export type LiveEventIcon =
   | "note"
+  | "poll"
   | "photo"
   | "video"
   | "article"
@@ -99,10 +100,8 @@ const P2P_DISCOVERY_RELAYS = [
 ];
 
 const P2P_DISCOVERY_APP = "iris-social-v1";
-export const SOCIAL_LIVE_KINDS = [0, 1, 3, 6, 7, 16, 20, 21, 22, 1111, 9735, 10000, 30023, 30402];
-export const P2P_ALLOWED_KINDS = [
-  0, 1, 3, 6, 7, 16, 20, 21, 22, 1111, 9735, 10000, 30023, 30402, 37195,
-];
+export const SOCIAL_LIVE_KINDS = [0, 1, 3, 6, 7, 16, 20, 21, 22, 1018, 1068, 1111, 9735, 10000, 30023, 30402];
+export const P2P_ALLOWED_KINDS = [...SOCIAL_LIVE_KINDS, 37195];
 const MAX_PROFILE_CONTENT_BYTES = 256_000;
 const MAX_SEEN_IDS = 2_048;
 const MAX_TARGETS_PER_EVENT = 3;
@@ -119,10 +118,11 @@ export const LIVE_CATEGORY_RGB: Record<LiveEventCategory, [number, number, numbe
 
 export function classifyEventCategory(kind: number): LiveEventCategory {
   if (kind === 9735) return "zap";
-  if (kind === 7) return "reaction";
+  if (kind === 7 || kind === 1018) return "reaction";
   if (kind === 6 || kind === 16) return "repost";
   if (
     kind === 1 ||
+    kind === 1068 ||
     kind === 1111 ||
     kind === 20 ||
     kind === 21 ||
@@ -245,7 +245,7 @@ export function buildIrisEventUrl(
     }
   };
 
-  if (kind === 6 || kind === 7 || kind === 16 || kind === 9735) {
+  if (kind === 6 || kind === 7 || kind === 16 || kind === 1018 || kind === 9735) {
     let targetEventId = "";
     let targetAddr = "";
     for (let i = 0; i < tags.length; i++) {
@@ -408,6 +408,10 @@ export function extractEventPreview(
           ? truncatePreview(title, 46)
           : cleanSnippet(content, 46) || "Listing";
     return { kind: ev.kind, icon: "listing", text };
+  }
+
+  if (ev.kind === 1068 || ev.kind === 1018) {
+    return { kind: ev.kind, icon: "poll", text: ev.kind === 1018 ? "voted in a poll" : cleanSnippet(content, 46) || "Poll" };
   }
 
   if (ev.kind === 1 || ev.kind === 1111) {
@@ -1014,6 +1018,7 @@ export class LiveNostrActivityStream {
     const basePreview = extractEventPreview(ev);
     const isRenderablePost =
       ev.kind === 1 ||
+      ev.kind === 1068 ||
       ev.kind === 1111 ||
       ev.kind === 20 ||
       ev.kind === 21 ||
@@ -1022,7 +1027,7 @@ export class LiveNostrActivityStream {
       ev.kind === 30402;
     let targetEventId: string | undefined;
     let targetAuthorPubKey: string | undefined;
-    if (ev.kind === 6 || ev.kind === 7 || ev.kind === 16 || ev.kind === 9735) {
+    if (ev.kind === 6 || ev.kind === 7 || ev.kind === 16 || ev.kind === 1018 || ev.kind === 9735) {
       const tags = Array.isArray(ev.tags) ? ev.tags : [];
       for (let i = 0; i < tags.length; i++) {
         const t = tags[i];

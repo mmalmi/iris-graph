@@ -13,6 +13,7 @@
     hasActiveTextSelection,
     primeKnownEvent,
   } from "../utils/cardRouteStack";
+  import { canWriteAccount } from "../utils/auth";
   import { clearHoveredGraphUser, setHoveredGraphUser } from "../utils/hoverHighlight";
   import type { MediaModalItem } from "../utils/mediaModal";
   import {
@@ -27,6 +28,7 @@
     type ReferencedNoteResult,
   } from "../utils/referencedNotes";
   import { navigate, routeLink, routerHref } from "../utils/router";
+  import { authState } from "../utils/stores";
   import { graphClient } from "../worker/graphClient";
 
   const COLLAPSED_MAX_HEIGHT_PX = 188;
@@ -268,7 +270,13 @@
           />
         {/if}
 
-        <NotePoll event={resolvedEvent} compact={true} {active} />
+        <NotePoll
+          event={resolvedEvent}
+          viewerPubKey={$authState.activeAccount?.pubkey ?? null}
+          canWrite={canWriteAccount($authState.activeAccount, $authState.extensionPending)}
+          compact={true}
+          {active}
+        />
       </div>
 
       {#if !expanded && canExpand}
