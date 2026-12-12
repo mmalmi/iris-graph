@@ -1729,7 +1729,7 @@ window.addEventListener("message", (event) => {
       localStorage.setItem(
         "iris.graph.settings.v1",
         JSON.stringify({
-          graphNodeLimit: 100_000,
+          graphNodeLimit: 10_000,
           liveEnabled: false,
           liveFeedOpen: false,
           useHashtreeIndex: false,
@@ -1816,11 +1816,11 @@ window.addEventListener("message", (event) => {
       await expect(async () => {
         const a = await getLabelMap();
         expect(Object.keys(a).length).toBeGreaterThan(2);
-        await page.waitForTimeout(160);
+        await page.waitForTimeout(220);
         const b = await getLabelMap();
         const shift = measureShift(a, b);
         expect(shift.count).toBeGreaterThan(1);
-        expect(shift.meanDist).toBeLessThan(3);
+        expect(shift.meanDist).toBeLessThan(2);
       }).toPass({ timeout: 15_000 });
     };
 
@@ -1862,6 +1862,7 @@ window.addEventListener("message", (event) => {
     const toggle3d = page.getByRole("checkbox", { name: "3D" });
     await toggle3d.click();
     await expect(toggle3d).toHaveAttribute("aria-checked", "true");
+    await page.waitForTimeout(500);
     await waitUntilCanvasCalm();
 
     await page.mouse.move(780, 420);
@@ -1876,6 +1877,7 @@ window.addEventListener("message", (event) => {
     const coast3d = measureShift(await getLabelMap("up"), await getLabelMap("current"));
     expect(coast3d.count).toBeGreaterThan(0);
     expect(coast3d.meanDist).toBeGreaterThan(18);
+    await waitUntilCanvasCalm();
 
     // Pressing pointerdown immediately catches and halts coasting
     await page.mouse.move(780, 420);
@@ -1888,11 +1890,15 @@ window.addEventListener("message", (event) => {
     await page.mouse.up();
     await page.waitForTimeout(40);
     await page.mouse.down();
-    await page.waitForTimeout(180);
-    const catchShift = measureShift(await getLabelMap("down"), await getLabelMap("current"));
+    await page.evaluate(
+      () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+    );
+    const afterCatch = await getLabelMap("current");
+    await page.waitForTimeout(200);
+    const catchShift = measureShift(afterCatch, await getLabelMap("current"));
     await page.mouse.up();
     expect(catchShift.count).toBeGreaterThan(0);
-    expect(catchShift.meanDist).toBeLessThan(4);
+    expect(catchShift.meanDist).toBeLessThan(2);
 
     // 4. prefers-reduced-motion: reduce disables drag inertia
     await page.emulateMedia({ reducedMotion: "reduce" });

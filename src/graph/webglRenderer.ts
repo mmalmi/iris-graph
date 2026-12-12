@@ -340,15 +340,6 @@ export interface DragReleaseVelocity {
   vyPx: number;
 }
 
-export interface DragReleaseVelocityOptions {
-  windowMs?: number;
-  tauMs?: number;
-  pauseFadeStartMs?: number;
-  maxPauseMs?: number;
-  minSpeedPxPerSec?: number;
-  maxSpeedPxPerSec?: number;
-}
-
 /**
  * Estimates pointer release velocity (CSS px/sec) from recent cumulative drag samples.
  * Uses exponentially recency-weighted displacement over a short trailing window so late
@@ -356,80 +347,49 @@ export interface DragReleaseVelocityOptions {
  */
 export function computeDragReleaseVelocity(
   samples: readonly DragTrailSample[],
-  releaseTimeMs: number,
-  options: DragReleaseVelocityOptions = {}
+  releaseTimeMs: number
 ): DragReleaseVelocity {
-  if (samples.length < 2 || !Number.isFinite(releaseTimeMs)) {
-    return { vxPx: 0, vyPx: 0 };
-  }
+  if (samples.length < 2 || !Number.isFinite(releaseTimeMs)) return { vxPx: 0, vyPx: 0 };
+  const idleMs = Math.max(0, releaseTimeMs - samples[samples.length - 1].t);
+  if (!Number.isFinite(idleMs) || idleMs >= 85) return { vxPx: 0, vyPx: 0 };
 
-  const windowMs = options.windowMs ?? 100;
-  const tauMs = options.tauMs ?? 18;
-  const pauseFadeStartMs = options.pauseFadeStartMs ?? 35;
-  const maxPauseMs = options.maxPauseMs ?? 85;
-  const minSpeedPxPerSec = options.minSpeedPxPerSec ?? 110;
-  const maxSpeedPxPerSec = options.maxSpeedPxPerSec ?? 4200;
-
-  const last = samples[samples.length - 1];
-  const idleMs = Math.max(0, releaseTimeMs - last.t);
-  if (!Number.isFinite(idleMs) || idleMs >= maxPauseMs) {
-    return { vxPx: 0, vyPx: 0 };
-  }
-
-  const cutoffMs = releaseTimeMs - windowMs;
-  let numX = 0;
-  let numY = 0;
-  let denMs = 0;
-  let rawDtMs = 0;
-  let lastWeight = 0;
-  let segCount = 0;
-
+  const cutoffMs = releaseTimeMs - 100;
+  let numX = 0,
+    numY = 0,
+    denMs = 0,
+    rawDtMs = 0,
+    lastW = 0,
+    segs = 0;
   for (let i = 1; i < samples.length; i++) {
-    const s0 = samples[i - 1];
-    const s1 = samples[i];
+    const s0 = samples[i - 1],
+      s1 = samples[i];
     if (s1.t < cutoffMs) continue;
-    const segDt = Math.max(0, s1.t - s0.t);
-    const dx = s1.x - s0.x;
-    const dy = s1.y - s0.y;
+    const dx = s1.x - s0.x,
+      dy = s1.y - s0.y;
     if (!Number.isFinite(dx) || !Number.isFinite(dy)) continue;
-    const midT = (s0.t + s1.t) * 0.5;
-    const ageMs = Math.max(0, releaseTimeMs - midT);
-    const w = Math.exp(-ageMs / Math.max(1, tauMs));
+    const segDt = Math.max(0, s1.t - s0.t);
+    const w = Math.exp(-Math.max(0, releaseTimeMs - (s0.t + s1.t) * 0.5) / 18);
     numX += dx * w;
     numY += dy * w;
     denMs += segDt * w;
     rawDtMs += segDt;
-    lastWeight = w;
-    segCount++;
+    lastW = w;
+    segs++;
   }
+  if (!segs) return { vxPx: 0, vyPx: 0 };
+  if (rawDtMs < 12) denMs = rawDtMs > 0 ? denMs * (12 / rawDtMs) : 12 * Math.max(lastW, 1e-6);
+  if (denMs <= 0) return { vxPx: 0, vyPx: 0 };
 
-  if (segCount === 0) {
-    return { vxPx: 0, vyPx: 0 };
-  }
-
-  // Prevent synthetic or coalesced sub-frame bursts from exploding velocity.
-  if (rawDtMs < 12) {
-    denMs = rawDtMs > 0 ? denMs * (12 / rawDtMs) : 12 * Math.max(lastWeight, 1e-6);
-  }
-  if (denMs <= 0) {
-    return { vxPx: 0, vyPx: 0 };
-  }
-
-  const pauseFactor =
-    idleMs <= pauseFadeStartMs
-      ? 1
-      : Math.max(0, 1 - (idleMs - pauseFadeStartMs) / Math.max(1, maxPauseMs - pauseFadeStartMs));
-  const invDenSec = 1000 / denMs;
-  let vxPx = numX * invDenSec * pauseFactor;
-  let vyPx = numY * invDenSec * pauseFactor;
+  const pauseScale = idleMs <= 35 ? 1 : Math.max(0, 1 - (idleMs - 35) / 50);
+  const scale = (1000 / denMs) * pauseScale;
+  let vxPx = numX * scale,
+    vyPx = numY * scale;
   const speed = Math.hypot(vxPx, vyPx);
-  if (!Number.isFinite(speed) || speed < minSpeedPxPerSec) {
-    return { vxPx: 0, vyPx: 0 };
-  }
-  if (speed > maxSpeedPxPerSec) {
-    const clamp = maxSpeedPxPerSec / speed;
-    vxPx *= clamp;
-    vyPx *= clamp;
+  if (!Number.isFinite(speed) || speed < 110) return { vxPx: 0, vyPx: 0 };
+  if (speed > 4200) {
+    const c = 4200 / speed;
+    vxPx *= c;
+    vyPx *= c;
   }
   return { vxPx, vyPx };
 }
@@ -451,8 +411,6 @@ export interface DragInertiaStepParams {
   panVelZ: number;
   yawVel: number;
   pitchVel: number;
-  panDecayPerSec?: number;
-  orbitDecayPerSec?: number;
 }
 
 export interface DragInertiaStepResult {
@@ -474,133 +432,73 @@ export interface DragInertiaStepResult {
  * Uses exact analytical displacement `v * (1 - exp(-k * dt)) / k` so coast distance is invariant
  * across 30/60/120Hz displays. Always disabled in 3D fly mode to keep FPS aiming 1:1.
  */
-export function stepDragInertiaState(params: DragInertiaStepParams): DragInertiaStepResult {
-  let {
-    targetX,
-    targetY,
-    targetZ,
-    yaw,
-    pitch,
-    panVelX,
-    panVelY,
-    panVelZ,
-    yawVel,
-    pitchVel,
-  } = params;
-
-  if (params.is3D && params.flyMode3D) {
-    return {
-      active: false,
-      targetX,
-      targetY,
-      targetZ,
-      yaw,
-      pitch,
-      panVelX: 0,
-      panVelY: 0,
-      panVelZ: 0,
-      yawVel: 0,
-      pitchVel: 0,
-    };
-  }
-
-  const dt = Math.min(Math.max(0, Number.isFinite(params.dtSec) ? params.dtSec : 0), 0.05);
-  const safeH = Math.max(1, params.height);
-  const panDecay = params.panDecayPerSec ?? 7.8;
-  const orbitDecay = params.orbitDecayPerSec ?? 5.0;
+export function stepDragInertiaState(p: DragInertiaStepParams): DragInertiaStepResult {
+  let { targetX, targetY, targetZ, yaw, pitch, panVelX, panVelY, panVelZ, yawVel, pitchVel } = p;
   let active = false;
+  const dt = Math.min(Math.max(0, Number.isFinite(p.dtSec) ? p.dtSec : 0), 0.05);
 
-  const panSpeed = Math.hypot(panVelX, panVelY, params.is3D ? panVelZ : 0);
-  const unitsPerPx = params.is3D
-    ? (2 * params.distance * Math.tan((Math.PI / 3.4) * 0.5)) / safeH
-    : (params.distance * 1.04) / safeH;
-  const minPanWorldSpeed = 12 * Math.max(1e-4, unitsPerPx);
-
-  if (panSpeed > minPanWorldSpeed && dt > 0) {
-    const decay = Math.exp(-panDecay * dt);
-    const integral = (1 - decay) / panDecay;
-    targetX += panVelX * integral;
-    targetY += panVelY * integral;
-    if (params.is3D) {
-      targetZ += panVelZ * integral;
-      const maxTargetR = params.max3DRadius * 0.85;
-      const tr = Math.hypot(targetX, targetY, targetZ);
-      if (tr > maxTargetR && tr > 0) {
-        const clamp = maxTargetR / tr;
-        targetX *= clamp;
-        targetY *= clamp;
-        targetZ *= clamp;
-        panVelX = 0;
-        panVelY = 0;
-        panVelZ = 0;
+  if (p.is3D && p.flyMode3D) {
+    panVelX = panVelY = panVelZ = yawVel = pitchVel = 0;
+  } else {
+    const safeH = Math.max(1, p.height);
+    const unitsPerPx = p.is3D
+      ? (2 * p.distance * Math.tan((Math.PI / 3.4) * 0.5)) / safeH
+      : (p.distance * 1.04) / safeH;
+    const minPan = 12 * Math.max(1e-4, unitsPerPx);
+    if (dt > 0 && Math.hypot(panVelX, panVelY, p.is3D ? panVelZ : 0) > minPan) {
+      const decay = Math.exp(-7.8 * dt);
+      const step = (1 - decay) / 7.8;
+      targetX += panVelX * step;
+      targetY += panVelY * step;
+      if (p.is3D) {
+        targetZ += panVelZ * step;
+        const maxR = p.max3DRadius * 0.85;
+        const tr = Math.hypot(targetX, targetY, targetZ);
+        if (tr > maxR && tr > 0) {
+          const c = maxR / tr;
+          targetX *= c;
+          targetY *= c;
+          targetZ *= c;
+          panVelX = panVelY = panVelZ = 0;
+        } else {
+          panVelX *= decay;
+          panVelY *= decay;
+          panVelZ *= decay;
+        }
       } else {
         panVelX *= decay;
         panVelY *= decay;
-        panVelZ *= decay;
+        panVelZ = 0;
       }
+      if (Math.hypot(panVelX, panVelY, p.is3D ? panVelZ : 0) <= minPan) {
+        panVelX = panVelY = panVelZ = 0;
+      }
+      active = true;
     } else {
-      panVelX *= decay;
-      panVelY *= decay;
-      panVelZ = 0;
+      panVelX = panVelY = panVelZ = 0;
     }
-    if (Math.hypot(panVelX, panVelY, params.is3D ? panVelZ : 0) <= minPanWorldSpeed) {
-      panVelX = 0;
-      panVelY = 0;
-      panVelZ = 0;
-    }
-    active = true;
-  } else {
-    panVelX = 0;
-    panVelY = 0;
-    panVelZ = 0;
-  }
 
-  const minRotSpeed = 0.025;
-  if (params.is3D) {
-    const rotSpeed = Math.hypot(yawVel, pitchVel);
-    if (rotSpeed > minRotSpeed && dt > 0) {
-      const decay = Math.exp(-orbitDecay * dt);
-      const integral = (1 - decay) / orbitDecay;
-      yaw += yawVel * integral;
-      const nextPitch = pitch + pitchVel * integral;
-      if (nextPitch >= 1.45) {
-        pitch = 1.45;
-        pitchVel = 0;
-      } else if (nextPitch <= -1.45) {
-        pitch = -1.45;
+    if (p.is3D && dt > 0 && Math.hypot(yawVel, pitchVel) > 0.025) {
+      const decay = Math.exp(-5 * dt);
+      const step = (1 - decay) / 5;
+      yaw += yawVel * step;
+      const nextPitch = pitch + pitchVel * step;
+      if (Math.abs(nextPitch) >= 1.45) {
+        pitch = nextPitch > 0 ? 1.45 : -1.45;
         pitchVel = 0;
       } else {
         pitch = nextPitch;
         pitchVel *= decay;
       }
       yawVel *= decay;
-      if (Math.hypot(yawVel, pitchVel) <= minRotSpeed) {
-        yawVel = 0;
-        pitchVel = 0;
-      }
+      if (Math.hypot(yawVel, pitchVel) <= 0.025) yawVel = pitchVel = 0;
       active = true;
     } else {
-      yawVel = 0;
-      pitchVel = 0;
+      yawVel = pitchVel = 0;
     }
-  } else {
-    yawVel = 0;
-    pitchVel = 0;
   }
 
-  return {
-    active,
-    targetX,
-    targetY,
-    targetZ,
-    yaw,
-    pitch,
-    panVelX,
-    panVelY,
-    panVelZ,
-    yawVel,
-    pitchVel,
-  };
+  return { active, targetX, targetY, targetZ, yaw, pitch, panVelX, panVelY, panVelZ, yawVel, pitchVel };
 }
 
 /**
@@ -2204,13 +2102,8 @@ export class NetworkGraphRenderer {
   private panVelX = 0;
   private panVelY = 0;
   private panVelZ = 0;
-  private inertiaPanVelX = 0;
-  private inertiaPanVelY = 0;
-  private inertiaPanVelZ = 0;
-  private inertiaYawVel = 0;
-  private inertiaPitchVel = 0;
-  private dragTrail: DragTrailSample[] = [];
-  private dragTrailKind: DragInertiaKind | null = null;
+  // [panVelX, panVelY, panVelZ, yawVel, pitchVel] for 2D pan & 3D orbit drag release inertia
+  private dragIv = new Float64Array(5);
 
   constructor(
     glCanvas: HTMLCanvasElement,
@@ -3072,7 +2965,6 @@ export class NetworkGraphRenderer {
       this.goalCamY = my - fy * this.goalDistance;
       this.goalCamZ = mz - fz * this.goalDistance;
     }
-    this.stopDragInertia();
     this.animatingCamera = true;
     this.webglDirty = true;
     this.labelsDirty = true;
@@ -3580,7 +3472,7 @@ export class NetworkGraphRenderer {
       }
     }
     const framedDistance = Math.max(this.defaultDistance, distance);
-    this.stopDragInertia();
+    this.dragIv.fill(0);
     this.defaultDistance = framedDistance;
     this.distance = this.goalDistance = framedDistance;
     this.targetX = this.goalTargetX = x;
@@ -3604,7 +3496,7 @@ export class NetworkGraphRenderer {
     this.panVelX = 0;
     this.panVelY = 0;
     this.panVelZ = 0;
-    this.stopDragInertia();
+    this.dragIv.fill(0);
     const { max2DDistance, max3DRadius } = this.getCameraBounds();
     if (!is3D) {
       this.exitPointerLock();
@@ -3668,7 +3560,7 @@ export class NetworkGraphRenderer {
     this.panVelX = 0;
     this.panVelY = 0;
     this.panVelZ = 0;
-    this.stopDragInertia();
+    this.dragIv.fill(0);
     this.virtualMoveForward = 0;
     this.virtualMoveRight = 0;
     this.virtualMoveUp = 0;
@@ -3788,7 +3680,6 @@ export class NetworkGraphRenderer {
   }
 
   private flyToTarget(tx: number, ty: number, tz: number, standoff: number): void {
-    this.stopDragInertia();
     if (this.is3D && this.flyMode3D) {
       let dx = this.camX - tx;
       let dy = this.camY - ty;
@@ -3826,7 +3717,6 @@ export class NetworkGraphRenderer {
   }
 
   private turnTowardPoint(tx: number, ty: number, tz: number): void {
-    this.stopDragInertia();
     if (this.is3D && this.flyMode3D) {
       const dx = tx - this.camX;
       const dy = ty - this.camY;
@@ -4711,7 +4601,6 @@ export class NetworkGraphRenderer {
   }
 
   resetCamera(): void {
-    this.stopDragInertia();
     const { overviewDistance } = this.getCameraBounds();
     this.goalTargetX = this.graphCenterX;
     this.goalTargetY = this.graphCenterY;
@@ -4727,7 +4616,7 @@ export class NetworkGraphRenderer {
 
   zoomBy(factor: number, smooth = true): void {
     this.autoRotate = false;
-    this.stopDragInertia();
+    this.dragIv.fill(0);
     const { max2DDistance, max3DRadius } = this.getCameraBounds();
     if (this.is3D && this.flyMode3D) {
       const { fx, fy, fz } = this.getCameraBasis();
@@ -4790,7 +4679,6 @@ export class NetworkGraphRenderer {
   focusCluster(clusterId: number): void {
     const info = this.clusterInfoById.get(clusterId);
     if (!info) return;
-    this.stopDragInertia();
     if (this.is3D) {
       this.flyToTarget(info.cx, info.cy, info.cz, Math.max(165, info.radius * 2.5));
     } else {
@@ -4805,7 +4693,6 @@ export class NetworkGraphRenderer {
 
   focusNode(index: number): void {
     if (!this.data || index < 0 || index >= this.data.nodeCount) return;
-    this.stopDragInertia();
     const nx = this.positions[index * 3];
     const ny = this.positions[index * 3 + 1];
     const nz = this.is3D ? this.positions[index * 3 + 2] : 0;
@@ -4838,7 +4725,6 @@ export class NetworkGraphRenderer {
     this.panVelX = 0;
     this.panVelY = 0;
     this.panVelZ = 0;
-    this.stopDragInertia();
     this.autoRotate = false;
     this.lastCameraInputMs = performance.now();
 
@@ -9002,7 +8888,7 @@ export class NetworkGraphRenderer {
     if (hasInput || zoomDir !== 0) {
       this.autoRotate = false;
       this.animatingCamera = false;
-      this.stopDragInertia();
+      this.dragIv.fill(0);
     }
 
     const boost = this.keysDown.has("shift") ? 2.4 : 1.0;
@@ -9140,126 +9026,18 @@ export class NetworkGraphRenderer {
     return zoomDir !== 0;
   }
 
-  private clearDragTrail(): void {
-    this.dragTrail.length = 0;
-    this.dragTrailKind = null;
-  }
-
-  private resetDragTrail(nowMs: number): void {
-    this.dragTrail.length = 0;
-    this.dragTrail.push({ t: nowMs, x: 0, y: 0 });
-    this.dragTrailKind = null;
-  }
-
-  private recordDragTrailDelta(kind: DragInertiaKind, dx: number, dy: number, nowMs: number): void {
-    if (dx === 0 && dy === 0) return;
-    if (this.dragTrailKind !== null && this.dragTrailKind !== kind) {
-      const prevT =
-        this.dragTrail.length > 0 ? this.dragTrail[this.dragTrail.length - 1].t : nowMs;
-      this.dragTrail.length = 0;
-      this.dragTrail.push({ t: prevT, x: 0, y: 0 });
-    } else if (this.dragTrail.length === 0) {
-      this.dragTrail.push({ t: nowMs, x: 0, y: 0 });
-    }
-    this.dragTrailKind = kind;
-    const prev = this.dragTrail[this.dragTrail.length - 1];
-    this.dragTrail.push({ t: nowMs, x: prev.x + dx, y: prev.y + dy });
-    const pruneBefore = nowMs - 140;
-    while (this.dragTrail.length > 2 && this.dragTrail[1].t < pruneBefore) {
-      this.dragTrail.shift();
-    }
-    if (this.dragTrail.length > 32) {
-      this.dragTrail.splice(0, this.dragTrail.length - 32);
-    }
-  }
-
-  private hasActiveDragInertia(): boolean {
-    return (
-      this.inertiaPanVelX !== 0 ||
-      this.inertiaPanVelY !== 0 ||
-      this.inertiaPanVelZ !== 0 ||
-      this.inertiaYawVel !== 0 ||
-      this.inertiaPitchVel !== 0
-    );
-  }
-
-  private stopDragInertia(clearTrail = true): void {
-    this.inertiaPanVelX = 0;
-    this.inertiaPanVelY = 0;
-    this.inertiaPanVelZ = 0;
-    this.inertiaYawVel = 0;
-    this.inertiaPitchVel = 0;
-    if (clearTrail) {
-      this.clearDragTrail();
-    }
-  }
-
-  private prefersReducedMotion(): boolean {
-    return (
-      typeof window !== "undefined" &&
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true
-    );
-  }
-
-  private launchDragInertia(releaseTimeMs: number): void {
-    const kind = this.dragTrailKind;
-    const samples = this.dragTrail.slice();
-    this.clearDragTrail();
-    if (!kind || samples.length < 2) return;
-    if (this.prefersReducedMotion() || (this.is3D && this.flyMode3D)) return;
-
-    const { vxPx, vyPx } = computeDragReleaseVelocity(samples, releaseTimeMs);
-    if (vxPx === 0 && vyPx === 0) return;
-
-    if (kind === "2d-pan" && !this.is3D) {
-      const unitsPerPx = (this.distance * 1.04) / Math.max(1, this.height);
-      this.inertiaPanVelX = -vxPx * unitsPerPx;
-      this.inertiaPanVelY = vyPx * unitsPerPx;
-      this.inertiaPanVelZ = 0;
-      this.inertiaYawVel = 0;
-      this.inertiaPitchVel = 0;
-    } else if (kind === "3d-orbit-pan" && this.is3D && !this.flyMode3D) {
-      const tanHalfFov = Math.tan((Math.PI / 3.4) * 0.5);
-      const unitsPerPx = (2 * this.distance * tanHalfFov) / Math.max(1, this.height);
-      const { rx, ry, rz, ux, uy, uz } = this.getCameraBasis();
-      const velR = -vxPx * unitsPerPx;
-      const velU = vyPx * unitsPerPx;
-      this.inertiaPanVelX = rx * velR + ux * velU;
-      this.inertiaPanVelY = ry * velR + uy * velU;
-      this.inertiaPanVelZ = rz * velR + uz * velU;
-      this.inertiaYawVel = 0;
-      this.inertiaPitchVel = 0;
-    } else if (kind === "3d-orbit-rotate" && this.is3D && !this.flyMode3D) {
-      let yawVel = -vxPx * 0.0052;
-      let pitchVel = vyPx * 0.0052;
-      const maxAngularSpeed = 9.5;
-      const angularSpeed = Math.hypot(yawVel, pitchVel);
-      if (angularSpeed > maxAngularSpeed && angularSpeed > 0) {
-        const clamp = maxAngularSpeed / angularSpeed;
-        yawVel *= clamp;
-        pitchVel *= clamp;
-      }
-      this.inertiaYawVel = yawVel;
-      this.inertiaPitchVel = pitchVel;
-      this.inertiaPanVelX = 0;
-      this.inertiaPanVelY = 0;
-      this.inertiaPanVelZ = 0;
-    } else {
-      return;
-    }
-
-    this.lastCameraInputMs = releaseTimeMs;
-    this.webglDirty = true;
-    this.labelsDirty = true;
+  private hasDragInertia(): boolean {
+    const v = this.dragIv;
+    return !!(v[0] || v[1] || v[2] || v[3] || v[4]);
   }
 
   private stepDragInertia(dtSec: number): boolean {
-    if (!this.hasActiveDragInertia()) return false;
+    if (!this.hasDragInertia()) return false;
+    const v = this.dragIv;
     if (this.dragging || this.animatingCamera || (this.is3D && this.flyMode3D)) {
-      this.stopDragInertia(false);
+      v.fill(0);
       return false;
     }
-    const { max3DRadius } = this.getCameraBounds();
     const next = stepDragInertiaState({
       dtSec,
       is3D: this.is3D,
@@ -9271,26 +9049,24 @@ export class NetworkGraphRenderer {
       pitch: this.pitch,
       distance: this.distance,
       height: this.height,
-      max3DRadius,
-      panVelX: this.inertiaPanVelX,
-      panVelY: this.inertiaPanVelY,
-      panVelZ: this.inertiaPanVelZ,
-      yawVel: this.inertiaYawVel,
-      pitchVel: this.inertiaPitchVel,
+      max3DRadius: this.getCameraBounds().max3DRadius,
+      panVelX: v[0],
+      panVelY: v[1],
+      panVelZ: v[2],
+      yawVel: v[3],
+      pitchVel: v[4],
     });
     this.targetX = next.targetX;
     this.targetY = next.targetY;
     this.targetZ = next.targetZ;
     this.yaw = next.yaw;
     this.pitch = next.pitch;
-    this.inertiaPanVelX = next.panVelX;
-    this.inertiaPanVelY = next.panVelY;
-    this.inertiaPanVelZ = next.panVelZ;
-    this.inertiaYawVel = next.yawVel;
-    this.inertiaPitchVel = next.pitchVel;
-    if (next.active && this.is3D && !this.flyMode3D) {
-      this.syncOrbitCamPosition();
-    }
+    v[0] = next.panVelX;
+    v[1] = next.panVelY;
+    v[2] = next.panVelZ;
+    v[3] = next.yawVel;
+    v[4] = next.pitchVel;
+    if (next.active && this.is3D && !this.flyMode3D) this.syncOrbitCamPosition();
     return next.active;
   }
 
@@ -9409,6 +9185,72 @@ export class NetworkGraphRenderer {
     let lastPinchDist = 0;
     let lastPinchMidX = 0;
     let lastPinchMidY = 0;
+    const dragTrail: DragTrailSample[] = [];
+    let dragTrailKind: DragInertiaKind | null = null;
+    const clearTrail = () => {
+      dragTrail.length = 0;
+      dragTrailKind = null;
+    };
+    const recordTrail = (kind: DragInertiaKind, dx: number, dy: number, now: number) => {
+      if (!dx && !dy) return;
+      if (dragTrailKind !== null && dragTrailKind !== kind) {
+        const prevT = dragTrail.length ? dragTrail[dragTrail.length - 1].t : now;
+        dragTrail.length = 0;
+        dragTrail.push({ t: prevT, x: 0, y: 0 });
+      } else if (!dragTrail.length) {
+        dragTrail.push({ t: now, x: 0, y: 0 });
+      }
+      dragTrailKind = kind;
+      const prev = dragTrail[dragTrail.length - 1];
+      dragTrail.push({ t: now, x: prev.x + dx, y: prev.y + dy });
+      while (dragTrail.length > 2 && dragTrail[1].t < now - 140) dragTrail.shift();
+      if (dragTrail.length > 32) dragTrail.splice(0, dragTrail.length - 32);
+    };
+    const launchInertia = (now: number) => {
+      const kind = dragTrailKind;
+      const samples = dragTrail.slice();
+      clearTrail();
+      if (
+        !kind ||
+        samples.length < 2 ||
+        (this.is3D && this.flyMode3D) ||
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+      ) {
+        return;
+      }
+      const { vxPx, vyPx } = computeDragReleaseVelocity(samples, now);
+      if (!vxPx && !vyPx) return;
+      const v = this.dragIv;
+      v.fill(0);
+      if (kind === "2d-pan" && !this.is3D) {
+        const u = (this.distance * 1.04) / Math.max(1, this.height);
+        v[0] = -vxPx * u;
+        v[1] = vyPx * u;
+      } else if (kind === "3d-orbit-pan" && this.is3D) {
+        const u = (2 * this.distance * Math.tan((Math.PI / 3.4) * 0.5)) / Math.max(1, this.height);
+        const { rx, ry, rz, ux, uy, uz } = this.getCameraBasis();
+        const r = -vxPx * u,
+          up = vyPx * u;
+        v[0] = rx * r + ux * up;
+        v[1] = ry * r + uy * up;
+        v[2] = rz * r + uz * up;
+      } else if (kind === "3d-orbit-rotate" && this.is3D) {
+        let yv = -vxPx * 0.0052,
+          pv = vyPx * 0.0052;
+        const s = Math.hypot(yv, pv);
+        if (s > 9.5) {
+          yv *= 9.5 / s;
+          pv *= 9.5 / s;
+        }
+        v[3] = yv;
+        v[4] = pv;
+      } else {
+        return;
+      }
+      this.lastCameraInputMs = now;
+      this.webglDirty = true;
+      this.labelsDirty = true;
+    };
 
     const updateHoverAt = (x: number, y: number, allowCursorUpdate: boolean) => {
       const overVoidArrow = !this.pointerLocked && this.pickVoidArrow(x, y);
@@ -9424,7 +9266,7 @@ export class NetworkGraphRenderer {
       const wasLabelHovered = this.hoveredLabelIndex !== -1;
       // Match visual Z-order: priority user labels (top) > cluster topic pills > active cluster bridges > background/live labels > avatars > stars
       const priorityLabelBox = this.pickLabelBox(x, y, true);
-      const suppressCameraMotionHover = this.animatingCamera || this.hasActiveDragInertia();
+      const suppressCameraMotionHover = this.animatingCamera || this.hasDragInertia();
       let hoveredTopicBox: { x: number; y: number; w: number; h: number; clusterId: number } | null =
         priorityLabelBox || suppressCameraMotionHover ? null : this.pickClusterTopicBox(x, y);
       const hoveredBridge =
@@ -9572,7 +9414,8 @@ export class NetworkGraphRenderer {
       if (locked === this.pointerLocked) return;
       this.pointerLocked = locked;
       this.dragging = false;
-      this.stopDragInertia();
+      this.dragIv.fill(0);
+      clearTrail();
       this.downHitIndex = -1;
       this.downHitClusterId = -1;
       activePointers.clear();
@@ -9591,7 +9434,8 @@ export class NetworkGraphRenderer {
     };
 
     const onPointerDown = (e: PointerEvent) => {
-      this.stopDragInertia();
+      this.dragIv.fill(0);
+      clearTrail();
       if (this.pointerLocked && this.is3D && this.flyMode3D) {
         if (e.button === 2) {
           this.exitPointerLock();
@@ -9706,7 +9550,7 @@ export class NetworkGraphRenderer {
 
       // Two-finger touch pinch-to-zoom + pan (or pinch-fly + strafe in 3D Fly Mode)
       if (activePointers.size >= 2) {
-        this.clearDragTrail();
+        clearTrail();
         const pts = Array.from(activePointers.values());
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         const midX = (pts[0].x + pts[1].x) * 0.5;
@@ -9802,7 +9646,8 @@ export class NetworkGraphRenderer {
           this.dragMoved = true;
           this.lastPointerX = e.clientX;
           this.lastPointerY = e.clientY;
-          this.resetDragTrail(now);
+          clearTrail();
+          dragTrail.push({ t: now, x: 0, y: 0 });
           if (this.hoveredLabelIndex !== -1) {
             this.hoveredLabelIndex = -1;
             this.pinnedLabelMeta = null;
@@ -9820,9 +9665,9 @@ export class NetworkGraphRenderer {
           const unitsPerPx = (this.distance * 1.04) / Math.max(1, this.height);
           this.targetX -= dx * unitsPerPx;
           this.targetY += dy * unitsPerPx;
-          this.recordDragTrailDelta("2d-pan", dx, dy, now);
+          recordTrail("2d-pan", dx, dy, now);
         } else if (this.flyMode3D) {
-          this.clearDragTrail();
+          clearTrail();
           if (
             this.dragButton === 2 ||
             this.dragButton === 1 ||
@@ -9879,13 +9724,13 @@ export class NetworkGraphRenderer {
           this.targetY = nextOrbit.targetY;
           this.targetZ = nextOrbit.targetZ;
           this.syncOrbitCamPosition();
-          this.recordDragTrailDelta("3d-orbit-pan", dx, dy, now);
+          recordTrail("3d-orbit-pan", dx, dy, now);
         } else {
           // 3D orbit rotate (1-finger / left-drag rotates smoothly around target)
           this.yaw -= dx * 0.0052;
           this.pitch = Math.max(-1.45, Math.min(1.45, this.pitch + dy * 0.0052));
           this.syncOrbitCamPosition();
-          this.recordDragTrailDelta("3d-orbit-rotate", dx, dy, now);
+          recordTrail("3d-orbit-rotate", dx, dy, now);
         }
         return;
       }
@@ -9903,7 +9748,7 @@ export class NetworkGraphRenderer {
         const remaining = Array.from(activePointers.values())[0];
         this.lastPointerX = remaining.x;
         this.lastPointerY = remaining.y;
-        this.clearDragTrail();
+        clearTrail();
         return;
       }
       const wasDragging = this.dragging;
@@ -9922,13 +9767,13 @@ export class NetworkGraphRenderer {
         // ignore
       }
       if (!wasDragging) {
-        this.clearDragTrail();
+        clearTrail();
         return;
       }
       if (wasMoved) {
-        this.launchDragInertia(performance.now());
+        launchInertia(performance.now());
       } else {
-        this.clearDragTrail();
+        clearTrail();
         const rect = el.getBoundingClientRect();
         const px = e.clientX - rect.left;
         const py = e.clientY - rect.top;
@@ -10009,7 +9854,8 @@ export class NetworkGraphRenderer {
       if (activePointers.size < 2) lastPinchDist = 0;
       if (activePointers.size === 0) {
         this.dragging = false;
-        this.stopDragInertia();
+        this.dragIv.fill(0);
+        clearTrail();
         this.downHitIndex = -1;
         this.downHitClusterId = -1;
         this.downHitLiveEvent = undefined;
@@ -10019,7 +9865,8 @@ export class NetworkGraphRenderer {
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       this.animatingCamera = false;
-      this.stopDragInertia();
+      this.dragIv.fill(0);
+      clearTrail();
       this.lastCameraInputMs = performance.now();
       const rect = el.getBoundingClientRect();
       const px = this.pointerLocked ? this.width * 0.5 : e.clientX - rect.left;
@@ -10163,7 +10010,8 @@ export class NetworkGraphRenderer {
 
     const onWindowBlur = () => {
       this.keysDown.clear();
-      this.stopDragInertia();
+      this.dragIv.fill(0);
+      clearTrail();
       this.virtualMoveForward = 0;
       this.virtualMoveRight = 0;
       this.virtualMoveUp = 0;
