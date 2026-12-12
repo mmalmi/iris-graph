@@ -1287,14 +1287,17 @@ export function computeClusterTopicLabels(
     const topTerms: ClusterTopicTerm[] = [];
     const topTermsWithMeta: ScoredTerm[] = [];
     const seenLabels = new Set<string>();
+    const seenSearchTags = new Set<string>();
     const langDisplay = dominantLang && dominantLang !== "en" ? LANG_DISPLAY_NAME[dominantLang] : null;
     if (langDisplay) seenLabels.add(langDisplay.toLowerCase());
 
     for (let k = 0; k < scored.length && topTerms.length < 8; k++) {
       const item = scored[k];
       const lblKey = item.label.replace(/^#/, "").toLowerCase();
-      if (seenLabels.has(lblKey)) continue;
+      const searchKey = item.searchTag.toLowerCase();
+      if (seenLabels.has(lblKey) || seenSearchTags.has(searchKey)) continue;
       seenLabels.add(lblKey);
+      seenSearchTags.add(searchKey);
       const {
         hashtagAuthors: _ha,
         isAmbient: _ia,

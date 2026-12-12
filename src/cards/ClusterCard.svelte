@@ -259,7 +259,9 @@
               data-testid="cluster-connection-chip"
               onclick={() => onSelectBridge(displaySummary.id, conn.otherId)}
               class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 hover:border-white/25 text-xs text-slate-100 transition-colors cursor-pointer max-w-full"
-              title={`Inspect ${conn.pairs.toLocaleString()} follow links with ${conn.title}`}
+              title={conn.mutual > 0
+                ? `${conn.mutual.toLocaleString()} mutual follows (${conn.pairs.toLocaleString()} total links) with ${conn.title}`
+                : `${conn.pairs.toLocaleString()} follow links with ${conn.title}`}
             >
               <span
                 class="w-2 h-2 rounded-full shrink-0"
@@ -267,7 +269,7 @@
               ></span>
               <span class="truncate max-w-[140px]">{conn.title}</span>
               <span class="text-[10.5px] text-slate-400 tabular-nums shrink-0">
-                {formatCompact(conn.pairs)}
+                {conn.mutual > 0 ? `↔ ${formatCompact(conn.mutual)}` : formatCompact(conn.pairs)}
               </span>
             </button>
           {/each}

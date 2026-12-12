@@ -13,6 +13,7 @@
     type NostrAddressCoord,
   } from "../utils/cardRouteStack";
   import { resolveDisplayName } from "../utils/coolName";
+  import { startForYouThreadRead } from "../utils/forYouLinearStore";
   import {
     fetchEventByAddress,
     fetchEventById,
@@ -196,6 +197,12 @@
   const initialSeed = untrack(() => computeSeed(eventId.toLowerCase(), address, authorHint));
 
   let mainEvent = $state<NostrEvent | null>(initialSeed.known);
+
+  $effect(() => {
+    const ev = mainEvent;
+    if (!active || !ev) return;
+    return startForYouThreadRead(signedInPubKey ?? currentUser, ev);
+  });
   let loadingMain = $state<boolean>(!initialSeed.known);
   let ancestors = $state<NostrEvent[]>(initialSeed.knownAncestors);
   let engagements = $state<Record<string, NoteEngagementSummary>>(

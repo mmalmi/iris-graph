@@ -491,4 +491,21 @@ describe("computeClusterTopicLabels", () => {
     // Cached recompute across 60 clusters (720 authors, 2,880 posts) should complete in a few ms
     expect(elapsedMs).toBeLessThan(60);
   });
+
+  it("deduplicates topTerms by normalized searchTag so #siamstr never renders twice", () => {
+    const clusters: ClusterSampleRequest[] = [
+      { clusterId: 0, size: 1800, authors: ["t1", "t2", "t3", "t4"] },
+    ];
+    const postsByAuthor = new Map<string, SampledAuthorPost[]>([
+      ["t1", [post("t1", "สวัสดีตอนเช้าทุกคน #siamstr #siam_str", ["siamstr", "siam_str"])]],
+      ["t2", [post("t2", "วันนี้กินกาแฟอร่อยมาก #siamstr #siam_str", ["siamstr", "siam_str"])]],
+      ["t3", [post("t3", "คุยเรื่องบิทคอยน์กันครับ #siamstr #siam_str", ["siamstr", "siam_str"])]],
+      ["t4", [post("t4", "ยินดีต้อนรับสู่ชุมชน #siamstr", ["siamstr"])]],
+    ]);
+    const res = computeClusterTopicLabels(clusters, postsByAuthor).get(0);
+    expect(res).toBeDefined();
+    const searchTags = res!.topTerms.map((t) => t.searchTag.toLowerCase());
+    expect(searchTags.filter((t) => t === "siamstr")).toHaveLength(1);
+    expect(new Set(searchTags).size).toBe(searchTags.length);
+  });
 });

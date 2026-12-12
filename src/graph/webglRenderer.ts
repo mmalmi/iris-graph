@@ -2644,8 +2644,8 @@ export class NetworkGraphRenderer {
     }
     const MAX_BRIDGES_PER_CLUSTER = 6;
     for (const list of this.bridgesByCluster.values()) {
+      list.sort((x, y) => y.mutual - x.mutual || y.pairs - x.pairs || y.strength - x.strength);
       if (list.length > MAX_BRIDGES_PER_CLUSTER) {
-        list.sort((x, y) => y.strength - x.strength || y.pairs - x.pairs);
         list.length = MAX_BRIDGES_PER_CLUSTER;
       }
     }
@@ -6133,7 +6133,7 @@ export class NetworkGraphRenderer {
           }
         }
         if (anchorOk) {
-          const text = formatCompactBridge(link.pairs);
+          const text = formatCompactBridge(link.mutual > 0 ? link.mutual : link.pairs);
           ctx.font = "600 10px ui-sans-serif, system-ui, -apple-system, sans-serif";
           const textW = ctx.measureText(text).width;
           pillW = 16 + textW + 8;

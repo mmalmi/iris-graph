@@ -1445,7 +1445,8 @@ test.describe("iris-graph web app E2E", () => {
     if ((await bridgeShuffleBtn.count()) > 0) {
       await bridgeShuffleBtn.click();
     }
-    await expect(bridgeCard.getByRole("tab", { name: "Posts" })).toBeVisible();
+    await expect(bridgeCard.getByRole("tab", { name: "For You" })).toBeVisible();
+    await expect(bridgeCard.getByRole("tab", { name: "Latest" })).toBeVisible();
     await activeBackBtn.click();
     await expect(
       page.locator('[data-card-active="true"] [data-testid="cluster-topic-card"]')

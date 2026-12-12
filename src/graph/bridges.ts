@@ -92,7 +92,7 @@ export function computeCommunityBridges(
     }
   }
 
-  allLinks.sort((x, y) => y.strength - x.strength || y.pairs - x.pairs);
+  allLinks.sort((x, y) => y.mutual - x.mutual || y.pairs - x.pairs || y.strength - x.strength);
 
   // Retain each cluster's top `perClusterLimit` connections (union across clusters, deduplicated).
   const byClusterCount = new Uint8Array(count);

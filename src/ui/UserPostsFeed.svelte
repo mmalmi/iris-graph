@@ -1,7 +1,7 @@
 <script lang="ts" module>
   import type { NostrEvent } from "nostr-pubsub";
 
-  export type ProfileFeedTab = "posts" | "replies" | "reposts" | "likes" | "you";
+  export type ProfileFeedTab = "for-you" | "latest" | "posts" | "replies" | "reposts" | "likes" | "you";
   type FeedStreamKey = "notes" | "reposts" | "likes" | "you";
 
   interface StreamBucket {
@@ -84,6 +84,13 @@
     subscribeLocalPostedNotes,
   } from "../utils/liveNostr";
   import { expandTopicSearchTags } from "../utils/clusterTopicLabeler";
+  import {
+    forYouLinearVersion,
+    getForYouPersonalScores,
+    recordForYouEngagement,
+    syncForYouLinear,
+  } from "../utils/forYouLinearStore";
+  import { rankForYouPosts } from "../utils/forYouRanker";
   import { untrack } from "svelte";
   import {
     readStoredFeedViewMode,
@@ -121,8 +128,8 @@
 
   const INITIAL_NOTES_PAGE_SIZE = 20;
   const NEXT_NOTES_PAGE_SIZE = 24;
-  const INITIAL_CLUSTER_NOTES_PAGE_SIZE = 32;
-  const NEXT_CLUSTER_NOTES_PAGE_SIZE = 36;
+  const INITIAL_CLUSTER_NOTES_PAGE_SIZE = 60;
+  const NEXT_CLUSTER_NOTES_PAGE_SIZE = 48;
   const INITIAL_MEDIA_NOTES_PAGE_SIZE = 56;
   const NEXT_MEDIA_NOTES_PAGE_SIZE = 64;
   const INITIAL_INTERACTION_PAGE_SIZE = 16;
@@ -145,9 +152,9 @@
     { id: "likes", label: "Likes" },
   ];
 
-  const CLUSTER_FEED_TABS: readonly { id: "posts" | "replies"; label: string }[] = [
-    { id: "posts", label: "Posts" },
-    { id: "replies", label: "Replies" },
+  const CLUSTER_FEED_TABS: readonly { id: "for-you" | "latest"; label: string }[] = [
+    { id: "for-you", label: "For You" },
+    { id: "latest", label: "Latest" },
   ];
 
   function tabToStream(tab: ProfileFeedTab): FeedStreamKey {
@@ -168,7 +175,7 @@
     events: NostrEvent[],
     requireMedia = false
   ): number {
-    if (tab === "posts") {
+    if (tab === "posts" || tab === "for-you" || tab === "latest") {
       let c = 0;
       for (const ev of events) {
         if (ev.kind === 1111 || isReplyEvent(ev.tags)) continue;
@@ -299,7 +306,10 @@
         : BASE_PROFILE_FEED_TABS
   );
 
-  let activeTab = $state<ProfileFeedTab>("posts");
+  const EMPTY_FOLLOWS: ReadonlySet<string> = new Set();
+  let activeTab = $state<ProfileFeedTab>(
+    untrack(() => mode) === "profile" ? "posts" : "for-you"
+  );
   let feedView = $state<FeedViewMode>("feed");
   let buckets = $state<ProfileBuckets>(createEmptyProfileBuckets());
   let loadingStreams = $state<Record<FeedStreamKey, boolean>>({
@@ -435,7 +445,7 @@
       cached.youViewerPubKey = youPubKey;
     }
     const fp = !multiAuthor ? focusedPost : null;
-    let initialTab: ProfileFeedTab = "posts";
+    let initialTab: ProfileFeedTab = multiAuthor ? "for-you" : "posts";
     if (fp && fp.pubKey.toLowerCase() === pk && fp.event) {
       initialTab = fp.event.kind === 1111 || isReplyEvent(fp.event.tags) ? "replies" : "posts";
       if (fp.event.pubkey.toLowerCase() === pk) {
@@ -902,7 +912,41 @@
       }
     }
 
-    if (activeTab === "posts") {
+    if (activeTab === "for-you") {
+      void engagementVersion;
+      const linearVer = $forYouLinearVersion;
+      const rawPosts: NostrEvent[] = [];
+      for (const ev of buckets.notes.events) {
+        if (ev.kind === 1111 || isReplyEvent(ev.tags)) continue;
+        const id = ev.id.toLowerCase();
+        if (seen.has(id)) continue;
+        seen.add(id);
+        rawPosts.push(ev);
+      }
+      const follows = viewerFollowedSet ?? EMPTY_FOLLOWS;
+      const getEng = (noteId: string) =>
+        resolveViewerEngagement(engagementCache.get(noteId), normalizedViewer);
+      const personal = getForYouPersonalScores(
+        youPubKey,
+        rawPosts,
+        getEng,
+        follows,
+        linearVer
+      );
+      const ranked = rankForYouPosts(rawPosts, {
+        follows,
+        getEngagement: getEng,
+        getAuthorMeta: resolveFeedAuthor,
+        personal,
+      });
+      for (let i = 0; i < ranked.length; i++) {
+        const ev = ranked[i]!;
+        items.push({ key: ev.id.toLowerCase(), event: ev });
+      }
+      return items;
+    }
+
+    if (activeTab === "posts" || activeTab === "latest") {
       for (const ev of buckets.notes.events) {
         if (ev.kind === 1111 || isReplyEvent(ev.tags)) continue;
         const id = ev.id.toLowerCase();
@@ -1254,6 +1298,26 @@
     }
   });
 
+  // Lazily sync local Bayesian Ridge model when viewing a `For You` feed (zero cost on cold guests).
+  $effect(() => {
+    if (!active || activeTab !== "for-you") return;
+    void engagementVersion;
+    const rawPosts = buckets.notes.events.filter(
+      (ev) => ev.kind !== 1111 && !isReplyEvent(ev.tags)
+    );
+    if (rawPosts.length === 0) return;
+    const follows = viewerFollowedSet ?? EMPTY_FOLLOWS;
+    const getEng = (noteId: string) =>
+      resolveViewerEngagement(engagementCache.get(noteId), normalizedViewer);
+    syncForYouLinear({
+      viewerPubkey: youPubKey,
+      active: true,
+      events: rawPosts,
+      getEngagement: getEng,
+      follows,
+    });
+  });
+
   // Optimistic paid zap update
   $effect(() => {
     if (!lastPaidZap || lastPaidZap.seq === lastAppliedZapSeq) return;
@@ -1267,6 +1331,8 @@
       viewerZapped: true,
     });
     engagementVersion = untrack(() => engagementVersion) + 1;
+    const paidEv = untrack(() => buckets.notes.events).find((ev) => ev.id.toLowerCase() === noteId);
+    if (paidEv) recordForYouEngagement(youPubKey, paidEv, "zap");
   });
 
   function handleToggleReplies(targetEvent: NostrEvent) {
@@ -1299,6 +1365,7 @@
       reactionAuthors: [normalizedViewer],
     });
     engagementVersion += 1;
+    recordForYouEngagement(youPubKey, targetEvent, "like");
     void onLikePost(targetEvent, normalizedContent, emojiTag).catch(() => {});
   }
 
@@ -1317,6 +1384,7 @@
       repostAuthors: [normalizedViewer],
     });
     engagementVersion += 1;
+    recordForYouEngagement(youPubKey, targetEvent, "repost");
     void onRepostPost(targetEvent).catch(() => {});
   }
 
@@ -1346,6 +1414,7 @@
       replyEvents: [signed],
     });
     engagementVersion += 1;
+    recordForYouEngagement(youPubKey, targetEvent, "reply");
   }
 
   function resolveFeedAuthor(pk: string): PostAuthorMeta | undefined {
