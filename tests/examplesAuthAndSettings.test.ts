@@ -25,8 +25,10 @@ import {
   compute3DPinchStrafeStep,
   computeCameraZoomBounds,
   computeDoubleClickWorldTarget,
+  computeDragReleaseVelocity,
   hasValidLayoutPositions,
   planIncrementalGraphPatch,
+  stepDragInertiaState,
 } from "../src/graph/webglRenderer";
 import { computeStickAxes } from "../src/utils/touchFlight";
 import {
@@ -1751,5 +1753,204 @@ describe("3D Fly Mode FPS look, pinch-strafe, and touch stick helpers", () => {
 
     expect(computeStickAxes(1, 1, 30, 0.12)).toMatchObject({ forward: 0, right: 0 });
     expect(computeStickAxes(0, -30, 30, 0.12).forward).toBeCloseTo(1, 3);
+  });
+});
+
+describe("2D and 3D drag release inertia", () => {
+  it("estimates release velocity accurately for flicks while zeroing paused, decelerated, or slow drags", () => {
+    // Steady 1000 px/s drag released right away -> exact 1000 px/s
+    const steady = computeDragReleaseVelocity(
+      [
+        { t: 100, x: 0, y: 0 },
+        { t: 116, x: 16, y: 0 },
+        { t: 132, x: 32, y: 0 },
+        { t: 148, x: 48, y: 0 },
+        { t: 164, x: 64, y: 0 },
+      ],
+      170
+    );
+    expect(steady.vxPx).toBeCloseTo(1000, 1);
+    expect(steady.vyPx).toBeCloseTo(0, 5);
+
+    // Pause >= 85ms before pointerup -> zero drift
+    const paused = computeDragReleaseVelocity(
+      [
+        { t: 100, x: 0, y: 0 },
+        { t: 116, x: 40, y: 0 },
+        { t: 132, x: 80, y: 0 },
+      ],
+      220
+    );
+    expect(paused).toEqual({ vxPx: 0, vyPx: 0 });
+
+    // Decelerated smoothly to rest over the last 48ms before release -> zero drift
+    const decelerated = computeDragReleaseVelocity(
+      [
+        { t: 100, x: 0, y: 0 },
+        { t: 116, x: 30, y: 0 },
+        { t: 132, x: 31, y: 0 },
+        { t: 148, x: 32, y: 0 },
+        { t: 164, x: 32, y: 0 },
+      ],
+      172
+    );
+    expect(decelerated).toEqual({ vxPx: 0, vyPx: 0 });
+
+    // Slow deliberate drag (< 110 px/s) -> zero drift
+    const slow = computeDragReleaseVelocity(
+      [
+        { t: 100, x: 0, y: 0 },
+        { t: 150, x: 3, y: 1 },
+        { t: 200, x: 6, y: 2 },
+      ],
+      205
+    );
+    expect(slow).toEqual({ vxPx: 0, vyPx: 0 });
+
+    // Extreme diagonal spike clamps speed while preserving direction (3:4 -> 4200 px/s)
+    const spike = computeDragReleaseVelocity(
+      [
+        { t: 100, x: 0, y: 0 },
+        { t: 116, x: 300, y: 400 },
+      ],
+      120
+    );
+    expect(Math.hypot(spike.vxPx, spike.vyPx)).toBeCloseTo(4200, 1);
+    expect(spike.vxPx / spike.vyPx).toBeCloseTo(0.75, 4);
+
+    // Coalesced 0ms burst does not divide by zero or explode past max speed
+    const burst = computeDragReleaseVelocity(
+      [
+        { t: 100, x: 0, y: 0 },
+        { t: 100, x: 18, y: 0 },
+      ],
+      102
+    );
+    expect(burst.vxPx).toBeCloseTo(1500, 1);
+  });
+
+  it("coasts 2D pan frame-rate independently and settles cleanly to idle", () => {
+    const runSim = (hz: number) => {
+      let state = {
+        targetX: 0,
+        targetY: 0,
+        targetZ: 0,
+        yaw: 0,
+        pitch: 0,
+        panVelX: 1000,
+        panVelY: -500,
+        panVelZ: 0,
+        yawVel: 0,
+        pitchVel: 0,
+      };
+      const dt = 1 / hz;
+      let activeFrames = 0;
+      for (let i = 0; i < hz * 2; i++) {
+        const next = stepDragInertiaState({
+          ...state,
+          dtSec: dt,
+          is3D: false,
+          flyMode3D: false,
+          distance: 800,
+          height: 800,
+          max3DRadius: 4000,
+        });
+        if (next.active) activeFrames++;
+        state = next;
+      }
+      return { state, activeFrames };
+    };
+
+    const sim60 = runSim(60);
+    const sim120 = runSim(120);
+    const sim30 = runSim(30);
+
+    // Exact analytical decay: total distance is virtually identical across 30/60/120Hz
+    expect(sim60.state.targetX).toBeGreaterThan(120);
+    expect(sim60.state.targetY).toBeLessThan(-60);
+    expect(Math.abs(sim60.state.targetX - sim120.state.targetX)).toBeLessThan(0.8);
+    expect(Math.abs(sim60.state.targetX - sim30.state.targetX)).toBeLessThan(1.5);
+    // Fully settled well before 2s
+    expect(sim60.state.panVelX).toBe(0);
+    expect(sim60.state.panVelY).toBe(0);
+    expect(sim60.activeFrames).toBeLessThan(60);
+  });
+
+  it("coasts 3D orbit rotation and pan with bounds clamping, and disables inertia in 3D fly mode", () => {
+    // 3D orbit rotation clamps pitch at ±1.45 while yaw keeps coasting smoothly
+    const orbitRot = stepDragInertiaState({
+      dtSec: 0.04,
+      is3D: true,
+      flyMode3D: false,
+      targetX: 0,
+      targetY: 0,
+      targetZ: 0,
+      yaw: 0.2,
+      pitch: 1.4,
+      distance: 600,
+      height: 800,
+      max3DRadius: 2000,
+      panVelX: 0,
+      panVelY: 0,
+      panVelZ: 0,
+      yawVel: 3.0,
+      pitchVel: 4.0,
+    });
+    expect(orbitRot.active).toBe(true);
+    expect(orbitRot.yaw).toBeGreaterThan(0.2);
+    expect(orbitRot.pitch).toBe(1.45);
+    expect(orbitRot.pitchVel).toBe(0);
+    expect(orbitRot.yawVel).toBeGreaterThan(0);
+
+    // 3D orbit pan clamps target inside max3DRadius * 0.85 and zeroes panVel on boundary hit
+    const orbitPan = stepDragInertiaState({
+      dtSec: 0.05,
+      is3D: true,
+      flyMode3D: false,
+      targetX: 1690,
+      targetY: 0,
+      targetZ: 0,
+      yaw: 0,
+      pitch: 0,
+      distance: 600,
+      height: 800,
+      max3DRadius: 2000,
+      panVelX: 800,
+      panVelY: 0,
+      panVelZ: 0,
+      yawVel: 0,
+      pitchVel: 0,
+    });
+    expect(orbitPan.active).toBe(true);
+    expect(Math.hypot(orbitPan.targetX, orbitPan.targetY, orbitPan.targetZ)).toBeLessThanOrEqual(
+      2000 * 0.85 + 0.01
+    );
+    expect(orbitPan.panVelX).toBe(0);
+
+    // 3D fly mode always suppresses drag inertia immediately
+    const fly = stepDragInertiaState({
+      dtSec: 0.016,
+      is3D: true,
+      flyMode3D: true,
+      targetX: 10,
+      targetY: 20,
+      targetZ: 30,
+      yaw: 0.5,
+      pitch: 0.1,
+      distance: 500,
+      height: 800,
+      max3DRadius: 2000,
+      panVelX: 500,
+      panVelY: 300,
+      panVelZ: 200,
+      yawVel: 3.0,
+      pitchVel: 1.5,
+    });
+    expect(fly.active).toBe(false);
+    expect(fly.yaw).toBe(0.5);
+    expect(fly.pitch).toBe(0.1);
+    expect(fly.targetX).toBe(10);
+    expect(fly.yawVel).toBe(0);
+    expect(fly.panVelX).toBe(0);
   });
 });

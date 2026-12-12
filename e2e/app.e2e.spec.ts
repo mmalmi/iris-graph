@@ -1706,4 +1706,211 @@ window.addEventListener("message", (event) => {
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("applies drag release inertia in 2D pan and 3D orbit, stops on pause/pointerdown, and respects reduced motion", async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    await context.routeWebSocket(/.*/, (socket) => socket.close());
+    await context.route("**/*", (route) =>
+      route.request().url().startsWith(baseUrl) ? route.continue() : route.abort()
+    );
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    type TrackedLabel = { x: number; y: number; label: string };
+    type InertiaView = Window & {
+      __drawnLabels?: TrackedLabel[];
+      __labelsAtUp?: TrackedLabel[];
+      __labelsAtDown?: TrackedLabel[];
+    };
+    await page.addInitScript(() => {
+      localStorage.setItem(
+        "iris.graph.settings.v1",
+        JSON.stringify({
+          graphNodeLimit: 100_000,
+          liveEnabled: false,
+          liveFeedOpen: false,
+          useHashtreeIndex: false,
+          enableP2P: false,
+          refreshProfiles: false,
+          relayGraphUpdates: false,
+        })
+      );
+      const view = window as InertiaView;
+      view.__drawnLabels = [];
+      view.__labelsAtUp = [];
+      view.__labelsAtDown = [];
+      const ctx = CanvasRenderingContext2D.prototype;
+      const clear = ctx.clearRect;
+      ctx.clearRect = function (...args) {
+        view.__drawnLabels = [];
+        return clear.apply(this, args);
+      };
+      const text = ctx.fillText;
+      ctx.fillText = function (label, x, y, maxWidth) {
+        if (typeof label === "string" && label.length >= 2 && this.globalAlpha >= 0.2) {
+          view.__drawnLabels!.push({ x, y, label });
+        }
+        text.call(this, label, x, y, maxWidth);
+      };
+      window.addEventListener(
+        "pointerup",
+        () => {
+          view.__labelsAtUp = (view.__drawnLabels ?? []).map((item) => ({ ...item }));
+        },
+        true
+      );
+      window.addEventListener(
+        "pointerdown",
+        () => {
+          view.__labelsAtDown = (view.__drawnLabels ?? []).map((item) => ({ ...item }));
+        },
+        true
+      );
+    });
+
+    const toLabelMap = (items: TrackedLabel[]): Record<string, { x: number; y: number }> => {
+      const out: Record<string, { x: number; y: number }> = {};
+      for (const item of items) {
+        if (!(item.label in out)) out[item.label] = { x: item.x, y: item.y };
+      }
+      return out;
+    };
+
+    const getLabelMap = async (
+      source: "current" | "up" | "down" = "current"
+    ): Promise<Record<string, { x: number; y: number }>> => {
+      const items = await page.evaluate((src) => {
+        const view = window as InertiaView;
+        if (src === "up") return view.__labelsAtUp ?? [];
+        if (src === "down") return view.__labelsAtDown ?? [];
+        return view.__drawnLabels ?? [];
+      }, source);
+      return toLabelMap(items);
+    };
+
+    const measureShift = (
+      before: Record<string, { x: number; y: number }>,
+      after: Record<string, { x: number; y: number }>
+    ): { count: number; meanDx: number; meanDist: number } => {
+      let count = 0;
+      let sumDx = 0;
+      let sumDist = 0;
+      for (const [label, p0] of Object.entries(before)) {
+        const p1 = after[label];
+        if (!p1) continue;
+        count++;
+        sumDx += p1.x - p0.x;
+        sumDist += Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      }
+      return {
+        count,
+        meanDx: count > 0 ? sumDx / count : 0,
+        meanDist: count > 0 ? sumDist / count : 0,
+      };
+    };
+
+    const waitUntilCanvasCalm = async () => {
+      await expect(async () => {
+        const a = await getLabelMap();
+        expect(Object.keys(a).length).toBeGreaterThan(2);
+        await page.waitForTimeout(160);
+        const b = await getLabelMap();
+        const shift = measureShift(a, b);
+        expect(shift.count).toBeGreaterThan(1);
+        expect(shift.meanDist).toBeLessThan(3);
+      }).toPass({ timeout: 15_000 });
+    };
+
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => document.body.innerText.includes("clusters"), null, {
+      timeout: 20_000,
+    });
+    await waitUntilCanvasCalm();
+
+    // 1. 2D brisk flick left -> labels keep drifting left after mouseup, then settle
+    await page.mouse.move(780, 420);
+    await page.mouse.down();
+    await page.mouse.move(720, 420);
+    await page.waitForTimeout(16);
+    await page.mouse.move(630, 420);
+    await page.waitForTimeout(16);
+    await page.mouse.move(520, 420);
+    await page.mouse.up();
+    await page.waitForTimeout(280);
+    const coast2d = measureShift(await getLabelMap("up"), await getLabelMap("current"));
+    expect(coast2d.count).toBeGreaterThan(0);
+    expect(coast2d.meanDx).toBeLessThan(-24);
+    await waitUntilCanvasCalm();
+
+    // 2. 2D drag with pause before mouseup -> no post-release drift
+    await page.mouse.move(520, 420);
+    await page.mouse.down();
+    await page.mouse.move(590, 420);
+    await page.waitForTimeout(16);
+    await page.mouse.move(720, 420);
+    await page.waitForTimeout(140);
+    await page.mouse.up();
+    await page.waitForTimeout(220);
+    const pause2d = measureShift(await getLabelMap("up"), await getLabelMap("current"));
+    expect(pause2d.count).toBeGreaterThan(0);
+    expect(pause2d.meanDist).toBeLessThan(4);
+
+    // 3. 3D orbit flick -> labels keep shifting after mouseup, and pointerdown halts it
+    const toggle3d = page.getByRole("checkbox", { name: "3D" });
+    await toggle3d.click();
+    await expect(toggle3d).toHaveAttribute("aria-checked", "true");
+    await waitUntilCanvasCalm();
+
+    await page.mouse.move(780, 420);
+    await page.mouse.down();
+    await page.mouse.move(720, 420);
+    await page.waitForTimeout(16);
+    await page.mouse.move(630, 420);
+    await page.waitForTimeout(16);
+    await page.mouse.move(520, 420);
+    await page.mouse.up();
+    await page.waitForTimeout(280);
+    const coast3d = measureShift(await getLabelMap("up"), await getLabelMap("current"));
+    expect(coast3d.count).toBeGreaterThan(0);
+    expect(coast3d.meanDist).toBeGreaterThan(18);
+
+    // Pressing pointerdown immediately catches and halts coasting
+    await page.mouse.move(780, 420);
+    await page.mouse.down();
+    await page.mouse.move(720, 420);
+    await page.waitForTimeout(16);
+    await page.mouse.move(620, 420);
+    await page.waitForTimeout(16);
+    await page.mouse.move(500, 420);
+    await page.mouse.up();
+    await page.waitForTimeout(40);
+    await page.mouse.down();
+    await page.waitForTimeout(180);
+    const catchShift = measureShift(await getLabelMap("down"), await getLabelMap("current"));
+    await page.mouse.up();
+    expect(catchShift.count).toBeGreaterThan(0);
+    expect(catchShift.meanDist).toBeLessThan(4);
+
+    // 4. prefers-reduced-motion: reduce disables drag inertia
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await waitUntilCanvasCalm();
+    await page.mouse.move(780, 420);
+    await page.mouse.down();
+    await page.mouse.move(720, 420);
+    await page.waitForTimeout(16);
+    await page.mouse.move(630, 420);
+    await page.waitForTimeout(16);
+    await page.mouse.move(520, 420);
+    await page.mouse.up();
+    await page.waitForTimeout(220);
+    const reducedShift = measureShift(await getLabelMap("up"), await getLabelMap("current"));
+    expect(reducedShift.count).toBeGreaterThan(0);
+    expect(reducedShift.meanDist).toBeLessThan(4);
+
+    await context.close();
+    expect(pageErrors).toEqual([]);
+  });
 });
