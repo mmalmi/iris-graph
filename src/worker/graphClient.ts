@@ -8,6 +8,7 @@ import type {
   ApplyEventsDiffResult,
   ExploreBucket,
   GraphStatusSnapshot,
+  LiveSnapshotMeta,
   NostrListEvent,
   ProfileEntry,
   ProfileSummary,
@@ -668,6 +669,10 @@ class GraphWorkerClient {
 
   loadFullProfiles(): Promise<GraphStatusSnapshot> {
     return this.call({ type: "loadFullProfiles" });
+  }
+
+  getLiveSnapshotMeta(): Promise<LiveSnapshotMeta | null> {
+    return this.call({ type: "getLiveSnapshotMeta" });
   }
 
   loadPreset(tier: "expanded" | "mobile"): Promise<GraphStatusSnapshot> {

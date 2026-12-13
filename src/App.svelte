@@ -250,6 +250,10 @@
   let sheetClosing = $state(false);
   let sheetEntered = $state(false);
 
+  let appRootEl = $state<HTMLDivElement | null>(null);
+  let hoverCardHostComponent = $state<
+    typeof import("./ui/ProfileHoverCardHost.svelte").default | null
+  >(null);
   let sheetEl = $state<HTMLElement | null>(null);
   let sheetBodyEl: HTMLDivElement | null = null;
   let suppressHandleClick = false;
@@ -305,6 +309,27 @@
     }
     sheetClosing = false;
   }
+
+  // Lazy-load the delegated desktop hovercard host only on hover-capable viewports.
+  $effect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(hover: hover) and (pointer: fine)");
+    let cancelled = false;
+    const maybeLoad = () => {
+      if (!media.matches || hoverCardHostComponent) return;
+      void import("./ui/ProfileHoverCardHost.svelte")
+        .then((m) => {
+          if (!cancelled) hoverCardHostComponent = m.default;
+        })
+        .catch(() => {});
+    };
+    maybeLoad();
+    media.addEventListener("change", maybeLoad);
+    return () => {
+      cancelled = true;
+      media.removeEventListener("change", maybeLoad);
+    };
+  });
 
   // Track viewport size for mobile bottom-sheet metrics.
   $effect(() => {
@@ -1570,7 +1595,7 @@
   const viewingAsSignedIn = $derived(Boolean(signedInPubKey && normalizedViewAs === signedInPubKey));
 </script>
 
-<div class="relative h-[100dvh] w-screen overflow-hidden bg-[#090b13] text-slate-100">
+<div bind:this={appRootEl} class="relative h-[100dvh] w-screen overflow-hidden bg-[#090b13] text-slate-100">
   <!-- Fullscreen interactive social graph canvas -->
   {#await networkGraphPromise}
     <div class="absolute inset-0 bg-[#090b13] flex items-center justify-center text-slate-400 text-sm">
@@ -1998,4 +2023,21 @@
     onSignedOut={handleSignedOutCleanup}
     onViewAs={handleViewAs}
   />
+
+  {#if hoverCardHostComponent}
+    {@const ProfileHoverCardHost = hoverCardHostComponent}
+    <ProfileHoverCardHost
+      container={appRootEl}
+      currentUser={normalizedViewAs}
+      {signedInPubKey}
+      {canWrite}
+      {viewerFollowedSet}
+      ready={statusReady}
+      graphVersion={statusVersion}
+      blocked={signInModalOpen}
+      onToggleFollow={handleToggleFollow}
+      onOpenProfile={onSelect}
+      onOpenThread={handleOpenThread}
+    />
+  {/if}
 </div>

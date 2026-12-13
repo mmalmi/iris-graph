@@ -1,19 +1,6 @@
 <script lang="ts" module>
-  interface SnapshotStats {
-    users: number;
-    follows: number;
-    mutes?: number;
-    reports?: number;
-    allowlist_users?: number;
-    profiles: number;
-  }
-
-  interface LiveSnapshotMeta {
-    completedAt: number | null;
-    fullSnapshotBytes: number;
-    fullProfileDataBytes: number;
-    stats: SnapshotStats | null;
-  }
+  import { graphClient } from "../worker/graphClient";
+  import type { LiveSnapshotMeta } from "../worker/protocol";
 
   let cachedLiveSnapshotMeta: LiveSnapshotMeta | null = null;
   let liveSnapshotMetaPromise: Promise<LiveSnapshotMeta | null> | null = null;
@@ -21,25 +8,16 @@
   function fetchLiveSnapshotMeta(): Promise<LiveSnapshotMeta | null> {
     if (cachedLiveSnapshotMeta) return Promise.resolve(cachedLiveSnapshotMeta);
     if (!liveSnapshotMetaPromise) {
-      liveSnapshotMetaPromise = (async () => {
-        try {
-          const { openGraphSnapshot } = await import("nostr-social-graph/hashtreeSnapshot");
-          const snap = await openGraphSnapshot();
-          const manifestStats = (snap.manifest as { stats?: SnapshotStats }).stats ?? null;
-          const meta: LiveSnapshotMeta = {
-            completedAt: snap.manifest.graph_completed_at || snap.manifest.generated_at || null,
-            fullSnapshotBytes: snap.manifest.files["social-graph-v4.bin"]?.size ?? 0,
-            fullProfileDataBytes: snap.manifest.files["profile-data.json"]?.size ?? 0,
-            stats: manifestStats,
-          };
-          cachedLiveSnapshotMeta = meta;
+      liveSnapshotMetaPromise = graphClient
+        .getLiveSnapshotMeta()
+        .then((meta) => {
+          if (meta) cachedLiveSnapshotMeta = meta;
           return meta;
-        } catch {
-          return null;
-        } finally {
+        })
+        .catch(() => null)
+        .finally(() => {
           liveSnapshotMetaPromise = null;
-        }
-      })();
+        });
     }
     return liveSnapshotMetaPromise;
   }
@@ -48,7 +26,6 @@
 <script lang="ts">
   import mobileMeta from "nostr-social-graph/data/socialGraph.json";
   import expandedMeta from "../utils/expandedGraphMeta.json";
-  import { graphClient } from "../worker/graphClient";
   import type { GraphStatusSnapshot } from "../worker/protocol";
 
   function formatMB(bytes: number): string {

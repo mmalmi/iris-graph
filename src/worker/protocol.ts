@@ -116,6 +116,20 @@ export interface ApplyEventsDiffResult {
   diffs: ResolvedListEventDiff[];
 }
 
+export interface LiveSnapshotMeta {
+  completedAt: number | null;
+  fullSnapshotBytes: number;
+  fullProfileDataBytes: number;
+  stats: {
+    users: number;
+    follows: number;
+    mutes?: number;
+    reports?: number;
+    allowlist_users?: number;
+    profiles: number;
+  } | null;
+}
+
 export type WorkerRequest =
   | { id: number; type: "init"; config: InitConfig }
   | { id: number; type: "setRoot"; root: string }
@@ -144,6 +158,7 @@ export type WorkerRequest =
   | { id: number; type: "extractVisualSubgraph"; options: VisualSubgraphOptions }
   | { id: number; type: "loadFullSnapshot"; includeProfiles: boolean }
   | { id: number; type: "loadFullProfiles" }
+  | { id: number; type: "getLiveSnapshotMeta" }
   | { id: number; type: "loadPreset"; tier: "expanded" | "mobile" }
   | { id: number; type: "loadBinary"; buffer: ArrayBuffer; merge: boolean; label: string }
   | { id: number; type: "exportBinary" }

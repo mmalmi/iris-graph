@@ -247,6 +247,11 @@
 
                     <button
                       type="button"
+                      data-testid="live-whisper-src-user"
+                      data-hover-card-target
+                      data-hover-card-pubkey={item.srcPubKey.toLowerCase()}
+                      data-hover-card-group={`whisper:${item.id}:src`}
+                      title=""
                       onclick={() => onSelectWhisperUser(item.srcPubKey, item.srcIdx)}
                       class="inline-flex items-center justify-start gap-1 shrink-0 hover:text-white transition-colors cursor-pointer"
                     >
@@ -283,6 +288,11 @@
                       {/if}
                       <button
                         type="button"
+                        data-testid="live-whisper-dst-user"
+                        data-hover-card-target
+                        data-hover-card-pubkey={item.dstPubKey.toLowerCase()}
+                        data-hover-card-group={`whisper:${item.id}:dst`}
+                        title=""
                         onclick={() => onSelectWhisperUser(item.dstPubKey!, item.dstIdx ?? -1)}
                         class="inline-flex items-center justify-start gap-1 shrink-0 hover:text-white transition-colors cursor-pointer"
                       >

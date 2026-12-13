@@ -39,6 +39,7 @@
     type NoteEngagementSummary,
   } from "../utils/noteParser";
   import { navigate, routeLink, routerHref } from "../utils/router";
+  import { graphClient } from "../worker/graphClient";
 
   function formatFullNoteTimestamp(createdAtSec: number): string {
     try {
@@ -169,41 +170,51 @@
   >
     <!-- Author + timestamp row -->
     <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
-      <a
-        href={routerHref(authorPath)}
-        use:routeLink={authorPath}
-        data-testid={`${testId}-author`}
-        onmouseenter={() => setHoveredGraphUser(authorPubKey)}
-        onmouseleave={() => clearHoveredGraphUser(authorPubKey)}
-        class="flex items-center gap-1.5 min-w-0 flex-1 group"
-      >
-        <Avatar
-          width={variant === "main" ? 30 : 22}
-          pubKey={authorPubKey}
-          name={author?.name}
-          nip05={author?.nip05}
-          picture={author?.picture}
-          distance={author?.distance}
-          followedByFriendsCount={author?.mutualCount}
-          showBadge={false}
-          showTooltip={false}
-          highlightInGraph={false}
-        />
-        <UserName
-          pubKey={authorPubKey}
-          name={author?.name}
-          nip05={author?.nip05}
-          className={`${
-            variant === "main" ? "text-[13px] font-semibold" : "text-xs"
-          } min-w-0 truncate`}
-        />
-        {#if author?.distance !== undefined}
-          <DistancePill
-            distance={author.distance}
-            followedByFriendsCount={author.mutualCount}
+      <div class="flex items-center min-w-0 flex-1">
+        <a
+          href={routerHref(authorPath)}
+          use:routeLink={authorPath}
+          data-testid={`${testId}-author`}
+          data-hover-card-target
+          data-hover-card-pubkey={authorPubKey}
+          data-hover-card-group={`thread:${event.id}`}
+          onmouseenter={() => {
+            setHoveredGraphUser(authorPubKey);
+            graphClient.prefetchProfileCard(authorPubKey);
+          }}
+          onpointerdown={() => graphClient.prefetchProfileCard(authorPubKey)}
+          onmouseleave={() => clearHoveredGraphUser(authorPubKey)}
+          class="inline-flex items-center gap-1.5 min-w-0 max-w-full group"
+        >
+          <Avatar
+            width={variant === "main" ? 30 : 22}
+            pubKey={authorPubKey}
+            name={author?.name}
+            nip05={author?.nip05}
+            picture={author?.picture}
+            distance={author?.distance}
+            followedByFriendsCount={author?.mutualCount}
+            showBadge={false}
+            showTooltip={false}
+            highlightInGraph={false}
           />
-        {/if}
-      </a>
+          <UserName
+            pubKey={authorPubKey}
+            name={author?.name}
+            nip05={author?.nip05}
+            className={`${
+              variant === "main" ? "text-[13px] font-semibold" : "text-xs"
+            } min-w-0 truncate`}
+            highlightInGraph={false}
+          />
+          {#if author?.distance !== undefined}
+            <DistancePill
+              distance={author.distance}
+              followedByFriendsCount={author.mutualCount}
+            />
+          {/if}
+        </a>
+      </div>
 
       <div class="flex items-center gap-1.5 shrink-0">
         {#if variant === "main"}

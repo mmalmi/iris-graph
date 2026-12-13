@@ -9,6 +9,7 @@ import type {
   ExploreBucket,
   GraphStatusSnapshot,
   InitConfig,
+  LiveSnapshotMeta,
   ProfileSummary,
   RelationKind,
   RelationsPage,
@@ -931,6 +932,24 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       case "loadFullProfiles": {
         await handleLoadFullProfiles();
         self.postMessage({ id: req.id, ok: true, result: status });
+        break;
+      }
+      case "getLiveSnapshotMeta": {
+        let meta: LiveSnapshotMeta | null = null;
+        try {
+          const { openGraphSnapshot } = await import("nostr-social-graph/hashtreeSnapshot");
+          const snap = await openGraphSnapshot();
+          const manifestStats = (snap.manifest as { stats?: LiveSnapshotMeta["stats"] }).stats ?? null;
+          meta = {
+            completedAt: snap.manifest.graph_completed_at || snap.manifest.generated_at || null,
+            fullSnapshotBytes: snap.manifest.files["social-graph-v4.bin"]?.size ?? 0,
+            fullProfileDataBytes: snap.manifest.files["profile-data.json"]?.size ?? 0,
+            stats: manifestStats,
+          };
+        } catch {
+          meta = null;
+        }
+        self.postMessage({ id: req.id, ok: true, result: meta });
         break;
       }
       case "loadPreset": {

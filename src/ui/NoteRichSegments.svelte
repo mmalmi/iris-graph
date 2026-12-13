@@ -17,6 +17,7 @@
     compact?: boolean;
     active?: boolean;
     showNoteEmbeds?: boolean;
+    showMentionHoverCard?: boolean;
     quoteTrail?: readonly string[];
     onOpenMedia?: (items: MediaModalItem[], index: number) => void;
     onOpenThread?: (event: NostrEvent) => void;
@@ -27,6 +28,7 @@
     compact = false,
     active = true,
     showNoteEmbeds = undefined,
+    showMentionHoverCard = true,
     quoteTrail = [],
     onOpenMedia = undefined,
     onOpenThread = undefined,
@@ -51,6 +53,9 @@
     <a
       href={routerHref(mentionPath)}
       use:routeLink={mentionPath}
+      data-testid="note-mention-link"
+      data-hover-card-target={showMentionHoverCard ? "" : undefined}
+      data-hover-card-pubkey={showMentionHoverCard ? seg.pubkey.toLowerCase() : undefined}
       onmouseenter={() => setHoveredGraphUser(seg.pubkey)}
       onmouseleave={() => clearHoveredGraphUser(seg.pubkey)}
       class="text-violet-300 hover:text-violet-200 hover:underline font-medium"
@@ -59,6 +64,7 @@
         pubKey={seg.pubkey}
         realClassName="text-violet-300 font-medium"
         placeholderClassName="text-violet-300/80 italic"
+        highlightInGraph={false}
       />
     </a>
   {:else if seg.type === "event-ref"}

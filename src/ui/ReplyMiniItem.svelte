@@ -74,35 +74,42 @@
   }`}
 >
   <div class="flex items-center justify-between gap-2 text-[10.5px] text-slate-400">
-    <a
-      href={routerHref(authorPath)}
-      use:routeLink={authorPath}
-      onmouseenter={() => setHoveredGraphUser(authorPubKey)}
-      onmouseleave={() => clearHoveredGraphUser(authorPubKey)}
-      class="flex items-center gap-1.5 min-w-0 flex-1 group"
-    >
-      <Avatar
-        width={18}
-        pubKey={authorPubKey}
-        name={author?.name}
-        nip05={author?.nip05}
-        picture={author?.picture}
-        distance={author?.distance}
-        followedByFriendsCount={author?.mutualCount}
-        showBadge={false}
-        showTooltip={false}
-        highlightInGraph={false}
-      />
-      <UserName
-        pubKey={authorPubKey}
-        name={author?.name}
-        nip05={author?.nip05}
-        className="text-[11px] min-w-0 truncate"
-      />
-      {#if author?.distance !== undefined}
-        <DistancePill distance={author.distance} followedByFriendsCount={author.mutualCount} />
-      {/if}
-    </a>
+    <div class="flex items-center min-w-0 flex-1">
+      <a
+        href={routerHref(authorPath)}
+        use:routeLink={authorPath}
+        data-testid="post-reply-author"
+        data-hover-card-target
+        data-hover-card-pubkey={authorPubKey}
+        data-hover-card-group={`reply:${event.id}`}
+        onmouseenter={() => setHoveredGraphUser(authorPubKey)}
+        onmouseleave={() => clearHoveredGraphUser(authorPubKey)}
+        class="inline-flex items-center gap-1.5 min-w-0 max-w-full group"
+      >
+        <Avatar
+          width={18}
+          pubKey={authorPubKey}
+          name={author?.name}
+          nip05={author?.nip05}
+          picture={author?.picture}
+          distance={author?.distance}
+          followedByFriendsCount={author?.mutualCount}
+          showBadge={false}
+          showTooltip={false}
+          highlightInGraph={false}
+        />
+        <UserName
+          pubKey={authorPubKey}
+          name={author?.name}
+          nip05={author?.nip05}
+          className="text-[11px] min-w-0 truncate"
+          highlightInGraph={false}
+        />
+        {#if author?.distance !== undefined}
+          <DistancePill distance={author.distance} followedByFriendsCount={author.mutualCount} />
+        {/if}
+      </a>
+    </div>
     <a
       href={routerHref(threadPath)}
       use:routeLink={threadPath}

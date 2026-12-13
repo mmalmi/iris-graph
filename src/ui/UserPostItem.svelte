@@ -11,7 +11,6 @@
 </script>
 
 <script lang="ts">
-  import * as nip19 from "nostr-tools/nip19";
   import type { NostrEvent } from "nostr-pubsub";
   import Avatar from "./Avatar.svelte";
   import DistancePill from "./DistancePill.svelte";
@@ -25,6 +24,7 @@
   import ReplyMiniItem from "./ReplyMiniItem.svelte";
   import UserName from "./UserName.svelte";
   import {
+    encodeProfileRoutePath,
     encodeThreadRoutePath,
     hasActiveTextSelection,
     primeKnownEvent,
@@ -139,13 +139,7 @@
   const authorLabel = $derived(
     resolveDisplayName(author?.name, authorPubKey, author?.nip05).text
   );
-  const authorPath = $derived.by(() => {
-    try {
-      return `/${nip19.npubEncode(authorPubKey)}`;
-    } catch {
-      return `/${authorPubKey}`;
-    }
-  });
+  const authorPath = $derived(encodeProfileRoutePath(authorPubKey));
 
   const canCollapse = $derived.by(() => {
     let plainTextLength = 0;
@@ -193,6 +187,33 @@
   }
 </script>
 
+{#snippet contextActorLink(rawPk: string)}
+  {@const actorPk = rawPk.toLowerCase()}
+  {@const actorPath = encodeProfileRoutePath(actorPk)}
+  <a
+    href={routerHref(actorPath)}
+    use:routeLink={actorPath}
+    data-testid="post-context-actor"
+    data-hover-card-target
+    data-hover-card-pubkey={actorPk}
+    data-hover-card-group={`ctx:${event.id}:${actorPk}`}
+    onmouseenter={() => {
+      setHoveredGraphUser(actorPk);
+      graphClient.prefetchProfileCard(actorPk);
+    }}
+    onpointerdown={() => graphClient.prefetchProfileCard(actorPk)}
+    onmouseleave={() => clearHoveredGraphUser(actorPk)}
+    class="hover:underline"
+  >
+    <UserName
+      pubKey={actorPk}
+      realClassName="font-medium text-slate-300"
+      placeholderClassName="italic text-slate-400"
+      highlightInGraph={false}
+    />
+  </a>
+{/snippet}
+
 <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role, a11y_no_noninteractive_tabindex -->
 <article
   data-testid="profile-post-item"
@@ -223,11 +244,7 @@
           {#if contextBadge.isViewerActor}
             You reposted
           {:else if contextBadge.actorPubKey}
-            <UserName
-              pubKey={contextBadge.actorPubKey}
-              realClassName="font-medium text-slate-300"
-              placeholderClassName="italic text-slate-400"
-            />
+            {@render contextActorLink(contextBadge.actorPubKey)}
             {" "}reposted
           {:else}
             Reposted
@@ -242,11 +259,7 @@
                 ? "You liked"
                 : "You reacted"}
             {:else if contextBadge.actorPubKey}
-              <UserName
-                pubKey={contextBadge.actorPubKey}
-                realClassName="font-medium text-slate-300"
-                placeholderClassName="italic text-slate-400"
-              />
+              {@render contextActorLink(contextBadge.actorPubKey)}
               {" "}
               {(contextBadge.reaction?.kind ?? "default-like") === "default-like"
                 ? "liked"
@@ -264,44 +277,50 @@
   {/if}
 
   <div class="flex h-[22px] leading-[22px] items-center justify-between gap-2 text-[11px] text-slate-400">
-    <a
-      href={routerHref(authorPath)}
-      use:routeLink={authorPath}
-      data-testid="profile-post-author"
-      onmouseenter={() => {
-        setHoveredGraphUser(authorPubKey);
-        graphClient.prefetchProfileCard(authorPubKey);
-      }}
-      onpointerdown={() => graphClient.prefetchProfileCard(authorPubKey)}
-      onmouseleave={() => clearHoveredGraphUser(authorPubKey)}
-      class="flex items-center gap-1.5 min-w-0 flex-1 group"
-    >
-      <Avatar
-        width={22}
-        pubKey={authorPubKey}
-        name={author?.name}
-        nip05={author?.nip05}
-        picture={author?.picture}
-        distance={author?.distance}
-        followedByFriendsCount={author?.mutualCount}
-        showBadge={false}
-        showTooltip={false}
-        highlightInGraph={false}
-      />
-      <UserName
-        pubKey={authorPubKey}
-        name={author?.name}
-        nip05={author?.nip05}
-        className="text-xs min-w-0 truncate"
-      />
-      {#if author?.distance !== undefined}
-        <DistancePill
-          distance={author.distance}
-          followedByFriendsCount={author.mutualCount}
-          testId="profile-post-distance"
+    <div class="flex items-center min-w-0 flex-1">
+      <a
+        href={routerHref(authorPath)}
+        use:routeLink={authorPath}
+        data-testid="profile-post-author"
+        data-hover-card-target
+        data-hover-card-pubkey={authorPubKey}
+        data-hover-card-group={`post:${event.id}`}
+        onmouseenter={() => {
+          setHoveredGraphUser(authorPubKey);
+          graphClient.prefetchProfileCard(authorPubKey);
+        }}
+        onpointerdown={() => graphClient.prefetchProfileCard(authorPubKey)}
+        onmouseleave={() => clearHoveredGraphUser(authorPubKey)}
+        class="inline-flex items-center gap-1.5 min-w-0 max-w-full group"
+      >
+        <Avatar
+          width={22}
+          pubKey={authorPubKey}
+          name={author?.name}
+          nip05={author?.nip05}
+          picture={author?.picture}
+          distance={author?.distance}
+          followedByFriendsCount={author?.mutualCount}
+          showBadge={false}
+          showTooltip={false}
+          highlightInGraph={false}
         />
-      {/if}
-    </a>
+        <UserName
+          pubKey={authorPubKey}
+          name={author?.name}
+          nip05={author?.nip05}
+          className="text-xs min-w-0 truncate"
+          highlightInGraph={false}
+        />
+        {#if author?.distance !== undefined}
+          <DistancePill
+            distance={author.distance}
+            followedByFriendsCount={author.mutualCount}
+            testId="profile-post-distance"
+          />
+        {/if}
+      </a>
+    </div>
 
     <div class="flex items-center gap-1.5 shrink-0">
       {#if isReply}
