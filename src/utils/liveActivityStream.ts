@@ -1,5 +1,6 @@
 import { stripNostrReferences } from "@iris/nostr-content/references";
-import { MemoryStore } from "@hashtree/core";
+import { fromHex, hashEquals, MemoryStore, sha256, toHex, type Hash } from "@hashtree/core";
+import type { BrowserHashtreeFipsProvider } from "@hashtree/fips-transport/browser";
 import {
   FipsNostrPubsubClient,
   FipsNostrPubsubEventSource,
@@ -15,7 +16,13 @@ import { warmupVerifier } from "nostr-pubsub/verify";
 import * as nip19 from "nostr-tools/nip19";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import type { NostrListEvent, ProfileEntry } from "../worker/protocol";
+import { ingestHashtreeIndexRootEvent } from "./liveNostr";
 import { extractReactionDisplay } from "./noteParser";
+import {
+  fetchActiveP2PBlock,
+  registerActiveP2PBlockFetcher,
+  type P2PBlockFetcher,
+} from "./p2pBlockBridge";
 import { DEFAULT_GRAPH_RELAYS, normalizeRelayUrl, settingsStore } from "./settings";
 import {
   publishLiveNetworkStatus,
@@ -100,8 +107,43 @@ const P2P_DISCOVERY_RELAYS = [
 ];
 
 const P2P_DISCOVERY_APP = "iris-social-v1";
+const P2P_BLOCK_FETCH_TIMEOUT_MS = 2_500;
 export const SOCIAL_LIVE_KINDS = [0, 1, 3, 6, 7, 16, 20, 21, 22, 1018, 1068, 1111, 9735, 10000, 30023, 30402];
-export const P2P_ALLOWED_KINDS = [...SOCIAL_LIVE_KINDS, 37195];
+export const P2P_ALLOWED_KINDS = [...SOCIAL_LIVE_KINDS, 30064, 30078, 37195];
+
+/**
+ * Resolve FIPS WebRTC discovery relays from configured user/option relays.
+ * Preserves custom or explicitly empty relay lists instead of forcing hardcoded public relays.
+ */
+export function resolveP2PDiscoveryRelays(configuredRelays?: readonly string[]): string[] {
+  if (configuredRelays === undefined) return [...P2P_DISCOVERY_RELAYS];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of configuredRelays) {
+    const norm = normalizeRelayUrl(raw);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+/**
+ * Fetch a verified Hashtree block from the active FIPS P2P provider if connected.
+ * Returns `null` immediately when no P2P provider or peer is active.
+ */
+export async function fetchP2PBlock(
+  hash: Hash | string,
+  signal?: AbortSignal
+): Promise<Uint8Array | null> {
+  const hashBytes = typeof hash === "string" ? fromHex(hash.trim().toLowerCase()) : hash;
+  return fetchActiveP2PBlock(hashBytes, signal);
+}
+
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
 const MAX_PROFILE_CONTENT_BYTES = 256_000;
 const MAX_SEEN_IDS = 2_048;
 const MAX_TARGETS_PER_EVENT = 3;
@@ -710,6 +752,8 @@ export class LiveNostrActivityStream {
 
   private runtime: NostrRuntime | null = null;
   private sub: RuntimeSubscription | null = null;
+  private p2pProvider: BrowserHashtreeFipsProvider | null = null;
+  private registeredBlockFetcher: P2PBlockFetcher | null = null;
   private p2pCleanup: (() => Promise<void>) | null = null;
   private p2pPeerCount = 0;
 
@@ -724,12 +768,27 @@ export class LiveNostrActivityStream {
   private activeRelays: string[] = [];
   private activeP2PEnabled = true;
   private unsubscribeSettings: (() => void) | null = null;
+  private readonly handleVisibilityChange = (): void => {
+    if (this.destroyed || this.mode === "off") {
+      this.stopUiTimers();
+      return;
+    }
+    if (isDocumentHidden()) {
+      this.stopUiTimers();
+    } else {
+      this.startUiTimers();
+      this.emitStats();
+    }
+  };
 
   constructor(callbacks: LiveActivityCallbacks, options?: LiveActivityStreamOptions) {
     this.callbacks = callbacks;
     this.options = options;
     this.activeRelays = options?.relays ? [...options.relays] : settingsStore.getActiveRelays();
     this.activeP2PEnabled = options?.enableP2P ?? settingsStore.getState().enableP2P;
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    }
     if (!options?.relays || options.enableP2P === undefined) {
       this.unsubscribeSettings = settingsStore.subscribe(() => {
         const nextRelays = this.options?.relays
@@ -838,14 +897,60 @@ export class LiveNostrActivityStream {
       { cache: "network-only" }
     );
 
-    // Smoothly pace visual bursts at ~18 visual actions/sec max (55ms tick)
-    this.dripTimer = setInterval(() => this.drainOne(), 55);
-    this.statsTimer = setInterval(() => this.emitStats(), 1500);
+    // Smoothly pace visual bursts at ~18 visual actions/sec max (55ms tick) only while visible.
+    this.startUiTimers();
     this.emitStats();
 
     // Start P2P nostr-pubsub mesh (FIPS/WebRTC) in background alongside relays when enabled
     if (this.activeP2PEnabled) {
       void this.startP2P(runtime, gen);
+    }
+  }
+
+  /**
+   * Fetch a verified Hashtree block from connected FIPS P2P peers.
+   * Returns `null` immediately when P2P is inactive or no peers are connected.
+   */
+  async fetchBlock(hash: Hash | string, signal?: AbortSignal): Promise<Uint8Array | null> {
+    const provider = this.p2pProvider;
+    if (this.destroyed || !provider || signal?.aborted) return null;
+    if (provider.listConnectedPeerIds().length === 0) return null;
+    const hashBytes = typeof hash === "string" ? fromHex(hash.trim().toLowerCase()) : hash;
+    const hashHex = toHex(hashBytes);
+    const boundedSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(P2P_BLOCK_FETCH_TIMEOUT_MS)])
+      : AbortSignal.timeout(P2P_BLOCK_FETCH_TIMEOUT_MS);
+    try {
+      const data = await provider.fetch(hashHex, undefined, undefined, boundedSignal);
+      if (!data || data.byteLength === 0) return null;
+      if (!hashEquals(await sha256(data), hashBytes)) return null;
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
+  private startUiTimers(): void {
+    if (this.destroyed || this.mode === "off" || isDocumentHidden()) {
+      this.stopUiTimers();
+      return;
+    }
+    if (this.dripTimer === null) {
+      this.dripTimer = setInterval(() => this.drainOne(), 55);
+    }
+    if (this.statsTimer === null) {
+      this.statsTimer = setInterval(() => this.emitStats(), 1500);
+    }
+  }
+
+  private stopUiTimers(): void {
+    if (this.dripTimer !== null) {
+      clearInterval(this.dripTimer);
+      this.dripTimer = null;
+    }
+    if (this.statsTimer !== null) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
     }
   }
 
@@ -863,11 +968,12 @@ export class LiveNostrActivityStream {
       const secretBytes = generateSecretKey();
       const secretHex = bytesToHex(secretBytes);
       const deviceAuthor = getPublicKey(secretBytes);
+      const discoveryRelays = resolveP2PDiscoveryRelays(this.activeRelays);
 
       const announcements = await openBrowserAnnouncements(
         deviceAuthor,
         P2P_DISCOVERY_APP,
-        P2P_DISCOVERY_RELAYS,
+        discoveryRelays,
         undefined,
         () => {}
       );
@@ -878,7 +984,7 @@ export class LiveNostrActivityStream {
 
       const { discovery } = announcements;
       const provider = await createBrowserHashtreeFipsProvider({
-        relays: P2P_DISCOVERY_RELAYS,
+        relays: discoveryRelays,
         discoveryApp: P2P_DISCOVERY_APP,
         deviceSecretKey: secretHex,
         localStore: new MemoryStore(),
@@ -922,13 +1028,27 @@ export class LiveNostrActivityStream {
         [{ type: "latest", kinds: SOCIAL_LIVE_KINDS }]
       );
 
+      const rootHintSub = await receiver.subscribe([{ kinds: [30064, 30078] }], (record) => {
+        if (this.destroyed || gen !== this.generation) return;
+        if (record.source.kind === "fips-endpoint" && record.source.id) {
+          provider.observePeerHint(record.source.id);
+        }
+        ingestHashtreeIndexRootEvent(record.event);
+      });
+
       if (this.destroyed || gen !== this.generation) {
+        rootHintSub.close();
         peerFeed.close();
         await pubsub.stop().catch(() => {});
         await provider.stop().catch(() => {});
         await announcements.close().catch(() => {});
         return;
       }
+
+      this.p2pProvider = provider;
+      const blockFetcher: P2PBlockFetcher = (hash, signal) => this.fetchBlock(hash, signal);
+      this.registeredBlockFetcher = blockFetcher;
+      registerActiveP2PBlockFetcher(blockFetcher);
 
       runtime.addSource(peerFeed);
 
@@ -942,6 +1062,14 @@ export class LiveNostrActivityStream {
 
       this.p2pCleanup = async () => {
         offPeer();
+        rootHintSub.close();
+        if (this.p2pProvider === provider) {
+          this.p2pProvider = null;
+        }
+        registerActiveP2PBlockFetcher(null, blockFetcher);
+        if (this.registeredBlockFetcher === blockFetcher) {
+          this.registeredBlockFetcher = null;
+        }
         this.p2pPeerCount = 0;
         runtime.removeSource(peerFeed.id);
         peerFeed.close();
@@ -1147,14 +1275,7 @@ export class LiveNostrActivityStream {
   }
 
   private async teardown(): Promise<void> {
-    if (this.dripTimer !== null) {
-      clearInterval(this.dripTimer);
-      this.dripTimer = null;
-    }
-    if (this.statsTimer !== null) {
-      clearInterval(this.statsTimer);
-      this.statsTimer = null;
-    }
+    this.stopUiTimers();
     this.queue.length = 0;
     this.sub?.close();
     this.sub = null;
@@ -1163,6 +1284,11 @@ export class LiveNostrActivityStream {
     this.p2pCleanup = null;
     if (cleanupP2P) {
       await cleanupP2P().catch(() => {});
+    }
+    this.p2pProvider = null;
+    if (this.registeredBlockFetcher) {
+      registerActiveP2PBlockFetcher(null, this.registeredBlockFetcher);
+      this.registeredBlockFetcher = null;
     }
 
     const rt = this.runtime;
@@ -1176,6 +1302,9 @@ export class LiveNostrActivityStream {
   destroy(): void {
     this.destroyed = true;
     this.generation++;
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.handleVisibilityChange);
+    }
     this.unsubscribeSettings?.();
     this.unsubscribeSettings = null;
     publishLiveNetworkStatus({

@@ -1,8 +1,20 @@
-import { BlossomStore, toHex, type CID, type Hash, type Store } from "@hashtree/core";
-import { HASHTREE_ROOT_KIND, parseHashtreeRootEvent } from "@hashtree/nostr";
+import {
+  BlossomStore,
+  toHex,
+  type BlossomServer,
+  type CID,
+  type Hash,
+  type Store,
+} from "@hashtree/core";
+import {
+  HASHTREE_ROOT_KINDS,
+  isHashtreeRootKind,
+  parseHashtreeRootEvent,
+} from "@hashtree/nostr";
 import { HashtreeNostrEventReader, type HashtreeNostrRootEntry } from "@hashtree/nostr-pubsub";
 import type { NostrEvent, NostrFilter, NostrRuntime, RuntimeSource, RuntimeSubscription } from "nostr-pubsub";
 import { verifyEvent } from "nostr-pubsub/verify";
+import { fetchActiveP2PBlock } from "./p2pBlockBridge";
 import { parseBlossomServers } from "./profileSearch";
 
 export const HASHTREE_INDEX_SOURCE_ID = "hashtree-index";
@@ -80,7 +92,7 @@ export function validateSignedIndexRootEvent(
   ) {
     return null;
   }
-  if (candidate.kind !== HASHTREE_ROOT_KIND) return null;
+  if (!isHashtreeRootKind(candidate.kind)) return null;
   if (candidate.pubkey.toLowerCase() !== expectedAuthor.toLowerCase()) return null;
 
   const cloned = cloneEvent(candidate as NostrEvent);
@@ -208,16 +220,57 @@ export function createBoundedCachedStore(
   };
 }
 
-export function createDefaultIndexBlossomStore(): Store {
-  const configuredEnv = (import.meta.env?.VITE_BLOSSOM_SERVERS ?? null) as string | null;
-  const envServers = configuredEnv
-    ? parseBlossomServers(configuredEnv).filter((s) => s.read !== false)
-    : [];
-  const servers =
-    envServers.length > 0
-      ? envServers
-      : DEFAULT_INDEX_BLOSSOM_SERVERS.map((url) => ({ url, read: true, write: false }));
-  return createBoundedCachedStore(new BlossomStore({ servers }));
+export function resolveIndexReadBlossomServers(options?: {
+  blossomServers?: readonly (string | BlossomServer)[];
+  envRaw?: string | null;
+}): BlossomServer[] {
+  if (options?.blossomServers !== undefined) {
+    const resolved: BlossomServer[] = [];
+    for (const entry of options.blossomServers) {
+      if (typeof entry === "string") {
+        const trimmed = entry.trim().replace(/\/+$/, "");
+        if (trimmed) resolved.push({ url: trimmed, read: true, write: false });
+      } else if (entry && entry.read !== false && entry.url.trim()) {
+        resolved.push({ ...entry, url: entry.url.trim().replace(/\/+$/, ""), read: true });
+      }
+    }
+    return resolved;
+  }
+  const configuredEnv =
+    options?.envRaw !== undefined
+      ? options.envRaw
+      : ((import.meta.env?.VITE_BLOSSOM_SERVERS ?? null) as string | null);
+  if (configuredEnv !== null) {
+    if (!configuredEnv.trim()) return [];
+    return parseBlossomServers(configuredEnv).filter((s) => s.read !== false);
+  }
+  return DEFAULT_INDEX_BLOSSOM_SERVERS.map((url) => ({ url, read: true, write: false }));
+}
+
+export function createDefaultIndexBlossomStore(options?: {
+  blossomServers?: readonly (string | BlossomServer)[];
+  envRaw?: string | null;
+}): Store {
+  const servers = resolveIndexReadBlossomServers(options);
+  const blossomStore = servers.length > 0 ? new BlossomStore({ servers }) : null;
+  const backing: Store = {
+    async get(hash: Hash): Promise<Uint8Array | null> {
+      const fromP2P = await fetchActiveP2PBlock(hash);
+      if (fromP2P) return fromP2P;
+      if (!blossomStore) return null;
+      return blossomStore.get(hash);
+    },
+    async has(hash: Hash): Promise<boolean> {
+      return blossomStore ? blossomStore.has(hash) : false;
+    },
+    async put(hash: Hash, data: Uint8Array): Promise<boolean> {
+      return blossomStore ? blossomStore.put(hash, data) : false;
+    },
+    async delete(hash: Hash): Promise<boolean> {
+      return blossomStore ? blossomStore.delete(hash) : false;
+    },
+  };
+  return createBoundedCachedStore(backing);
 }
 
 function hexValuesOk(values: unknown): boolean {
@@ -276,6 +329,7 @@ export interface ManagedHashtreeIndexSource {
 export interface CreateHashtreeIndexSourceOptions {
   runtime?: NostrRuntime | null;
   store?: Store;
+  blossomServers?: readonly (string | BlossomServer)[];
   expectedAuthor?: string;
   initialRootEvent?: NostrEvent | null;
   useBundledFallback?: boolean;
@@ -326,7 +380,10 @@ export function createHashtreeNostrIndexSource(
   const useBundled = options.useBundledFallback !== false;
   const expectedAuthor = options.expectedAuthor ?? HASHTREE_ARCHIVE_AUTHOR;
   const store =
-    options.store ?? (sharedBlossomStore ??= createDefaultIndexBlossomStore());
+    options.store ??
+    (options.blossomServers !== undefined
+      ? createDefaultIndexBlossomStore({ blossomServers: options.blossomServers })
+      : (sharedBlossomStore ??= createDefaultIndexBlossomStore()));
 
   let localLatest: VerifiedRootRecord | null = null;
   if (options.initialRootEvent !== undefined) {
@@ -398,7 +455,7 @@ export function createHashtreeNostrIndexSource(
         rootSub = rt.subscribe(
           [
             {
-              kinds: [HASHTREE_ROOT_KIND],
+              kinds: [...HASHTREE_ROOT_KINDS],
               authors: [expectedAuthor],
               "#d": [HASHTREE_EVENT_INDEX_NAME],
               limit: 4,

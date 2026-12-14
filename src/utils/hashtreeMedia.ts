@@ -3,7 +3,8 @@ import {
   parseHashtreeAttachment,
   toSafeBlobMimeType,
 } from "@iris/nostr-content/embeds";
-import type { HashTree } from "@hashtree/core";
+import type { BlossomServer, Hash, HashTree, Store } from "@hashtree/core";
+import { fetchActiveP2PBlock } from "./p2pBlockBridge";
 import { parseBlossomServers } from "./profileSearch";
 
 const MAX_HASHTREE_MEDIA_BYTES = 32 * 1024 * 1024;
@@ -19,24 +20,89 @@ export interface ResolvedHashtreeMedia {
   mimeType: string;
 }
 
+let blossomServersOverride: readonly (string | BlossomServer)[] | undefined;
 let cachedTreePromise: Promise<HashTree> | null = null;
 const objectUrlCache = new Map<string, ResolvedHashtreeMedia>();
 const inflightLoads = new Map<string, Promise<ResolvedHashtreeMedia>>();
 
-async function getMediaHashTree(): Promise<HashTree> {
-  if (!cachedTreePromise) {
-    cachedTreePromise = import("@hashtree/core").then(({ BlossomStore, HashTree: TreeCtor }) => {
-      const envRaw = (import.meta.env?.VITE_BLOSSOM_SERVERS ?? null) as string | null;
-      const envServers = envRaw
-        ? parseBlossomServers(envRaw).filter((s) => s.read !== false)
-        : [];
-      const servers =
-        envServers.length > 0
-          ? envServers
-          : DEFAULT_MEDIA_BLOSSOM_SERVERS.map((url) => ({ url, read: true, write: false }));
-      const store = new BlossomStore({ servers });
-      return new TreeCtor({ store });
+export function resolveMediaReadBlossomServers(options?: {
+  blossomServers?: readonly (string | BlossomServer)[];
+  envRaw?: string | null;
+}): BlossomServer[] {
+  const override = options?.blossomServers ?? blossomServersOverride;
+  if (override !== undefined) {
+    const resolved: BlossomServer[] = [];
+    for (const entry of override) {
+      if (typeof entry === "string") {
+        const trimmed = entry.trim().replace(/\/+$/, "");
+        if (trimmed) resolved.push({ url: trimmed, read: true, write: false });
+      } else if (entry && entry.read !== false && entry.url.trim()) {
+        resolved.push({ ...entry, url: entry.url.trim().replace(/\/+$/, ""), read: true });
+      }
+    }
+    return resolved;
+  }
+  const envRaw =
+    options?.envRaw !== undefined
+      ? options.envRaw
+      : ((import.meta.env?.VITE_BLOSSOM_SERVERS ?? null) as string | null);
+  if (envRaw !== null) {
+    if (!envRaw.trim()) return [];
+    return parseBlossomServers(envRaw).filter((s) => s.read !== false);
+  }
+  return DEFAULT_MEDIA_BLOSSOM_SERVERS.map((url) => ({ url, read: true, write: false }));
+}
+
+export function setHashtreeMediaBlossomServers(
+  servers: readonly (string | BlossomServer)[] | undefined
+): void {
+  blossomServersOverride = servers;
+  cachedTreePromise = null;
+}
+
+export function resetHashtreeMediaForTests(): void {
+  blossomServersOverride = undefined;
+  cachedTreePromise = null;
+  for (const item of objectUrlCache.values()) {
+    URL.revokeObjectURL(item.url);
+  }
+  objectUrlCache.clear();
+  inflightLoads.clear();
+}
+
+async function getMediaHashTree(
+  explicitBlossomServers?: readonly (string | BlossomServer)[]
+): Promise<HashTree> {
+  const buildTree = async () => {
+    const { BlossomStore, HashTree: TreeCtor } = await import("@hashtree/core");
+    const servers = resolveMediaReadBlossomServers({
+      blossomServers: explicitBlossomServers,
     });
+    const blossomStore = servers.length > 0 ? new BlossomStore({ servers }) : null;
+    const store: Store = {
+      async get(hash: Hash): Promise<Uint8Array | null> {
+        const fromP2P = await fetchActiveP2PBlock(hash);
+        if (fromP2P) return fromP2P;
+        if (!blossomStore) return null;
+        return blossomStore.get(hash);
+      },
+      async has(hash: Hash): Promise<boolean> {
+        return blossomStore ? blossomStore.has(hash) : false;
+      },
+      async put(hash: Hash, data: Uint8Array): Promise<boolean> {
+        return blossomStore ? blossomStore.put(hash, data) : false;
+      },
+      async delete(hash: Hash): Promise<boolean> {
+        return blossomStore ? blossomStore.delete(hash) : false;
+      },
+    };
+    return new TreeCtor({ store });
+  };
+  if (explicitBlossomServers !== undefined) {
+    return buildTree();
+  }
+  if (!cachedTreePromise) {
+    cachedTreePromise = buildTree();
   }
   return cachedTreePromise;
 }
@@ -62,10 +128,14 @@ export function getCachedHashtreeObjectUrl(raw: string): ResolvedHashtreeMedia |
 
 /**
  * Lazily resolve an `htree://nhash1.../filename` or `nhash1.../filename` Hashtree
- * attachment via Blossom into a safe same-origin `blob:` URL (SVG/HTML downgraded
- * to `application/octet-stream` via `toSafeBlobMimeType`, matching `iris-social`).
+ * attachment via active FIPS P2P peers first, then Blossom (unless Blossom servers are empty),
+ * into a safe same-origin `blob:` URL (SVG/HTML downgraded to `application/octet-stream`
+ * via `toSafeBlobMimeType`, matching `iris-social`).
  */
-export async function loadHashtreeObjectUrl(raw: string): Promise<ResolvedHashtreeMedia> {
+export async function loadHashtreeObjectUrl(
+  raw: string,
+  options?: { blossomServers?: readonly (string | BlossomServer)[] }
+): Promise<ResolvedHashtreeMedia> {
   const key = raw.trim();
   const cached = getCachedHashtreeObjectUrl(key);
   if (cached) return cached;
@@ -80,7 +150,7 @@ export async function loadHashtreeObjectUrl(raw: string): Promise<ResolvedHashtr
     }
     const { nhashDecode } = await import("@hashtree/core");
     const rootCid = nhashDecode(parsed.nhash);
-    const tree = await getMediaHashTree();
+    const tree = await getMediaHashTree(options?.blossomServers);
 
     let targetCid = rootCid;
     if (parsed.path) {
