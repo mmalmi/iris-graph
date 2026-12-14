@@ -1649,7 +1649,7 @@ window.addEventListener("message", (event) => {
     const sharedPage = await sharedCtx.newPage();
     sharedPage.on("pageerror", (err) => pageErrors.push(err.message));
     sharedPage.on("dialog", (d) => d.accept());
-    await sharedPage.route("https://login.iris.to/bridge", async (route) => {
+    await sharedPage.route("https://login.iris.to/bridge.html", async (route) => {
       await route.fulfill({
         status: 200,
         contentType: "text/html; charset=utf-8",
@@ -1681,7 +1681,7 @@ window.addEventListener("message", (event) => {
     const emptyCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const emptyPage = await emptyCtx.newPage();
     emptyPage.on("pageerror", (err) => pageErrors.push(err.message));
-    await emptyPage.route("https://login.iris.to/bridge", async (route) => {
+    await emptyPage.route("https://login.iris.to/bridge.html", async (route) => {
       await route.fulfill({
         status: 200,
         contentType: "text/html; charset=utf-8",
