@@ -1,4 +1,5 @@
-import type { Hash } from "@hashtree/core";
+import type { BlossomServer, Hash, Store } from "@hashtree/core";
+import { parseBlossomServers } from "./profileSearch";
 
 export type P2PBlockFetcher = (
   hash: Hash,
@@ -7,17 +8,11 @@ export type P2PBlockFetcher = (
 
 let activeP2PBlockFetcher: P2PBlockFetcher | null = null;
 
-/**
- * Register or clear the active FIPS P2P block fetcher exposed by `LiveNostrActivityStream`.
- * Kept in a zero-dependency module so Hashtree readers do not eagerly pull `@hashtree/fips-transport`.
- */
 export function registerActiveP2PBlockFetcher(
   fetcher: P2PBlockFetcher | null,
   expectedCurrent?: P2PBlockFetcher | null
 ): void {
-  if (expectedCurrent !== undefined && activeP2PBlockFetcher !== expectedCurrent) {
-    return;
-  }
+  if (expectedCurrent !== undefined && activeP2PBlockFetcher !== expectedCurrent) return;
   activeP2PBlockFetcher = fetcher;
 }
 
@@ -32,4 +27,31 @@ export async function fetchActiveP2PBlock(
   } catch {
     return null;
   }
+}
+
+export function resolveReadBlossomServers(
+  defaults: readonly string[],
+  override?: readonly (string | BlossomServer)[],
+  envRaw?: string | null
+): BlossomServer[] {
+  if (override !== undefined) {
+    const out: BlossomServer[] = [];
+    for (const entry of override) {
+      const url = (typeof entry === "string" ? entry : entry?.read !== false ? entry.url : "").trim().replace(/\/+$/, "");
+      if (url) out.push(typeof entry === "string" ? { url, read: true, write: false } : { ...entry, url, read: true });
+    }
+    return out;
+  }
+  const raw = envRaw !== undefined ? envRaw : ((import.meta.env?.VITE_BLOSSOM_SERVERS ?? null) as string | null);
+  if (raw !== null) return raw.trim() ? parseBlossomServers(raw).filter((s) => s.read !== false) : [];
+  return defaults.map((url) => ({ url, read: true, write: false }));
+}
+
+export function wrapP2PBackingStore(blossomStore: Store | null): Store {
+  return {
+    get: async (hash: Hash) => (await fetchActiveP2PBlock(hash)) ?? (blossomStore ? blossomStore.get(hash) : null),
+    has: async (hash: Hash) => (blossomStore ? blossomStore.has(hash) : false),
+    put: async (hash: Hash, data: Uint8Array) => (blossomStore ? blossomStore.put(hash, data) : false),
+    delete: async (hash: Hash) => (blossomStore ? blossomStore.delete(hash) : false),
+  };
 }

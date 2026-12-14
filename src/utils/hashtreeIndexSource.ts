@@ -14,8 +14,7 @@ import {
 import { HashtreeNostrEventReader, type HashtreeNostrRootEntry } from "@hashtree/nostr-pubsub";
 import type { NostrEvent, NostrFilter, NostrRuntime, RuntimeSource, RuntimeSubscription } from "nostr-pubsub";
 import { verifyEvent } from "nostr-pubsub/verify";
-import { fetchActiveP2PBlock } from "./p2pBlockBridge";
-import { parseBlossomServers } from "./profileSearch";
+import { resolveReadBlossomServers, wrapP2PBackingStore } from "./p2pBlockBridge";
 
 export const HASHTREE_INDEX_SOURCE_ID = "hashtree-index";
 export const HASHTREE_ARCHIVE_AUTHOR =
@@ -224,27 +223,7 @@ export function resolveIndexReadBlossomServers(options?: {
   blossomServers?: readonly (string | BlossomServer)[];
   envRaw?: string | null;
 }): BlossomServer[] {
-  if (options?.blossomServers !== undefined) {
-    const resolved: BlossomServer[] = [];
-    for (const entry of options.blossomServers) {
-      if (typeof entry === "string") {
-        const trimmed = entry.trim().replace(/\/+$/, "");
-        if (trimmed) resolved.push({ url: trimmed, read: true, write: false });
-      } else if (entry && entry.read !== false && entry.url.trim()) {
-        resolved.push({ ...entry, url: entry.url.trim().replace(/\/+$/, ""), read: true });
-      }
-    }
-    return resolved;
-  }
-  const configuredEnv =
-    options?.envRaw !== undefined
-      ? options.envRaw
-      : ((import.meta.env?.VITE_BLOSSOM_SERVERS ?? null) as string | null);
-  if (configuredEnv !== null) {
-    if (!configuredEnv.trim()) return [];
-    return parseBlossomServers(configuredEnv).filter((s) => s.read !== false);
-  }
-  return DEFAULT_INDEX_BLOSSOM_SERVERS.map((url) => ({ url, read: true, write: false }));
+  return resolveReadBlossomServers(DEFAULT_INDEX_BLOSSOM_SERVERS, options?.blossomServers, options?.envRaw);
 }
 
 export function createDefaultIndexBlossomStore(options?: {
@@ -252,25 +231,7 @@ export function createDefaultIndexBlossomStore(options?: {
   envRaw?: string | null;
 }): Store {
   const servers = resolveIndexReadBlossomServers(options);
-  const blossomStore = servers.length > 0 ? new BlossomStore({ servers }) : null;
-  const backing: Store = {
-    async get(hash: Hash): Promise<Uint8Array | null> {
-      const fromP2P = await fetchActiveP2PBlock(hash);
-      if (fromP2P) return fromP2P;
-      if (!blossomStore) return null;
-      return blossomStore.get(hash);
-    },
-    async has(hash: Hash): Promise<boolean> {
-      return blossomStore ? blossomStore.has(hash) : false;
-    },
-    async put(hash: Hash, data: Uint8Array): Promise<boolean> {
-      return blossomStore ? blossomStore.put(hash, data) : false;
-    },
-    async delete(hash: Hash): Promise<boolean> {
-      return blossomStore ? blossomStore.delete(hash) : false;
-    },
-  };
-  return createBoundedCachedStore(backing);
+  return createBoundedCachedStore(wrapP2PBackingStore(servers.length > 0 ? new BlossomStore({ servers }) : null));
 }
 
 function hexValuesOk(values: unknown): boolean {
