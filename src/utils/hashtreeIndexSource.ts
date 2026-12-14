@@ -14,7 +14,8 @@ import {
 import { HashtreeNostrEventReader, type HashtreeNostrRootEntry } from "@hashtree/nostr-pubsub";
 import type { NostrEvent, NostrFilter, NostrRuntime, RuntimeSource, RuntimeSubscription } from "nostr-pubsub";
 import { verifyEvent } from "nostr-pubsub/verify";
-import { resolveReadBlossomServers, wrapP2PBackingStore } from "./p2pBlockBridge";
+import { fetchActiveP2PBlock } from "./p2pBlockBridge";
+import { parseBlossomServers } from "./profileSearch";
 
 export const HASHTREE_INDEX_SOURCE_ID = "hashtree-index";
 export const HASHTREE_ARCHIVE_AUTHOR =
@@ -216,6 +217,33 @@ export function createBoundedCachedStore(
       }
       return backing.delete(hash);
     },
+  };
+}
+
+export function resolveReadBlossomServers(
+  defaults: readonly string[],
+  override?: readonly (string | BlossomServer)[],
+  envRaw?: string | null
+): BlossomServer[] {
+  if (override !== undefined) {
+    const out: BlossomServer[] = [];
+    for (const entry of override) {
+      const url = (typeof entry === "string" ? entry : entry?.read !== false ? entry.url : "").trim().replace(/\/+$/, "");
+      if (url) out.push(typeof entry === "string" ? { url, read: true, write: false } : { ...entry, url, read: true });
+    }
+    return out;
+  }
+  const raw = envRaw !== undefined ? envRaw : ((import.meta.env?.VITE_BLOSSOM_SERVERS ?? null) as string | null);
+  if (raw !== null) return raw.trim() ? parseBlossomServers(raw).filter((s) => s.read !== false) : [];
+  return defaults.map((url) => ({ url, read: true, write: false }));
+}
+
+export function wrapP2PBackingStore(blossomStore: Store | null): Store {
+  return {
+    get: async (hash: Hash) => (await fetchActiveP2PBlock(hash)) ?? (blossomStore ? blossomStore.get(hash) : null),
+    has: async (hash: Hash) => (blossomStore ? blossomStore.has(hash) : false),
+    put: async (hash: Hash, data: Uint8Array) => (blossomStore ? blossomStore.put(hash, data) : false),
+    delete: async (hash: Hash) => (blossomStore ? blossomStore.delete(hash) : false),
   };
 }
 
