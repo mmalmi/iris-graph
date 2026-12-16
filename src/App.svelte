@@ -14,7 +14,7 @@
   import TopicCard, { type TopicViewAuthor, type TopicViewSummary } from "./cards/TopicCard.svelte";
   import Avatar from "./ui/Avatar.svelte";
   import SearchBox from "./ui/SearchBox.svelte";
-  import SignInModal, { type SignInModalMode } from "./ui/SignInModal.svelte";
+  import type { SignInModalMode } from "./ui/SignInModal.svelte";
   import UserName from "./ui/UserName.svelte";
   import {
     applyFollowDeltasToContactsDraft,
@@ -119,6 +119,7 @@
   let rootProfile = $state<ProfileSummary | null>(null);
   let signInModalOpen = $state(false);
   let signInModalMode = $state<SignInModalMode | undefined>(undefined);
+  let signInModalComponent = $state<typeof import("./ui/SignInModal.svelte").default | null>(null);
   let viewerFollowedSet = $state<Set<string>>(new Set());
   let viewerMutedSet = $state<Set<string>>(new Set());
   let followError = $state<string | null>(null);
@@ -949,6 +950,11 @@
   function openSignInModal(mode?: SignInModalMode) {
     signInModalMode = mode;
     signInModalOpen = true;
+    if (!signInModalComponent) {
+      void import("./ui/SignInModal.svelte").then((mod) => {
+        signInModalComponent = mod.default;
+      });
+    }
   }
 
   function handleSignedIn(_account: GraphAccount) {
@@ -2013,16 +2019,19 @@
     </aside>
   {/if}
 
-  <SignInModal
-    open={signInModalOpen}
-    initialMode={signInModalMode}
-    onClose={() => {
-      signInModalOpen = false;
-    }}
-    onSignedIn={handleSignedIn}
-    onSignedOut={handleSignedOutCleanup}
-    onViewAs={handleViewAs}
-  />
+  {#if signInModalComponent}
+    {@const SignInModal = signInModalComponent}
+    <SignInModal
+      open={signInModalOpen}
+      initialMode={signInModalMode}
+      onClose={() => {
+        signInModalOpen = false;
+      }}
+      onSignedIn={handleSignedIn}
+      onSignedOut={handleSignedOutCleanup}
+      onViewAs={handleViewAs}
+    />
+  {/if}
 
   {#if hoverCardHostComponent}
     {@const ProfileHoverCardHost = hoverCardHostComponent}
