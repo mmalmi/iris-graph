@@ -84,7 +84,9 @@
     if (account.method === "shared") {
       switchingPubkey = account.pubkey;
       try {
-        const activated = await authStore.signInWithSharedLogin(account.pubkey);
+        const activated = await authStore.signInWithSharedLogin(account.pubkey, undefined, {
+          syncGlobal: false,
+        });
         onSwitchAccount(activated);
       } catch (err) {
         switchError =
@@ -322,7 +324,7 @@
                       />
                     </span>
                   </button>
-                  {#if account.method !== "shared"}
+                  {#if account.method !== "shared" || isSharedLoginEnabled()}
                     <button
                       type="button"
                       onclick={() => onSignOut(account)}
@@ -390,36 +392,51 @@
             <div class="px-3 py-2.5 flex flex-col gap-1.5">
               <div class="text-[11px] font-medium text-slate-400">Saved profiles</div>
               {#each otherAccounts as account (account.pubkey)}
-                <button
-                  type="button"
-                  disabled={switchingPubkey !== null}
-                  onclick={() => void handleSelectAccount(account)}
-                  class="flex items-center justify-between gap-2 rounded-xl px-1.5 py-1 hover:bg-slate-800/50 transition-colors text-left cursor-pointer disabled:opacity-60"
-                >
-                  <span class="flex items-center gap-2 min-w-0">
-                    <Avatar
-                      width={24}
-                      pubKey={account.pubkey}
-                      name={account.name}
-                      showBadge={false}
-                      showTooltip={false}
-                    />
-                    <span class="min-w-0 truncate">
-                      <UserName
+                <div class="flex items-center justify-between gap-2 rounded-xl px-1.5 py-1 hover:bg-slate-800/50 transition-colors">
+                  <button
+                    type="button"
+                    disabled={switchingPubkey !== null}
+                    onclick={() => void handleSelectAccount(account)}
+                    class="flex items-center justify-between gap-2 min-w-0 flex-1 text-left cursor-pointer disabled:opacity-60"
+                  >
+                    <span class="flex items-center gap-2 min-w-0">
+                      <Avatar
+                        width={24}
                         pubKey={account.pubkey}
                         name={account.name}
-                        className="text-xs truncate block"
-                        realClassName="font-medium text-slate-100"
-                        placeholderClassName="italic text-slate-300"
+                        showBadge={false}
+                        showTooltip={false}
                       />
+                      <span class="min-w-0 truncate">
+                        <UserName
+                          pubKey={account.pubkey}
+                          name={account.name}
+                          className="text-xs truncate block"
+                          realClassName="font-medium text-slate-100"
+                          placeholderClassName="italic text-slate-300"
+                        />
+                      </span>
                     </span>
-                  </span>
-                  <span class="text-[11px] text-violet-300 shrink-0">
-                    {switchingPubkey === account.pubkey
-                      ? "Connecting…"
-                      : accountMethodLabel(account.method)}
-                  </span>
-                </button>
+                    <span class="text-[11px] text-violet-300 shrink-0">
+                      {switchingPubkey === account.pubkey
+                        ? "Connecting…"
+                        : accountMethodLabel(account.method)}
+                    </span>
+                  </button>
+                  {#if account.method !== "shared" || isSharedLoginEnabled()}
+                    <button
+                      type="button"
+                      onclick={() => onSignOut(account)}
+                      aria-label={`Remove ${account.name || "profile"}`}
+                      title="Remove profile"
+                      class="inline-flex items-center justify-center w-6 h-6 rounded-full text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer shrink-0"
+                    >
+                      <svg viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5" aria-hidden="true">
+                        <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+                      </svg>
+                    </button>
+                  {/if}
+                </div>
               {/each}
               {#if switchError}
                 <div class="text-[11px] text-rose-300 px-1.5">{switchError}</div>

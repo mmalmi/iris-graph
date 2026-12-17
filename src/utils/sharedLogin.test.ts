@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import * as nip19 from "nostr-tools/nip19";
@@ -180,6 +181,19 @@ function makeFakeClient() {
       activePubkey = pubkey;
       updatedAt += 100;
       return buildSession();
+    },
+    async removeAccount(pubkey: string) {
+      calls.push(`removeAccount:${pubkey}`);
+      failIfUnavailable();
+      const idx = accounts.findIndex((a) => a.pubkey === pubkey);
+      if (idx < 0) return { removed: false, session: buildSession() };
+      accounts.splice(idx, 1);
+      if (activePubkey === pubkey) {
+        activePubkey = accounts.at(-1)?.pubkey ?? null;
+        if (!activePubkey) status = "signed_out";
+      }
+      updatedAt += 100;
+      return { removed: true, session: buildSession() };
     },
     async signOut() {
       calls.push("signOut");
@@ -371,9 +385,59 @@ describe("graph examples shared login", () => {
       const localAcc = await authStore.signInWithKeyInput(nip19.nsecEncode(localSk));
       expect(localAcc.method).toBe("nsec");
       expect(localAcc.nsec).toBe(nip19.nsecEncode(localSk));
+
+      // 11. per-app shared account switch (syncGlobal: false) does NOT clobber global default
+      fake.setState({ unavailable: false });
+      const callsBeforeSwitch = fake.calls.length;
+      const switched = await authStore.signInWithSharedLogin(extPubkey, undefined, { syncGlobal: false });
+      expect(switched.pubkey).toBe(extPubkey);
+      expect(authStore.getSnapshot().activePubkey).toBe(extPubkey);
+      expect(fake.calls.slice(callsBeforeSwitch)).not.toContain(`setActiveAccount:${extPubkey}`);
+
+      // 12. removing an inactive shared account calls sharedLogin.removeAccount and keeps active account
+      const removedInactive = await authStore.removeSharedAccount(nsecPubkey);
+      expect(removedInactive).toBe(true);
+      expect(fake.calls).toContain(`removeAccount:${nsecPubkey}`);
+      expect(authStore.getSnapshot().accounts.some((a) => a.pubkey === nsecPubkey)).toBe(false);
+      expect(authStore.getSnapshot().activePubkey).toBe(extPubkey);
+
+      // 12b. signOut on an inactive shared account delegates to removeSharedAccount (not a silent no-op)
+      authStore.signOut(remotePubkey);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(fake.calls).toContain(`removeAccount:${remotePubkey}`);
+      expect(authStore.getSnapshot().accounts.some((a) => a.pubkey === remotePubkey)).toBe(false);
+      expect(authStore.getSnapshot().activePubkey).toBe(extPubkey);
+
+      // 13. removing an inactive local account does not sign out active or shared login,
+      // and signing out the last local account uses localOnly: true (no global signOut)
+      authStore.switchAccount(localAcc.pubkey);
+      const callsBeforeLocalSignOut = fake.calls.length;
+      authStore.signOut(roAccount.pubkey);
+      expect(authStore.getSnapshot().activePubkey).toBe(localAcc.pubkey);
+      expect(fake.calls.slice(callsBeforeLocalSignOut)).not.toContain("signOut");
+
+      authStore.signOut(localAcc.pubkey);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(authStore.getSnapshot().activePubkey).toBeNull();
+      expect(helper.readSelection()).toEqual({ kind: "signed_out" });
+      expect(fake.calls.slice(callsBeforeLocalSignOut)).not.toContain("signOut");
     } finally {
       setSharedLoginForTests(null);
     }
+  });
+
+  it("wires inactive shared removal, local-only sign-out cleanup, and per-app switch in UI components", () => {
+    const modalSrc = readFileSync(new URL("../ui/SignInModal.svelte", import.meta.url), "utf8");
+    const settingsSrc = readFileSync(new URL("../cards/SettingsPanel.svelte", import.meta.url), "utf8");
+    const appSrc = readFileSync(new URL("../App.svelte", import.meta.url), "utf8");
+
+    expect(modalSrc).toMatch(/handleSharedLogin\(account\.pubkey,\s*\{\s*syncGlobal:\s*false\s*\}\)/);
+    expect(modalSrc).toMatch(/authStore\.removeSharedAccount\(account\.pubkey\)/);
+    expect(modalSrc).toMatch(/account\.method !== "shared" \|\| isActive \|\| sharedLoginEnabled/);
+    expect(settingsSrc).toMatch(/signInWithSharedLogin\(account\.pubkey,\s*undefined,\s*\{\s*syncGlobal:\s*false,?\s*\}\)/);
+    expect(settingsSrc).toMatch(/account\.method !== "shared" \|\| isSharedLoginEnabled\(\)/);
+    expect(appSrc).toMatch(/authStore\.removeSharedAccount\(account\.pubkey\)/);
+    expect(appSrc).toMatch(/if \(isActive\) \{\s*handleSignedOutCleanup\(account\.pubkey\);/);
   });
 
   it("migrates legacy stored read-only npub accounts out of auth storage into view-as", () => {

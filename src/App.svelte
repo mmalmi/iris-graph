@@ -970,13 +970,28 @@
     followError = null;
   }
 
-  function handleSignOutPrompt(account: GraphAccount) {
+  async function handleSignOutPrompt(account: GraphAccount) {
+    const isActive = account.pubkey === authStore.getSnapshot().activeAccount?.pubkey;
+    const isShared = account.method === "shared";
+    const basePrompt = isActive
+      ? "Sign out of this profile on this device?"
+      : isShared
+        ? "Remove this profile from Iris Login in this browser?"
+        : "Remove this profile from this device?";
     const msg = account.nsec
-      ? "Sign out of this profile on this device? Make sure you have backed up your secret key (nsec) first."
-      : "Sign out of this profile on this device?";
+      ? `${basePrompt} Make sure you have backed up your secret key (nsec) first.`
+      : isShared && !isActive
+        ? `${basePrompt} Make sure you have backed up your secret key first.`
+        : basePrompt;
     if (!window.confirm(msg)) return;
+    if (isShared && !isActive) {
+      await authStore.removeSharedAccount(account.pubkey);
+      return;
+    }
     authStore.signOut(account.pubkey);
-    handleSignedOutCleanup(account.pubkey);
+    if (isActive) {
+      handleSignedOutCleanup(account.pubkey);
+    }
   }
 
   async function flushBackgroundFollowPublish(account: GraphAccount) {

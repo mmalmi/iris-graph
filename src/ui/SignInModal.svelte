@@ -162,14 +162,14 @@
     mode = next;
   }
 
-  async function handleSharedLogin(pubkey?: string) {
+  async function handleSharedLogin(pubkey?: string, options?: { syncGlobal?: boolean }) {
     if (busy) return;
     const ctrl = new AbortController();
     abortCtrl = ctrl;
     busy = "shared";
     error = null;
     try {
-      const account = await authStore.signInWithSharedLogin(pubkey, ctrl.signal);
+      const account = await authStore.signInWithSharedLogin(pubkey, ctrl.signal, options);
       if (ctrl.signal.aborted) return;
       onSignedIn?.(account);
       onClose();
@@ -310,20 +310,35 @@
     }
   }
 
-  function handleSignOutAccount(account: GraphAccount) {
+  async function handleSignOutAccount(account: GraphAccount) {
     const isActive = account.pubkey === activeAccount?.pubkey;
+    const isShared = account.method === "shared";
     const basePrompt = isActive
       ? "Sign out of this profile on this device?"
-      : "Remove this profile from this device?";
+      : isShared
+        ? "Remove this profile from Iris Login in this browser?"
+        : "Remove this profile from this device?";
     const msg = account.nsec
       ? `${basePrompt} Make sure you have backed up your secret key (nsec) first.`
-      : basePrompt;
+      : isShared && !isActive
+        ? `${basePrompt} Make sure you have backed up your secret key first.`
+        : basePrompt;
     if (!window.confirm(msg)) return;
+    if (isShared && !isActive) {
+      error = null;
+      const removed = await authStore.removeSharedAccount(account.pubkey);
+      if (!removed) {
+        error = "Could not remove this profile from Iris Login.";
+      }
+      return;
+    }
     authStore.signOut(account.pubkey);
-    onSignedOut?.(account.pubkey);
-    const snap = authStore.getSnapshot();
-    if (snap.accounts.length === 0 || !snap.activeAccount) {
-      onClose();
+    if (isActive) {
+      onSignedOut?.(account.pubkey);
+      const snap = authStore.getSnapshot();
+      if (snap.accounts.length === 0 || !snap.activeAccount) {
+        onClose();
+      }
     }
   }
 
@@ -397,7 +412,8 @@
                   type="button"
                   data-testid="shared-login-account"
                   disabled={busy !== null}
-                  onclick={() => void handleSharedLogin(account.pubkey)}
+                  onclick={() =>
+                    void handleSharedLogin(account.pubkey, { syncGlobal: !activeAccount })}
                   class={`${PRIMARY_BTN} justify-between px-3.5 py-2 min-h-12 text-left`}
                 >
                   <span class="flex items-center gap-2.5 min-w-0">
@@ -725,7 +741,7 @@
                     onclick={() => {
                       if (!isActive) {
                         if (account.method === "shared") {
-                          void handleSharedLogin(account.pubkey);
+                          void handleSharedLogin(account.pubkey, { syncGlobal: false });
                         } else {
                           authStore.switchAccount(account.pubkey);
                           onSignedIn?.(account);
@@ -759,10 +775,10 @@
                       </div>
                     </div>
                   </button>
-                  {#if account.method !== "shared" || isActive}
+                  {#if account.method !== "shared" || isActive || sharedLoginEnabled}
                     <button
                       type="button"
-                      onclick={() => handleSignOutAccount(account)}
+                      onclick={() => void handleSignOutAccount(account)}
                       title={isActive ? "Sign out" : "Remove profile"}
                       aria-label={isActive ? "Sign out" : "Remove profile"}
                       class="inline-flex items-center justify-center w-8 h-8 rounded-full text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer shrink-0"
@@ -843,7 +859,7 @@
               <button
                 type="button"
                 data-testid="modal-sign-out"
-                onclick={() => handleSignOutAccount(activeAccount)}
+                onclick={() => void handleSignOutAccount(activeAccount)}
                 class="inline-flex min-h-10 w-full items-center justify-center rounded-full bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/40 px-4 text-xs font-semibold text-rose-200 transition-colors cursor-pointer"
               >
                 Sign out

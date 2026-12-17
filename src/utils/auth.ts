@@ -777,12 +777,12 @@ class GraphAuthStore {
   private persistSharedSelectionForActive(): void {
     if (!sharedLogin.isEnabled()) return;
     if (!this.activePubkey) {
-      void sharedLogin.signOut();
+      void sharedLogin.signOut({ localOnly: true });
       return;
     }
     const active = this.accounts.find((a) => a.pubkey === this.activePubkey);
     if (!active) {
-      void sharedLogin.signOut();
+      void sharedLogin.signOut({ localOnly: true });
       return;
     }
     if (active.method === "shared") {
@@ -869,6 +869,24 @@ class GraphAuthStore {
     this.emit();
   }
 
+  async removeSharedAccount(pubkey: string): Promise<boolean> {
+    const target = pubkey.toLowerCase();
+    const targetAccount = this.accounts.find((a) => a.pubkey === target) ?? null;
+    if (targetAccount?.method !== "shared" || !sharedLogin.isEnabled()) return false;
+    sharedLogin.bumpUserEpoch();
+    const removed = await sharedLogin.removeAccount(target);
+    if (!removed) return false;
+    const wasActive = this.activePubkey === target;
+    this.accounts = this.accounts.filter((a) => a.pubkey !== target);
+    if (wasActive) {
+      this.activePubkey = null;
+      await sharedLogin.signOut({ localOnly: true });
+    }
+    saveAccounts(this.accounts, this.activePubkey);
+    this.emit();
+    return true;
+  }
+
   signOut(pubkey?: string): void {
     sharedLogin.bumpUserEpoch();
     const target = (pubkey ?? this.activePubkey)?.toLowerCase() ?? null;
@@ -877,7 +895,12 @@ class GraphAuthStore {
     const wasActive = this.activePubkey === target;
     void closeBunkerForPubkey(target);
     if (targetAccount?.method === "shared") {
-      if (!wasActive) return;
+      if (!wasActive) {
+        if (sharedLogin.isEnabled()) {
+          void this.removeSharedAccount(target).catch(() => {});
+        }
+        return;
+      }
       this.activePubkey = null;
       saveAccounts(this.accounts, this.activePubkey);
       if (sharedLogin.isEnabled()) {
@@ -891,17 +914,23 @@ class GraphAuthStore {
       this.activePubkey = this.accounts.find((a) => a.method !== "shared")?.pubkey ?? null;
     }
     saveAccounts(this.accounts, this.activePubkey);
-    if (wasActive && !this.activePubkey) {
-      if (sharedLogin.isEnabled()) {
-        void sharedLogin.signOut();
+    if (wasActive) {
+      if (!this.activePubkey) {
+        if (sharedLogin.isEnabled()) {
+          void sharedLogin.signOut({ localOnly: true });
+        }
+      } else {
+        this.persistSharedSelectionForActive();
       }
-    } else {
-      this.persistSharedSelectionForActive();
     }
     this.emit();
   }
 
-  async signInWithSharedLogin(pubkey?: string, signal?: AbortSignal): Promise<GraphAccount> {
+  async signInWithSharedLogin(
+    pubkey?: string,
+    signal?: AbortSignal,
+    options: { syncGlobal?: boolean } = {}
+  ): Promise<GraphAccount> {
     if (!sharedLogin.isEnabled()) {
       throw new Error("Iris Login is not enabled on this origin.");
     }
@@ -928,7 +957,7 @@ class GraphAuthStore {
     const verifiedPubkey = await sharedLogin.getClient().getPublicKey(target.pubkey, { signal });
     await sharedLogin.selectSharedAccount(verifiedPubkey, {
       ...(target.name ? { name: target.name } : {}),
-      syncGlobal: true,
+      syncGlobal: options.syncGlobal ?? true,
       signal,
     });
     return this.upsertAndActivate(
