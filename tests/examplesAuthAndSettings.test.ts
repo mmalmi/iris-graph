@@ -135,10 +135,23 @@ describe("examples auth & safe follow-list builder", () => {
 
     expect(parseAccountInput("not-a-valid-key").kind).toBe("invalid");
 
-    // Defense-in-depth: createFreshAccount refuses key/bunker strings as display names
+    // Defense-in-depth: createFreshAccount / createAccount refuse key & bunker strings as display names
+    const skHex = Array.from(sk, (b) => b.toString(16).padStart(2, "0")).join("");
     expect(() => authStore.createFreshAccount(nsec)).toThrow(/Nostr key/i);
+    expect(() => authStore.createFreshAccount("nsec1partial")).toThrow(/Nostr key/i);
+    expect(() => authStore.createFreshAccount("ncryptsec1example")).toThrow(/Nostr key/i);
+    expect(() => authStore.createFreshAccount(skHex)).toThrow(/Nostr key/i);
     expect(() => authStore.createFreshAccount(npub)).toThrow(/Nostr key/i);
     expect(() => authStore.createFreshAccount(`bunker://${pub}?relay=wss%3A%2F%2Ftemp.iris.to`)).toThrow(/Nostr key/i);
+  });
+
+  it("async createAccount also rejects secret keys in display name", async () => {
+    const sk = generateSecretKey();
+    const nsec = nip19.nsecEncode(sk);
+    const skHex = Array.from(sk, (b) => b.toString(16).padStart(2, "0")).join("");
+    await expect(authStore.createAccount(nsec)).rejects.toThrow(/Nostr key/i);
+    await expect(authStore.createAccount("ncryptsec1example")).rejects.toThrow(/Nostr key/i);
+    await expect(authStore.createAccount(skHex)).rejects.toThrow(/Nostr key/i);
   });
 
   it("preserves relay hints, petnames, non-p tags, content, and monotonic created_at on follow/unfollow", () => {

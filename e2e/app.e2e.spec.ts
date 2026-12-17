@@ -5,6 +5,7 @@ import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test, expect } from "@playwright/test";
 import * as nip19 from "nostr-tools/nip19";
+import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, "..", "dist");
@@ -1575,9 +1576,12 @@ test.describe("iris-graph web app E2E", () => {
     await expect(dialog).not.toContainText("A public key gives read-only access");
 
     const keyInput = dialog.getByTestId("account-key-input");
-    await keyInput.fill(viewNpub);
-    await expect(dialog.getByTestId("account-key-submit")).toHaveText("View as");
+    await keyInput.fill("not-a-key");
+    await expect(dialog.getByTestId("account-key-submit")).toHaveText("Continue");
     await dialog.getByTestId("account-key-submit").click();
+    await expect(dialog.getByRole("alert")).toContainText("Enter a valid nsec, npub, hex key, or bunker:// URI.");
+
+    await keyInput.fill(viewNpub);
 
     await expect(dialog).toBeHidden();
     await expect(page.getByTestId("topbar-sign-in")).toBeVisible();
@@ -1704,6 +1708,81 @@ window.addEventListener("message", (event) => {
     );
     await emptyCtx.close();
 
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("SignInModal rejects secret keys in name field, logs in immediately on filled nsec, and keeps footer links clickable", async ({
+    browser,
+  }) => {
+    const pageErrors: string[] = [];
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const sk = generateSecretKey();
+    const expectedPubkey = getPublicKey(sk).toLowerCase();
+    const nsec = nip19.nsecEncode(sk);
+    const skHex = Array.from(sk, (b) => b.toString(16).padStart(2, "0")).join("");
+
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(
+      () => /[1-9][0-9,]*\s+stars/.test(document.body.innerText || ""),
+      null,
+      { timeout: 25_000 }
+    );
+
+    await page.getByTestId("topbar-sign-in").click();
+    const dialog = page.locator('[role="dialog"][aria-modal="true"]');
+    await expect(dialog.locator("h2")).toHaveText("Join the party");
+
+    const nameInput = dialog.getByTestId("create-profile-name");
+
+    // 1. Entering nsec, ncryptsec, or 64-hex in name field rejects, clears input, shows error, and never autologs in
+    await nameInput.fill(nsec);
+    await expect(nameInput).toHaveValue("");
+    await expect(dialog.getByRole("alert")).toContainText(/not a secret key/i);
+    await expect(dialog).toBeVisible();
+
+    // Also reject paste events directly before text enters the field
+    await nameInput.evaluate((el, value) => {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", value);
+      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    }, nsec);
+    await expect(nameInput).toHaveValue("");
+    await expect(dialog.getByRole("alert")).toContainText(/not a secret key/i);
+
+    await nameInput.fill("ncryptsec1exampleencryptedkey");
+    await expect(nameInput).toHaveValue("");
+    await expect(dialog.getByRole("alert")).toContainText(/not a secret key/i);
+
+    await nameInput.fill(skHex);
+    await expect(nameInput).toHaveValue("");
+    await expect(dialog.getByRole("alert")).toContainText(/not a secret key/i);
+
+    const accountsAfterRejectedName = await page.evaluate(() => localStorage.getItem("iris.graph.accounts.v1"));
+    expect(accountsAfterRejectedName).toBeNull();
+
+    // 2. Clickable footer links switch between create-profile and sign-in, and key input is NEVER pre-filled
+    await dialog.getByRole("button", { name: "Already have a profile?" }).click();
+    await expect(dialog.locator("h2")).toHaveText("Sign in");
+    const keyInput = dialog.getByTestId("account-key-input");
+    await expect(keyInput).toHaveValue("");
+
+    await dialog.getByRole("button", { name: "Don't have a profile?" }).click();
+    await expect(dialog.locator("h2")).toHaveText("Join the party");
+    await dialog.getByRole("button", { name: "Already have a profile?" }).click();
+    await expect(dialog.locator("h2")).toHaveText("Sign in");
+
+    // 3. Filling a valid nsec into the password key input logs in immediately without clicking submit
+    await keyInput.fill(nsec);
+    await expect(dialog).toBeHidden();
+    await expect(page.getByTestId("topbar-account-btn")).toBeVisible({ timeout: 5_000 });
+
+    const storedActive = await page.evaluate(() => localStorage.getItem("iris.graph.activeAccount.v1"));
+    expect(storedActive).toBe(expectedPubkey);
+
+    await context.close();
     expect(pageErrors).toEqual([]);
   });
 

@@ -3,6 +3,13 @@
 </script>
 
 <script lang="ts">
+  import SharedSignInModal, {
+    type SignInModalQuickAccount,
+  } from "@iris/svelte-ui/SignInModal.svelte";
+  import {
+    sanitizeAuthErrorMessage,
+    type ImmediateKeyKind,
+  } from "@iris/svelte-ui/authInput";
   import { copyToClipboard } from "@iris/svelte-ui/clipboard";
   import {
     accountMethodLabel,
@@ -51,11 +58,12 @@
   }: Props = $props();
 
   let mode = $state<SignInModalMode>("create-profile");
-  let keyInput = $state("");
   let bunkerOpen = $state(false);
   let bunkerInput = $state("");
   let profileName = $state("");
-  let busy = $state<null | "extension" | "bunker" | "key" | "create" | "shared">(null);
+  let busy = $state<
+    null | "extension" | "bunker-form" | "key" | "create" | "shared" | "create-shared"
+  >(null);
   let error = $state<string | null>(null);
   let secretCopied = $state(false);
   let sharedLoginEnabled = $state(isSharedLoginEnabled());
@@ -63,7 +71,6 @@
 
   let abortCtrl: AbortController | null = null;
   let bunkerInputEl = $state<HTMLInputElement | null>(null);
-  let nameInputEl = $state<HTMLInputElement | null>(null);
 
   const activeAccount = $derived($authState.activeAccount);
   const availableSharedAccounts = $derived(
@@ -71,14 +78,19 @@
       (account) => account.method === "shared" && account.pubkey !== activeAccount?.pubkey
     )
   );
-  const parsedKeyInput = $derived(
-    keyInput.trim().length > 0 ? parseAccountInput(keyInput) : null
-  );
-  const isPublicKeyInput = $derived(
-    parsedKeyInput?.kind === "account" && parsedKeyInput.account.method === "npub"
+  const sharedQuickAccounts = $derived<SignInModalQuickAccount[]>(
+    sharedLoginEnabled
+      ? availableSharedAccounts.map((account) => ({
+          id: account.pubkey,
+          name: account.name ?? "",
+          subtitle: busy === "shared" ? "Connecting…" : "Iris Login",
+          avatarKey: account.pubkey,
+          actionLabel: "Continue",
+        }))
+      : []
   );
   const showSharedLoginLink = $derived(
-    Boolean(sharedLoginEnabled && error && /login\.iris\.to|Iris Login/i.test(error))
+    Boolean(mode === "sign-in" && sharedLoginEnabled && error && /login\.iris\.to|Iris Login/i.test(error))
   );
   const hasLocalSecret = $derived(
     Boolean(
@@ -95,7 +107,6 @@
       abortCtrl = null;
       busy = null;
       error = null;
-      keyInput = "";
       bunkerInput = "";
       bunkerOpen = false;
       profileName = "";
@@ -148,8 +159,6 @@
     if (!open) return;
     if (mode === "sign-in" && bunkerOpen) {
       bunkerInputEl?.focus();
-    } else if (mode === "create-profile") {
-      nameInputEl?.focus();
     }
   });
 
@@ -162,39 +171,49 @@
     mode = next;
   }
 
-  async function handleSharedLogin(pubkey?: string, options?: { syncGlobal?: boolean }) {
-    if (busy) return;
-    const ctrl = new AbortController();
-    abortCtrl = ctrl;
-    busy = "shared";
+  async function handleSharedLogin(
+    pubkey?: string,
+    options?: { syncGlobal?: boolean },
+    signal?: AbortSignal,
+    busyKind: "shared" | "create-shared" = "shared"
+  ): Promise<boolean> {
+    if (busy) return false;
+    const ctrl = signal ? null : new AbortController();
+    if (ctrl) abortCtrl = ctrl;
+    const effectiveSignal = signal ?? ctrl!.signal;
+    busy = busyKind;
     error = null;
     try {
-      const account = await authStore.signInWithSharedLogin(pubkey, ctrl.signal, options);
-      if (ctrl.signal.aborted) return;
+      const account = await authStore.signInWithSharedLogin(pubkey, effectiveSignal, options);
+      if (effectiveSignal.aborted) return false;
       onSignedIn?.(account);
       onClose();
+      return true;
     } catch (err) {
-      if (!ctrl.signal.aborted) {
-        error = err instanceof Error ? err.message : "Could not sign in with Iris Login.";
+      if (!effectiveSignal.aborted) {
+        error = sanitizeAuthErrorMessage(err, "Could not sign in with Iris Login.");
       }
+      return false;
     } finally {
-      if (abortCtrl === ctrl) abortCtrl = null;
-      busy = null;
+      if (ctrl && abortCtrl === ctrl) abortCtrl = null;
+      if (busy === busyKind) busy = null;
     }
   }
 
-  async function handleExtensionLogin() {
-    if (busy) return;
+  async function handleExtensionLogin(): Promise<boolean> {
+    if (busy) return false;
     busy = "extension";
     error = null;
     try {
       const account = await authStore.signInWithExtension();
       onSignedIn?.(account);
       onClose();
+      return true;
     } catch (err) {
-      error = err instanceof Error ? err.message : "Could not connect to your Nostr extension.";
+      error = sanitizeAuthErrorMessage(err, "Could not connect to your Nostr extension.");
+      return false;
     } finally {
-      busy = null;
+      if (busy === "extension") busy = null;
     }
   }
 
@@ -208,7 +227,7 @@
     }
     const ctrl = new AbortController();
     abortCtrl = ctrl;
-    busy = "bunker";
+    busy = "bunker-form";
     error = null;
     try {
       const account = await authStore.signInWithBunker(trimmed, ctrl.signal);
@@ -217,84 +236,56 @@
       onClose();
     } catch (err) {
       if (!ctrl.signal.aborted) {
-        error = err instanceof Error ? err.message : "Could not connect to remote signer.";
+        error = sanitizeAuthErrorMessage(err, "Could not connect to remote signer.");
       }
     } finally {
       if (abortCtrl === ctrl) abortCtrl = null;
-      busy = null;
+      if (busy === "bunker-form") busy = null;
     }
   }
 
-  async function submitKeyValue(raw: string) {
+  async function handleKeyLogin(
+    raw: string,
+    _kind: ImmediateKeyKind | null,
+    signal: AbortSignal
+  ): Promise<boolean> {
     const trimmed = raw.trim();
-    if (!trimmed || busy) return;
+    if (!trimmed || busy) return false;
     const parsed = parseAccountInput(trimmed);
     if (parsed.kind === "invalid") {
       error = "Enter a valid nsec, npub, hex key, or bunker:// URI.";
-      return;
+      return false;
     }
     if (parsed.kind === "account" && parsed.account.method === "npub" && onViewAs) {
+      error = null;
       onViewAs(parsed.account.pubkey);
       onClose();
-      return;
+      return true;
     }
-    const ctrl = new AbortController();
-    abortCtrl = ctrl;
-    busy = parsed.kind === "bunker" ? "bunker" : "key";
+    busy = "key";
     error = null;
     try {
-      const account = await authStore.signInWithKeyInput(trimmed, ctrl.signal);
-      if (ctrl.signal.aborted) return;
+      const account = await authStore.signInWithKeyInput(trimmed, signal);
+      if (signal.aborted) return false;
       onSignedIn?.(account);
       onClose();
+      return true;
     } catch (err) {
-      if (!ctrl.signal.aborted) {
-        error = err instanceof Error ? err.message : "Could not sign in with that key.";
+      if (!signal.aborted) {
+        error = sanitizeAuthErrorMessage(err, "Could not sign in with that key.");
       }
+      return false;
     } finally {
-      if (abortCtrl === ctrl) abortCtrl = null;
-      busy = null;
+      if (busy === "key") busy = null;
     }
   }
 
-  function handleKeyInput(e: Event) {
-    const val = (e.currentTarget as HTMLInputElement).value;
-    keyInput = val;
-    error = null;
-    const inputEv = e as InputEvent;
-    if (inputEv.inputType === "insertFromPaste") {
-      const parsed = parseAccountInput(val);
-      if (parsed.kind === "account") {
-        void submitKeyValue(val);
-      }
-    }
-  }
-
-  function handleProfileNameInput(e: Event) {
-    const val = (e.currentTarget as HTMLInputElement).value;
-    error = null;
-    const parsed = parseAccountInput(val);
-    if (parsed.kind !== "invalid") {
-      profileName = "";
-      void submitKeyValue(val);
-      return;
-    }
-    profileName = val;
-  }
-
-  async function handleCreateProfile(e: SubmitEvent) {
-    e.preventDefault();
-    if (busy) return;
-    if (parseAccountInput(profileName).kind !== "invalid") {
-      const keyVal = profileName;
-      profileName = "";
-      await submitKeyValue(keyVal);
-      return;
-    }
+  async function handleCreateProfile(name: string): Promise<boolean> {
+    if (busy) return false;
     busy = "create";
     error = null;
     try {
-      const { account, profileEvent } = await authStore.createAccount(profileName.slice(0, 80));
+      const { account, profileEvent } = await authStore.createAccount(name.slice(0, 80));
       if (account.name) {
         void graphClient.upsertProfile({ pubKey: account.pubkey, name: account.name });
       }
@@ -303,10 +294,12 @@
       }
       onSignedIn?.(account);
       onClose();
+      return true;
     } catch (err) {
-      error = err instanceof Error ? err.message : "Could not create profile.";
+      error = sanitizeAuthErrorMessage(err, "Could not create profile.");
+      return false;
     } finally {
-      busy = null;
+      if (busy === "create") busy = null;
     }
   }
 
@@ -400,186 +393,175 @@
         </svg>
       </button>
 
-      {#if mode === "sign-in"}
-        <div class="flex flex-col items-center gap-3.5 pt-1">
-          <img src={iconSrc} alt="" width={48} height={48} class="w-12 h-12 rounded-2xl shadow-lg" />
-          <h2 class="text-xl font-bold tracking-tight">Sign in</h2>
+      {#if mode !== "account"}
+        <div
+          class="pt-1 graph-sign-in-panel"
+          oninput={() => {
+            error = null;
+          }}
+          onpaste={() => {
+            error = null;
+          }}
+        >
+          <SharedSignInModal
+            open={true}
+            modal={false}
+            mode={mode}
+            onModeChange={(next) => switchMode(next)}
+            {iconSrc}
+            createTitle="Join the party"
+            signInTitle="Sign in"
+            nameLabel="What's your name?"
+            nameOptionalLabel=""
+            namePlaceholder="What's your name?"
+            bind:nameValue={profileName}
+            createSubmitLabel="Go"
+            createBusyLabel="Starting…"
+            alreadyHaveAccountLabel="Already have a profile?"
+            signInSwitchLabel="Sign in"
+            dontHaveAccountLabel="Don't have a profile?"
+            createSwitchLabel="Create a profile"
+            disabled={busy === "bunker-form" || busy === "create-shared"}
+            error={error ?? ""}
+            quickAccounts={sharedQuickAccounts}
+            onSelectQuickAccount={(account, signal) =>
+              handleSharedLogin(account.id, { syncGlobal: !activeAccount }, signal)}
+            extensionAvailable={$authState.extensionAvailable}
+            onExtensionLogin={() => handleExtensionLogin()}
+            onSharedLogin={sharedLoginEnabled
+              ? (signal) => handleSharedLogin(undefined, undefined, signal)
+              : undefined}
+            onKeyLogin={handleKeyLogin}
+            allowPublicKey={true}
+            allowHexKey={true}
+            hexMode="public"
+            keyLabel="Secret or public key"
+            keyPlaceholder="Paste secret or public key"
+            showKeySubmitButton={true}
+            keySubmitLabel="Continue"
+            keyBusyLabel="Signing in…"
+            onCreateProfile={(name) => handleCreateProfile(name)}
+          >
+            {#snippet quickAccountAvatar(account)}
+              <Avatar
+                width={28}
+                pubKey={account.id}
+                name={account.name || undefined}
+                showBadge={false}
+                showTooltip={false}
+              />
+            {/snippet}
 
-          {#if sharedLoginEnabled && availableSharedAccounts.length > 0}
-            <div class="w-full flex flex-col gap-2">
-              {#each availableSharedAccounts as account (account.pubkey)}
+            {#snippet quickAccountName(account)}
+              <UserName
+                pubKey={account.id}
+                name={account.name || undefined}
+                realClassName="text-white"
+                placeholderClassName="italic text-violet-100/90"
+              />
+            {/snippet}
+
+            {#snippet createAfterForm()}
+              {#if !activeAccount && sharedLoginEnabled && availableSharedAccounts.length > 0}
+                {@const primaryShared = availableSharedAccounts[0]}
                 <button
                   type="button"
-                  data-testid="shared-login-account"
+                  data-testid="create-mode-shared-login"
                   disabled={busy !== null}
                   onclick={() =>
-                    void handleSharedLogin(account.pubkey, { syncGlobal: !activeAccount })}
-                  class={`${PRIMARY_BTN} justify-between px-3.5 py-2 min-h-12 text-left`}
+                    void handleSharedLogin(primaryShared.pubkey, undefined, undefined, "create-shared")}
+                  class={`${NEUTRAL_BTN} justify-between px-3.5 py-2 min-h-11 text-left`}
                 >
                   <span class="flex items-center gap-2.5 min-w-0">
                     <Avatar
-                      width={28}
-                      pubKey={account.pubkey}
-                      name={account.name}
+                      width={26}
+                      pubKey={primaryShared.pubkey}
+                      name={primaryShared.name}
                       showBadge={false}
                       showTooltip={false}
                     />
                     <span class="min-w-0 flex flex-col leading-tight">
-                      <span class="text-sm font-semibold truncate">
+                      <span class="text-xs font-semibold text-slate-100 truncate">
                         <UserName
-                          pubKey={account.pubkey}
-                          name={account.name}
-                          realClassName="text-white"
-                          placeholderClassName="italic text-violet-100/90"
+                          pubKey={primaryShared.pubkey}
+                          name={primaryShared.name}
+                          realClassName="text-slate-100"
+                          placeholderClassName="italic text-slate-300"
                         />
                       </span>
-                      <span class="text-[11px] font-normal text-violet-100/80">
-                        {busy === "shared" ? "Connecting…" : "Iris Login"}
+                      <span class="text-[11px] font-normal text-slate-400">
+                        {busy === "create-shared" ? "Connecting…" : "Continue with Iris Login"}
                       </span>
                     </span>
                   </span>
-                  <span class="text-xs font-semibold text-white/90 shrink-0">Continue</span>
+                  <span class="text-xs font-semibold text-violet-300 shrink-0">Use</span>
                 </button>
-              {/each}
-            </div>
-          {/if}
+              {/if}
+            {/snippet}
 
-          {#if $authState.extensionAvailable}
-            <button
-              type="button"
-              data-testid="extension-login"
-              disabled={busy !== null}
-              onclick={() => void handleExtensionLogin()}
-              class={sharedLoginEnabled && availableSharedAccounts.length > 0
-                ? NEUTRAL_BTN
-                : PRIMARY_BTN}
-            >
-              {busy === "extension" ? "Connecting…" : "Sign in with Nostr extension"}
-            </button>
-          {/if}
-
-          {#if sharedLoginEnabled && availableSharedAccounts.length === 0}
-            <button
-              type="button"
-              data-testid="shared-login-btn"
-              disabled={busy !== null}
-              onclick={() => void handleSharedLogin()}
-              class={$authState.extensionAvailable ? NEUTRAL_BTN : PRIMARY_BTN}
-            >
-              {busy === "shared" ? "Connecting…" : "Sign in with Iris Login"}
-            </button>
-          {/if}
-
-          {#if !bunkerOpen}
-            <button
-              type="button"
-              data-testid="remote-signer-toggle"
-              disabled={busy !== null}
-              onclick={() => {
-                error = null;
-                bunkerOpen = true;
-              }}
-              class={$authState.extensionAvailable || sharedLoginEnabled
-                ? NEUTRAL_BTN
-                : PRIMARY_BTN}
-            >
-              Sign in with remote signer
-            </button>
-          {:else}
-            <form
-              onsubmit={(e) => void handleBunkerConnect(e)}
-              class="w-full flex flex-col gap-2 rounded-2xl bg-slate-900/70 border border-slate-700/70 p-3"
-            >
-              <div class="text-xs font-medium text-slate-300 text-center">
-                Remote signer (NIP-46 bunker)
-              </div>
-              <input
-                bind:this={bunkerInputEl}
-                type="text"
-                value={bunkerInput}
-                oninput={(e) => {
-                  bunkerInput = (e.currentTarget as HTMLInputElement).value;
-                  error = null;
-                }}
-                placeholder="bunker://… or name@domain"
-                autocomplete="off"
-                autocapitalize="none"
-                spellcheck={false}
-                class={FIELD_CLASS}
-              />
-              <div class="flex gap-2">
-                <button
-                  type="submit"
-                  disabled={busy !== null || !bunkerInput.trim()}
-                  class={`${PRIMARY_BTN} min-h-9 text-xs`}
-                >
-                  {busy === "bunker" ? "Connecting…" : "Connect"}
-                </button>
+            {#snippet signInMethods()}
+              {#if !bunkerOpen}
                 <button
                   type="button"
+                  data-testid="remote-signer-toggle"
+                  disabled={busy !== null}
                   onclick={() => {
-                    abortCtrl?.abort();
-                    busy = null;
-                    bunkerOpen = false;
+                    error = null;
+                    bunkerOpen = true;
                   }}
-                  class={`${SMALL_NEUTRAL_BTN} shrink-0`}
+                  class={$authState.extensionAvailable || sharedLoginEnabled
+                    ? NEUTRAL_BTN
+                    : PRIMARY_BTN}
                 >
-                  Cancel
+                  Sign in with remote signer
                 </button>
-              </div>
-            </form>
-          {/if}
+              {:else}
+                <form
+                  onsubmit={(e) => void handleBunkerConnect(e)}
+                  class="w-full flex flex-col gap-2 rounded-2xl bg-slate-900/70 border border-slate-700/70 p-3"
+                >
+                  <div class="text-xs font-medium text-slate-300 text-center">
+                    Remote signer (NIP-46 bunker)
+                  </div>
+                  <input
+                    bind:this={bunkerInputEl}
+                    type="text"
+                    value={bunkerInput}
+                    oninput={(e) => {
+                      bunkerInput = (e.currentTarget as HTMLInputElement).value;
+                      error = null;
+                    }}
+                    placeholder="bunker://… or name@domain"
+                    autocomplete="off"
+                    autocapitalize="none"
+                    spellcheck={false}
+                    class={FIELD_CLASS}
+                  />
+                  <div class="flex gap-2">
+                    <button
+                      type="submit"
+                      disabled={busy !== null || !bunkerInput.trim()}
+                      class={`${PRIMARY_BTN} min-h-9 text-xs`}
+                    >
+                      {busy === "bunker-form" ? "Connecting…" : "Connect"}
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => {
+                        abortCtrl?.abort();
+                        busy = null;
+                        bunkerOpen = false;
+                      }}
+                      class={`${SMALL_NEUTRAL_BTN} shrink-0`}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              {/if}
+            {/snippet}
 
-          <div
-            class="flex w-full items-center gap-3 text-[11px] font-semibold uppercase tracking-wider text-slate-400 pt-0.5"
-          >
-            <span class="h-px flex-1 bg-slate-700/80"></span>
-            <span>or use a key</span>
-            <span class="h-px flex-1 bg-slate-700/80"></span>
-          </div>
-
-          <form
-            class="w-full flex flex-col gap-2"
-            onsubmit={(e) => {
-              e.preventDefault();
-              void submitKeyValue(keyInput);
-            }}
-          >
-            <label for="graph-signin-key" class="sr-only">Secret or public key</label>
-            <input
-              id="graph-signin-key"
-              data-testid="account-key-input"
-              type="password"
-              autocomplete="off"
-              autocapitalize="none"
-              spellcheck={false}
-              value={keyInput}
-              oninput={handleKeyInput}
-              placeholder="Paste secret or public key"
-              class={FIELD_CLASS}
-            />
-            {#if keyInput.trim().length > 0}
-              <button
-                type="submit"
-                data-testid="account-key-submit"
-                disabled={busy !== null}
-                class={`${PRIMARY_BTN} min-h-10`}
-              >
-                {busy === "key" || busy === "bunker"
-                  ? "Signing in…"
-                  : isPublicKeyInput
-                    ? "View as"
-                    : "Continue"}
-              </button>
-            {/if}
-          </form>
-
-          {#if error}
-            <div
-              role="alert"
-              class="w-full rounded-xl bg-rose-500/15 border border-rose-400/40 px-3 py-2 text-center text-xs text-rose-200 flex flex-col items-center gap-1"
-            >
-              <span>{error}</span>
+            {#snippet errorExtra()}
               {#if showSharedLoginLink}
                 <a
                   href={getSharedLoginOrigin()}
@@ -590,136 +572,22 @@
                   Open login.iris.to
                 </a>
               {/if}
-            </div>
-          {/if}
+            {/snippet}
 
-          <div class="mt-1 w-full flex flex-col items-center gap-2.5 border-t border-slate-800/90 pt-4">
-            <button
-              type="button"
-              onclick={() => switchMode("create-profile")}
-              class="text-xs text-slate-400 hover:text-slate-200 hover:underline transition-colors cursor-pointer"
-            >
-              Don't have a profile?
-            </button>
-            <button
-              type="button"
-              data-testid="open-create-profile"
-              onclick={() => switchMode("create-profile")}
-              class={SMALL_NEUTRAL_BTN}
-            >
-              Create a profile
-            </button>
-            {#if activeAccount}
-              <button
-                type="button"
-                onclick={() => switchMode("account")}
-                class="text-xs text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
-              >
-                Back to profiles
-              </button>
-            {/if}
-          </div>
+            {#snippet footerExtra()}
+              {#if activeAccount}
+                <button
+                  type="button"
+                  onclick={() => switchMode("account")}
+                  class="text-xs text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+                >
+                  Back to profiles
+                </button>
+              {/if}
+            {/snippet}
+          </SharedSignInModal>
         </div>
-      {:else if mode === "create-profile"}
-        <div class="flex flex-col items-center gap-4 pt-1">
-          <img src={iconSrc} alt="" width={48} height={48} class="w-12 h-12 rounded-2xl shadow-lg" />
-          <h2 class="text-xl font-bold tracking-tight">Join the party</h2>
-          <form onsubmit={(e) => void handleCreateProfile(e)} class="w-full flex flex-col gap-3">
-            <label for="graph-create-name" class="sr-only">What's your name?</label>
-            <input
-              id="graph-create-name"
-              bind:this={nameInputEl}
-              data-testid="create-profile-name"
-              type="text"
-              maxlength={1024}
-              value={profileName}
-              oninput={handleProfileNameInput}
-              placeholder="What's your name?"
-              class={FIELD_CLASS}
-            />
-            {#if error}
-              <div
-                role="alert"
-                class="w-full rounded-xl bg-rose-500/15 border border-rose-400/40 px-3 py-2 text-center text-xs text-rose-200"
-              >
-                {error}
-              </div>
-            {/if}
-            <button
-              type="submit"
-              data-testid="create-profile-submit"
-              disabled={busy !== null}
-              class={PRIMARY_BTN}
-            >
-              {busy === "create"
-                ? "Starting…"
-                : busy === "key" || busy === "bunker"
-                  ? "Signing in…"
-                  : "Go"}
-            </button>
-          </form>
-          {#if !activeAccount && sharedLoginEnabled && availableSharedAccounts.length > 0}
-            {@const primaryShared = availableSharedAccounts[0]}
-            <button
-              type="button"
-              data-testid="create-mode-shared-login"
-              disabled={busy !== null}
-              onclick={() => void handleSharedLogin(primaryShared.pubkey)}
-              class={`${NEUTRAL_BTN} justify-between px-3.5 py-2 min-h-11 text-left`}
-            >
-              <span class="flex items-center gap-2.5 min-w-0">
-                <Avatar
-                  width={26}
-                  pubKey={primaryShared.pubkey}
-                  name={primaryShared.name}
-                  showBadge={false}
-                  showTooltip={false}
-                />
-                <span class="min-w-0 flex flex-col leading-tight">
-                  <span class="text-xs font-semibold text-slate-100 truncate">
-                    <UserName
-                      pubKey={primaryShared.pubkey}
-                      name={primaryShared.name}
-                      realClassName="text-slate-100"
-                      placeholderClassName="italic text-slate-300"
-                    />
-                  </span>
-                  <span class="text-[11px] font-normal text-slate-400">
-                    {busy === "shared" ? "Connecting…" : "Continue with Iris Login"}
-                  </span>
-                </span>
-              </span>
-              <span class="text-xs font-semibold text-violet-300 shrink-0">Use</span>
-            </button>
-          {/if}
-          <div class="mt-1 w-full flex flex-col items-center gap-2.5 border-t border-slate-800/90 pt-4">
-            <button
-              type="button"
-              onclick={() => switchMode("sign-in")}
-              class="text-xs text-slate-400 hover:text-slate-200 hover:underline transition-colors cursor-pointer"
-            >
-              Already have a profile?
-            </button>
-            <button
-              type="button"
-              data-testid="open-sign-in"
-              onclick={() => switchMode("sign-in")}
-              class={SMALL_NEUTRAL_BTN}
-            >
-              Sign in
-            </button>
-            {#if activeAccount}
-              <button
-                type="button"
-                onclick={() => switchMode("account")}
-                class="text-xs text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
-              >
-                Back to profiles
-              </button>
-            {/if}
-          </div>
-        </div>
-      {:else if mode === "account"}
+      {:else}
         <div class="flex flex-col gap-4 pt-1">
           <h2 class="text-lg font-bold tracking-tight">Profiles on this device</h2>
 
@@ -871,3 +739,79 @@
     </div>
   </div>
 {/if}
+
+<style>
+  .graph-sign-in-panel {
+    --surface: rgba(12, 17, 32, 0.78);
+    --surface-raised: var(--glass-bg-input, rgba(9, 13, 24, 0.52));
+    --text: #f1f5f9;
+    --text-muted: #94a3b8;
+    --accent: #7c3aed;
+    --accent-contrast: #ffffff;
+    --control-bg: rgba(30, 41, 59, 0.72);
+    --control-hover: rgba(51, 65, 85, 0.85);
+    --control-border: var(--glass-border, rgba(100, 116, 139, 0.48));
+    --line: rgba(30, 41, 59, 0.9);
+    --danger-text: #fecdd3;
+  }
+
+  .graph-sign-in-panel :global(.iris-auth-icon) {
+    border-radius: 1rem;
+    box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.35);
+  }
+
+  .graph-sign-in-panel :global(.iris-auth-title) {
+    font-size: 1.25rem;
+    letter-spacing: -0.025em;
+  }
+
+  .graph-sign-in-panel :global(.iris-auth-input) {
+    min-height: 2.65rem;
+    padding: 0.625rem 1rem;
+    font-size: 0.875rem;
+  }
+
+  .graph-sign-in-panel :global(.iris-auth-primary-btn),
+  .graph-sign-in-panel :global(.iris-auth-quick-btn.primary) {
+    min-height: 2.75rem;
+    background: linear-gradient(to top, #6d28d9, #8b5cf6);
+    box-shadow: 0 10px 15px -3px rgba(46, 16, 101, 0.5);
+    font-size: 0.875rem;
+    font-weight: 600;
+  }
+
+  .graph-sign-in-panel :global(.iris-auth-neutral-btn) {
+    min-height: 2.75rem;
+    font-size: 0.875rem;
+    font-weight: 600;
+  }
+
+  .graph-sign-in-panel :global(.iris-auth-secondary-btn) {
+    min-height: 2.25rem;
+    padding: 0.4rem 1rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .graph-sign-in-panel :global(.iris-auth-footer-link) {
+    font-size: 0.75rem;
+    font-weight: 400;
+  }
+
+  .graph-sign-in-panel :global(.iris-auth-divider) {
+    font-size: 0.6875rem;
+  }
+
+  .graph-sign-in-panel :global(.iris-auth-error) {
+    padding: 0.5rem 0.75rem;
+    border-radius: 0.75rem;
+    border: 1px solid rgba(251, 113, 133, 0.4);
+    background: rgba(244, 63, 94, 0.15);
+    font-size: 0.75rem;
+    font-weight: 400;
+  }
+
+  .graph-sign-in-panel :global(.iris-auth-footer) {
+    border-top-color: rgba(30, 41, 59, 0.9);
+  }
+</style>

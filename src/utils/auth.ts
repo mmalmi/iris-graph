@@ -1,4 +1,5 @@
 import { stripNostrReferencePrefix } from "@iris/nostr-content/references";
+import { containsSecretKey } from "@iris/svelte-ui/authInput";
 import * as nip19 from "nostr-tools/nip19";
 import {
   finalizeEvent,
@@ -1114,7 +1115,7 @@ class GraphAuthStore {
     name?: string
   ): Promise<{ account: GraphAccount; profileEvent: VerifiedEvent | null }> {
     const rawName = name?.trim() || "";
-    if (rawName && parseAccountInput(rawName).kind !== "invalid") {
+    if (rawName && (containsSecretKey(rawName) || parseAccountInput(rawName).kind !== "invalid")) {
       throw new Error("That looks like a Nostr key. Sign in with it instead.");
     }
     const trimmedName = rawName.slice(0, 80);
@@ -1149,7 +1150,7 @@ class GraphAuthStore {
 
   createFreshAccount(name?: string): { account: GraphAccount; profileEvent: VerifiedEvent | null } {
     const rawName = name?.trim() || "";
-    if (rawName && parseAccountInput(rawName).kind !== "invalid") {
+    if (rawName && (containsSecretKey(rawName) || parseAccountInput(rawName).kind !== "invalid")) {
       throw new Error("That looks like a Nostr key. Sign in with it instead.");
     }
     const sk = generateSecretKey();
