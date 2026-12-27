@@ -245,7 +245,7 @@ describe("CompactSocialGraph CSR engine", () => {
     expect(formatDisplayName("Bob", pk, "alice@iris.to")).toBe("Bob");
   });
 
-  it("extracts sender, zapper, and #p mentions accurately for live activity", () => {
+  it("extracts note actors and ignores unsigned zap attribution for live activity", () => {
     const a = "a".repeat(64);
     const b = "b".repeat(64);
     const c = "c".repeat(64);
@@ -261,8 +261,7 @@ describe("CompactSocialGraph CSR engine", () => {
       pubkey: lnurl,
       tags: [["p", b], ["P", a]],
     });
-    expect(zap.sender).toBe(a);
-    expect(zap.mentions).toEqual([b]);
+    expect(zap).toEqual({ sender: "", mentions: [] });
     expect(classifyEventCategory(9735)).toBe("zap");
     expect(classifyEventCategory(7)).toBe("reaction");
     expect(classifyEventCategory(6)).toBe("repost");
