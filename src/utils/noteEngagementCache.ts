@@ -120,7 +120,8 @@ export function resolveViewerEngagement(
 export async function summarizeSocialGraphEngagements(
   noteIds: readonly string[],
   rawEvents: readonly NostrEvent[],
-  viewerPubKey: string | null
+  viewerPubKey: string | null,
+  noteAuthors?: ReadonlyMap<string, string>
 ): Promise<Map<string, NoteEngagementSummary>> {
   if (rawEvents.length === 0) {
     return summarizeNoteEngagements(noteIds, rawEvents, viewerPubKey, () => false);
@@ -131,5 +132,5 @@ export async function summarizeSocialGraphEngagements(
     if (actor) actors.push(actor);
   }
   const allowed = await graphClient.filterSocialGraphPubKeys(actors);
-  return summarizeNoteEngagements(noteIds, rawEvents, viewerPubKey, (pk) => allowed.has(pk));
+  return summarizeNoteEngagements(noteIds, rawEvents, viewerPubKey, (pk) => allowed.has(pk), noteAuthors);
 }

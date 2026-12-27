@@ -1,7 +1,14 @@
+import {
+  rememberTipProvider,
+  resolveLightningEndpoint,
+  validateLnurlUrl,
+  verifyTipInvoice,
+} from "@iris/svelte-ui/tips";
 import type { NostrEvent } from "nostr-pubsub";
 import {
   finalizeEvent,
   generateSecretKey,
+  verifyEvent,
   type EventTemplate,
   type VerifiedEvent,
 } from "nostr-tools/pure";
@@ -9,6 +16,8 @@ import { canWriteAccount, signAccountEvent, type GraphAccount } from "./auth";
 import type { ExchangeRateCurrency } from "./exchangeRates";
 import type { LightningProfileInfo } from "./liveNostr";
 import { settingsStore } from "./settings";
+
+export { lightningPaymentUrl, parseBolt11Millisats } from "@iris/svelte-ui/tips";
 
 export const DEFAULT_ZAP_SATS = 21;
 export const MAX_ZAP_SATS = 10_000_000;
@@ -19,14 +28,12 @@ export const ZAP_FIAT_PRESETS_JPY = [20, 100, 200, 500, 1_000, 2_000] as const;
 
 const LNURL_FETCH_TIMEOUT_MS = 10_000;
 const MAX_LNURL_JSON_BYTES = 64 * 1024;
-const MAX_INVOICE_LENGTH = 20_000;
 const HEX_64 = /^[0-9a-f]{64}$/i;
-const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-const BECH32_GENERATORS = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
 
 interface LnurlPayMetadata {
   tag?: unknown;
   callback?: unknown;
+  metadata?: unknown;
   minSendable?: unknown;
   maxSendable?: unknown;
   allowsNostr?: unknown;
@@ -53,6 +60,7 @@ type WebLnWindow = Window & {
 
 export interface TipInvoiceResult {
   invoice: string;
+  description: string;
   amountSats: number;
   amountMillisats: number;
   endpointUrl: string;
@@ -78,161 +86,16 @@ function readNumber(value: unknown): number | null {
   return null;
 }
 
-function bech32HrpExpand(prefix: string): number[] {
-  const values: number[] = [];
-  for (const ch of prefix) values.push(ch.charCodeAt(0) >> 5);
-  values.push(0);
-  for (const ch of prefix) values.push(ch.charCodeAt(0) & 31);
-  return values;
-}
-
-function bech32Polymod(values: number[]): number {
-  let checksum = 1;
-  for (const value of values) {
-    const top = checksum >>> 25;
-    checksum = ((checksum & 0x1ff_ffff) << 5) ^ value;
-    for (let i = 0; i < BECH32_GENERATORS.length; i++) {
-      if ((top >>> i) & 1) {
-        checksum ^= BECH32_GENERATORS[i] ?? 0;
-      }
-    }
-  }
-  return checksum >>> 0;
-}
-
-function decodeBech32(value: string): { prefix: string; words: number[] } | null {
-  const trimmed = stripLightningScheme(value);
-  if (!trimmed || (trimmed !== trimmed.toLowerCase() && trimmed !== trimmed.toUpperCase())) {
-    return null;
-  }
-  const normalized = trimmed.toLowerCase();
-  const sep = normalized.lastIndexOf("1");
-  if (sep <= 0 || sep + 7 > normalized.length) return null;
-
-  const prefix = normalized.slice(0, sep);
-  const payload = normalized.slice(sep + 1);
-  const words: number[] = [];
-  for (const ch of payload) {
-    const w = BECH32_CHARSET.indexOf(ch);
-    if (w < 0) return null;
-    words.push(w);
-  }
-
-  if (bech32Polymod([...bech32HrpExpand(prefix), ...words]) !== 1) return null;
-  return { prefix, words: words.slice(0, -6) };
-}
-
-function convertBits(
-  data: number[],
-  fromBits: number,
-  toBits: number,
-  pad: boolean
-): number[] | null {
-  let acc = 0;
-  let bits = 0;
-  const out: number[] = [];
-  const maxVal = (1 << toBits) - 1;
-  const maxAcc = (1 << (fromBits + toBits - 1)) - 1;
-
-  for (const value of data) {
-    if (value < 0 || value >> fromBits !== 0) return null;
-    acc = ((acc << fromBits) | value) & maxAcc;
-    bits += fromBits;
-    while (bits >= toBits) {
-      bits -= toBits;
-      out.push((acc >> bits) & maxVal);
-    }
-  }
-
-  if (pad) {
-    if (bits > 0) out.push((acc << (toBits - bits)) & maxVal);
-  } else if (bits >= fromBits || ((acc << (toBits - bits)) & maxVal) !== 0) {
-    return null;
-  }
-
-  return out;
-}
-
-function isLoopbackHostname(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
-}
-
-function normalizeHttpUrl(value: string): string | null {
-  try {
-    const url = new URL(value);
-    const allowedProtocol =
-      url.protocol === "https:" || (isLoopbackHostname(url.hostname) && url.protocol === "http:");
-    return allowedProtocol && !url.username && !url.password ? url.toString() : null;
-  } catch {
-    return null;
-  }
-}
-
 export function decodeLnurlPayUrl(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const decoded = decodeBech32(value);
-  if (!decoded || decoded.prefix !== "lnurl") return null;
-  const bytes = convertBits(decoded.words, 5, 8, false);
-  if (!bytes) return null;
-  return normalizeHttpUrl(new TextDecoder().decode(new Uint8Array(bytes)));
+  return resolveLightningEndpoint({ lud06: value });
 }
 
 export function getLud16Endpoint(value: string | null | undefined): string | null {
-  if (!value) return null;
-  const address = stripLightningScheme(value);
-  const sep = address.lastIndexOf("@");
-  if (sep <= 0 || sep === address.length - 1) return null;
-
-  const name = address.slice(0, sep).trim();
-  const domain = address.slice(sep + 1).trim().toLowerCase();
-  if (!name || !domain || /[\s/?#\\]/.test(name) || /[\s/?#\\]/.test(domain)) {
-    return null;
-  }
-  return normalizeHttpUrl(`https://${domain}/.well-known/lnurlp/${encodeURIComponent(name)}`);
+  return resolveLightningEndpoint({ lud16: value });
 }
 
 export function getZapEndpointUrl(info: LightningProfileInfo | null | undefined): string | null {
-  return getLud16Endpoint(info?.lud16) ?? decodeLnurlPayUrl(info?.lud06);
-}
-
-export function parseBolt11Millisats(invoice: string): number | null {
-  const trimmed = invoice.trim();
-  const normalized = trimmed.toLowerCase();
-  if (
-    normalized.length < 50 ||
-    !/^ln(?:bc|tb|bcrt|sb)/.test(normalized) ||
-    !decodeBech32(trimmed)
-  ) {
-    return null;
-  }
-  const sep = normalized.lastIndexOf("1");
-  const match = normalized.slice(0, sep).match(/^ln(?:bc|tb|bcrt|sb)(\d+)([munp]?)$/);
-  if (!match) return null;
-  const amount = Number(match[1]);
-  if (!Number.isSafeInteger(amount) || amount <= 0) return null;
-  let millisats: number;
-  switch (match[2]) {
-    case "m":
-      millisats = amount * 100_000_000;
-      break;
-    case "u":
-      millisats = amount * 100_000;
-      break;
-    case "n":
-      millisats = amount * 100;
-      break;
-    case "p":
-      millisats = amount % 10 === 0 ? amount / 10 : 0;
-      break;
-    default:
-      millisats = amount * 100_000_000_000;
-      break;
-  }
-  return Number.isSafeInteger(millisats) && millisats > 0 ? millisats : null;
-}
-
-export function lightningPaymentUrl(invoice: string): string {
-  return `lightning:${stripLightningScheme(invoice)}`;
+  return resolveLightningEndpoint(info);
 }
 
 export function buildZapCallbackUrl(
@@ -245,20 +108,11 @@ export function buildZapCallbackUrl(
     commentAllowed?: number;
   }
 ): string {
-  const endpoint = new URL(endpointUrl);
-  const callback = new URL(callbackUrl, endpoint);
-  const endpointIsLoopback = isLoopbackHostname(endpoint.hostname);
-  const callbackIsLoopback = isLoopbackHostname(callback.hostname);
-  const secure = callback.protocol === "https:";
-  const localDev = callback.protocol === "http:" && callbackIsLoopback && endpointIsLoopback;
-  if (
-    (!secure && !localDev) ||
-    (callbackIsLoopback && !endpointIsLoopback) ||
-    callback.username ||
-    callback.password
-  ) {
+  const callback = validateLnurlUrl(new URL(callbackUrl, endpointUrl).href);
+  if (!callback) {
     throw new Error("Lightning address returned an unsafe callback URL.");
   }
+  callback.searchParams.delete("nostr");
   callback.searchParams.set("amount", `${amountMillisats}`);
   if (options?.zapRequest) {
     callback.searchParams.set("nostr", JSON.stringify(options.zapRequest));
@@ -402,7 +256,20 @@ export async function createZapRequestEvent(options: {
   };
 
   if (options.account && canWriteAccount(options.account)) {
-    return await signAccountEvent(options.account, draft);
+    const expectedTags = JSON.stringify(tags);
+    const signed = await signAccountEvent(options.account, draft);
+    // Verify the exact data going on the wire, without a signer's cached verification flag.
+    const wire = JSON.parse(JSON.stringify(signed));
+    if (
+      wire.kind !== 9734 ||
+      wire.pubkey !== options.account.pubkey.toLowerCase() ||
+      wire.content !== content ||
+      JSON.stringify(wire.tags) !== expectedTags ||
+      !verifyEvent(wire)
+    ) {
+      throw new Error("The signed request did not match the requested tip.");
+    }
+    return wire;
   }
   // Signed-out or read-only visitors can still send an anonymous NIP-57 zap.
   return finalizeEvent(draft, generateSecretKey());
@@ -417,21 +284,33 @@ export async function createTipInvoice(options: {
   relays?: readonly string[];
   account?: GraphAccount | null;
   fetchImpl?: typeof fetch;
+  assertCurrent?: () => void;
 }): Promise<TipInvoiceResult> {
-  const endpointUrl = getZapEndpointUrl(options.lightningInfo);
+  const lightningInfo = { ...options.lightningInfo };
+  const endpointUrl = getZapEndpointUrl(lightningInfo);
   if (!endpointUrl) {
     throw new Error("This user does not have a Lightning address configured.");
   }
 
-  const amountSats = Math.floor(options.amountSats);
+  const recipient = options.recipientPubKey.trim().toLowerCase();
+  const targetEvent = options.targetEvent ? { ...options.targetEvent } : null;
+  if (
+    !HEX_64.test(recipient) ||
+    (targetEvent && (!HEX_64.test(targetEvent.id) || targetEvent.pubkey.toLowerCase() !== recipient))
+  ) {
+    throw new Error("The tip recipient does not match the target.");
+  }
+  const amountSats = options.amountSats;
   if (!Number.isSafeInteger(amountSats) || amountSats <= 0 || amountSats > MAX_ZAP_SATS) {
     throw new Error("Enter a valid tip amount.");
   }
   const amountMillisats = amountSats * 1000;
   const fetchImpl = options.fetchImpl ?? fetch;
 
+  options.assertCurrent?.();
   const metadata = await fetchLnurlJson<LnurlPayMetadata>(endpointUrl, fetchImpl);
-  if (metadata.tag && metadata.tag !== "payRequest") {
+  options.assertCurrent?.();
+  if (metadata.tag !== "payRequest") {
     throw new Error("Lightning address is not a pay endpoint.");
   }
   if (typeof metadata.callback !== "string" || !metadata.callback.trim()) {
@@ -447,20 +326,20 @@ export async function createTipInvoice(options: {
     throw new Error(`Maximum tip is ${Math.floor(maxSendable / 1000).toLocaleString()} sats.`);
   }
 
-  const allowsNostr =
-    metadata.allowsNostr === true &&
-    typeof metadata.nostrPubkey === "string" &&
-    HEX_64.test(metadata.nostrPubkey);
+  const allowsNostr = Boolean(rememberTipProvider(recipient, lightningInfo, metadata));
+  if (metadata.allowsNostr === true && !allowsNostr) {
+    throw new Error("Lightning address did not provide a valid tip signer.");
+  }
 
   const trimmedComment = (options.comment ?? "").trim().slice(0, MAX_ZAP_COMMENT_LENGTH);
   const lnurlTag = stripLightningScheme(
-    options.lightningInfo?.lud06 || options.lightningInfo?.lud16 || endpointUrl
+    lightningInfo.lud16 || lightningInfo.lud06 || endpointUrl
   );
 
   const zapRequest = allowsNostr
     ? await createZapRequestEvent({
-        recipientPubKey: options.recipientPubKey,
-        targetEvent: options.targetEvent,
+        recipientPubKey: recipient,
+        targetEvent,
         amountMillisats,
         relays: options.relays ?? settingsStore.getActiveRelays(),
         lnurl: lnurlTag,
@@ -476,19 +355,22 @@ export async function createTipInvoice(options: {
     commentAllowed,
   });
 
-  const invoiceResponse = await fetchLnurlJson<LnurlInvoiceResponse>(callbackUrl, fetchImpl);
-  const invoice = typeof invoiceResponse.pr === "string" ? invoiceResponse.pr.trim() : "";
-  if (!invoice || invoice.length > MAX_INVOICE_LENGTH) {
-    throw new Error("Lightning service did not return a valid invoice.");
+  // Bind to the bytes transmitted, without reserializing either the request or LNURL metadata.
+  const description = zapRequest ? new URL(callbackUrl).searchParams.get("nostr") : metadata.metadata;
+  if (typeof description !== "string" || !description.trim()) {
+    throw new Error("Lightning address is missing payment metadata.");
   }
-
-  const decodedMillisats = parseBolt11Millisats(invoice);
-  if (decodedMillisats !== amountMillisats) {
-    throw new Error("Lightning invoice amount did not match the requested tip.");
+  options.assertCurrent?.();
+  const invoiceResponse = await fetchLnurlJson<LnurlInvoiceResponse>(callbackUrl, fetchImpl);
+  options.assertCurrent?.();
+  const invoice = verifyTipInvoice(invoiceResponse.pr, amountMillisats, description);
+  if (!invoice) {
+    throw new Error("Lightning invoice did not match the requested tip.");
   }
 
   return {
     invoice,
+    description,
     amountSats,
     amountMillisats,
     endpointUrl,
@@ -505,25 +387,26 @@ export function hasWebLnProvider(): boolean {
 }
 
 export async function tryPayWithWebLn(
-  invoice: string,
-  expectedSats: number
+  tip: Pick<TipInvoiceResult, "invoice" | "description" | "amountSats">,
+  assertCurrent?: () => void
 ): Promise<{ paid: boolean; fallbackReason?: string }> {
+  assertCurrent?.();
+  const invoice = verifyTipInvoice(tip.invoice, tip.amountSats * 1000, tip.description);
+  if (!invoice) throw new Error("Lightning invoice did not match the requested tip.");
   if (typeof window === "undefined") return { paid: false };
   const webln = (window as WebLnWindow).webln;
   if (!webln || typeof webln.sendPayment !== "function") {
     return { paid: false };
   }
-  const decodedMillisats = parseBolt11Millisats(invoice);
-  if (decodedMillisats !== expectedSats * 1000) {
-    return { paid: false, fallbackReason: "Invoice amount mismatch." };
-  }
   try {
     if (typeof webln.enable === "function") {
       await webln.enable();
     }
+    assertCurrent?.();
     await webln.sendPayment(invoice);
     return { paid: true };
   } catch (err) {
+    assertCurrent?.();
     const msg = err instanceof Error ? err.message.trim() : "";
     return {
       paid: false,

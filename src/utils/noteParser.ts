@@ -1,3 +1,4 @@
+import { decodeBolt11Sats, knownTipProvider, parseTipReceipt, type TipReceipt } from "@iris/svelte-ui/tips";
 import { encodeNote } from "@iris/nostr-content/bech32";
 import {
   createNoteEmbedFromImeta,
@@ -513,21 +514,9 @@ export function getThreadRootEventId(tags: readonly string[][] | undefined): str
   return firstPositional;
 }
 
-/**
- * Parse satoshi amount from a BOLT11 Lightning invoice string (used in NIP-57 kind 9735 zap receipts).
- */
+/** Amount helper for display only. Receipt attribution requires verifiedGraphTipReceipt. */
 export function parseBolt11Sats(bolt11: string): number {
-  const match = /^ln(?:bc|tb|bcrt)(\d+)([munp])?/i.exec(bolt11.trim());
-  if (!match) return 0;
-  const amount = Number(match[1]);
-  if (!Number.isFinite(amount) || amount <= 0) return 0;
-  const unit = match[2]?.toLowerCase();
-  if (!unit) return Math.round(amount * 100_000_000);
-  if (unit === "m") return Math.round(amount * 100_000);
-  if (unit === "u") return Math.round(amount * 100);
-  if (unit === "n") return Math.round(amount * 0.1);
-  if (unit === "p") return Math.round(amount * 0.0001);
-  return 0;
+  return decodeBolt11Sats(bolt11) ?? 0;
 }
 
 const compactStatInt = new Intl.NumberFormat(undefined, {
@@ -587,27 +576,18 @@ export const EMPTY_NOTE_ENGAGEMENT: NoteEngagementSummary = {
   zapReceiptIds: [],
 };
 
-function extractZapSenderPubkey(ev: Pick<EngagementNostrEvent, "tags">): string | null {
-  let desc: string | null = null;
-  for (const tag of ev.tags) {
-    if (tag[0] === "P" && typeof tag[1] === "string" && HEX_64.test(tag[1])) {
-      return tag[1].toLowerCase();
-    }
-    if (tag[0] === "description" && typeof tag[1] === "string" && tag[1].length < 16_000) {
-      desc = tag[1];
-    }
-  }
-  if (desc) {
-    try {
-      const parsed = JSON.parse(desc) as { pubkey?: unknown };
-      if (typeof parsed.pubkey === "string" && HEX_64.test(parsed.pubkey)) {
-        return parsed.pubkey.toLowerCase();
-      }
-    } catch {
-      // ignore malformed zap description
-    }
-  }
-  return null;
+/** Reading a feed must never contact a provider named by an untrusted receipt. */
+export function verifiedGraphTipReceipt(
+  ev: Partial<EngagementNostrEvent>,
+  recipient?: string,
+  eventId?: string
+): TipReceipt | null {
+  if (ev.kind !== 9735 || !Array.isArray(ev.tags)) return null;
+  const recipientPubkey = recipient ?? ev.tags.find((t) => t?.[0] === "p")?.[1];
+  if (typeof recipientPubkey !== "string" || !HEX_64.test(recipientPubkey)) return null;
+  const expectedProviderPubkey = knownTipProvider(recipientPubkey);
+  if (!expectedProviderPubkey) return null;
+  return parseTipReceipt(ev, { expectedProviderPubkey, recipientPubkey, eventId });
 }
 
 /**
@@ -615,10 +595,11 @@ function extractZapSenderPubkey(ev: Pick<EngagementNostrEvent, "tags">): string 
  * uses the zap sender pubkey rather than the LNURL provider pubkey).
  */
 export function extractEngagementActorPubkey(
-  ev: Pick<EngagementNostrEvent, "kind" | "pubkey" | "tags">
+  ev: EngagementNostrEvent
 ): string | null {
   if (ev.kind === 9735) {
-    return extractZapSenderPubkey(ev);
+    const receipt = verifiedGraphTipReceipt(ev);
+    return receipt && !receipt.anonymous ? receipt.senderPubkey : null;
   }
   const author = ev.pubkey?.trim().toLowerCase();
   return author && HEX_64.test(author) ? author : null;
@@ -634,7 +615,8 @@ export function summarizeNoteEngagements(
   targetNoteIds: readonly string[],
   events: readonly EngagementNostrEvent[],
   viewerPubkey?: string | null,
-  isAuthorAllowed?: ((pubKey: string) => boolean) | null
+  isAuthorAllowed?: ((pubKey: string) => boolean) | null,
+  noteAuthors?: ReadonlyMap<string, string>
 ): Map<string, NoteEngagementSummary> {
   const wanted = new Set(
     targetNoteIds.map((id) => id.trim().toLowerCase()).filter((id) => HEX_64.test(id))
@@ -700,17 +682,17 @@ export function summarizeNoteEngagements(
       const acc = accByNote.get(targetId);
       if (acc) acc.repostAuthors.add(author);
     } else if (ev.kind === 9735) {
-      const sender = extractZapSenderPubkey(ev);
-      if (!allowsActor(sender)) continue;
       const targetId = extractReferencedEventId(ev.tags);
       if (!targetId) continue;
       const acc = accByNote.get(targetId);
-      if (!acc) continue;
-      const bolt11 = ev.tags.find((t) => t[0] === "bolt11" && typeof t[1] === "string")?.[1] ?? "";
-      const sats = bolt11 ? parseBolt11Sats(bolt11) : 0;
-      const key = bolt11 ? bolt11.toLowerCase() : eid;
-      if (!acc.zapsByKey.has(key)) {
-        acc.zapsByKey.set(key, { sats, sender });
+      const recipient = noteAuthors?.get(targetId);
+      if (!acc || !recipient) continue;
+      const receipt = verifiedGraphTipReceipt(ev, recipient, targetId);
+      if (!receipt?.paymentHash) continue;
+      const sender = receipt.anonymous ? null : receipt.senderPubkey;
+      if (!allowsActor(sender)) continue;
+      if (!acc.zapsByKey.has(receipt.paymentHash)) {
+        acc.zapsByKey.set(receipt.paymentHash, { sats: receipt.amountSats, sender });
       }
     }
   }

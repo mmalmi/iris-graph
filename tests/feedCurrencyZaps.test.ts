@@ -1,4 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
+import { knownTipProvider } from "@iris/svelte-ui/tips";
+import {
+  extractEngagementActorPubkey,
+  parseBolt11Sats as noteSats,
+  summarizeNoteEngagements,
+} from "../src/utils/noteParser";
+import {
+  extractEventActors,
+  extractEventPreview,
+  parseBolt11Sats as liveSats,
+} from "../src/utils/liveActivityStream";
 import {
   groupStableFeedPages,
   mergeFeedEventsWithoutViewportShift,
@@ -24,6 +37,7 @@ import {
   getZapEndpointUrl,
   lightningPaymentUrl,
   parseBolt11Millisats,
+  tryPayWithWebLn,
 } from "../src/utils/zaps";
 
 const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -73,6 +87,17 @@ function makeFakeBolt11(hrp: string): string {
   const words = new Array<number>(120).fill(0);
   words[0] = 1;
   return encodeBech32(hrp, words);
+}
+
+// Only synthetic payment data is used. No wallet, provider or relay is contacted.
+function boundInvoice(description: string, hrp = "lnbc210n"): string {
+  const hashWords = bytesToWords(createHash("sha256").update(description).digest());
+  return encodeBech32(hrp, [
+    0, 0, 0, 0, 0, 0, 1,
+    BECH32_CHARSET.indexOf("p"), 1, 20, ...bytesToWords(new Uint8Array(32).fill(5)),
+    BECH32_CHARSET.indexOf("h"), 1, 20, ...hashWords,
+    ...new Array<number>(104).fill(0),
+  ]);
 }
 
 const SAMPLE_RATES: ExchangeRateTable = {
@@ -228,6 +253,12 @@ describe("zaps LNURL, BOLT11, and kind-0 lightning cache", () => {
     const inv21Sats = makeFakeBolt11("lnbc210n"); // 210n BTC = 21 sats = 21,000 msats
     expect(parseBolt11Millisats(inv21Sats)).toBe(21_000);
 
+    for (const [hrp, sats] of [["lnbc210n", 21], ["lnbc15u", 1500], ["lnbc2m", 200_000]] as const) {
+      const invoice = boundInvoice("sample", hrp);
+      expect(noteSats(invoice)).toBe(sats);
+      expect(liveSats(invoice)).toBe(sats);
+    }
+
     // Tamper last char -> checksum fails
     const corrupted = `${inv1000Sats.slice(0, -1)}${inv1000Sats.endsWith("q") ? "p" : "q"}`;
     expect(parseBolt11Millisats(corrupted)).toBeNull();
@@ -257,7 +288,8 @@ describe("zaps LNURL, BOLT11, and kind-0 lightning cache", () => {
     const recipient = "a".repeat(64);
     const nostrPubkey = "b".repeat(64);
     const eventId = "c".repeat(64);
-    const validInvoice = makeFakeBolt11("lnbc10u"); // 1,000 sats
+    let validInvoice = "";
+    let changedDescription = false;
 
     const requests: string[] = [];
     const mockFetch: typeof fetch = async (input) => {
@@ -276,6 +308,8 @@ describe("zaps LNURL, BOLT11, and kind-0 lightning cache", () => {
           { status: 200, headers: { "content-type": "application/json" } }
         );
       }
+      const signedRequest = new URL(url).searchParams.get("nostr")!;
+      validInvoice = boundInvoice(changedDescription ? signedRequest + " " : signedRequest, "lnbc10u");
       return new Response(JSON.stringify({ pr: validInvoice }), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -313,6 +347,156 @@ describe("zaps LNURL, BOLT11, and kind-0 lightning cache", () => {
         fetchImpl: mockFetch,
       })
     ).rejects.toThrow(/did not match/i);
+    changedDescription = true;
+    await expect(createTipInvoice({
+      recipientPubKey: recipient,
+      lightningInfo: { lud16: "alice@example.com" },
+      amountSats: 1_000,
+      relays: ["wss://relay.example.com"],
+      fetchImpl: mockFetch,
+    })).rejects.toThrow(/did not match/i);
+  });
+
+  it("checks raw metadata on direct tips before invoice display or browser payment", async () => {
+    const metadata = '[ [ "text/plain", "café" ] ]';
+    const options = {
+      recipientPubKey: "e".repeat(64),
+      lightningInfo: { lud16: "alice@example.com" },
+      amountSats: 21,
+    };
+    let pr = boundInvoice(metadata);
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/cb") {
+        expect(url.searchParams.has("nostr")).toBe(false);
+        return Response.json({ pr });
+      }
+      return Response.json({ tag: "payRequest", callback: "/cb?nostr=stale", metadata });
+    };
+    const create = () => createTipInvoice({ ...options, fetchImpl: mockFetch });
+    const direct = await create();
+    expect(direct.invoice).toBe(pr);
+    expect(direct.allowsNostr).toBe(false);
+    const webln = { enable: vi.fn(), sendPayment: vi.fn() };
+    vi.stubGlobal("window", { webln });
+    try {
+      for (const rejected of [
+        boundInvoice(JSON.stringify(JSON.parse(metadata))),
+        makeFakeBolt11("lnbc210n"),
+        boundInvoice(metadata, "lnbc211n"),
+      ]) {
+        pr = rejected;
+        await expect(create()).rejects.toThrow(/did not match/i);
+        await expect(tryPayWithWebLn({ ...direct, invoice: pr })).rejects.toThrow(/did not match/i);
+      }
+      expect(webln.enable).not.toHaveBeenCalled();
+      expect(webln.sendPayment).not.toHaveBeenCalled();
+      const cancelled = new AbortController();
+      webln.enable.mockImplementationOnce(() => cancelled.abort());
+      await expect(
+        tryPayWithWebLn(direct, () => cancelled.signal.throwIfAborted())
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(webln.sendPayment).not.toHaveBeenCalled();
+      expect((await tryPayWithWebLn(direct)).paid).toBe(true);
+      expect(webln.sendPayment).toHaveBeenCalledExactlyOnceWith(direct.invoice);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const missing = vi.fn(async () => Response.json({ tag: "payRequest", callback: "/cb" }));
+    await expect(createTipInvoice({ ...options, fetchImpl: missing })).rejects.toThrow(/metadata/);
+    expect(missing).toHaveBeenCalledTimes(1);
+    await expect(createTipInvoice({ ...options, amountSats: 21.3, fetchImpl: missing })).rejects.toThrow(/amount/);
+    expect(missing).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a late provider response when the target changes", async () => {
+    const recipient = "f".repeat(64);
+    const cancelled = new AbortController();
+    const fetchImpl = vi.fn(async () => {
+      cancelled.abort();
+      return Response.json({
+        tag: "payRequest",
+        callback: "/cb",
+        allowsNostr: true,
+        nostrPubkey: "c".repeat(64),
+      });
+    });
+    await expect(createTipInvoice({
+      recipientPubKey: recipient,
+      lightningInfo: { lud16: "old@example.com" },
+      amountSats: 21,
+      fetchImpl,
+      assertCurrent: () => cancelled.signal.throwIfAborted(),
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(knownTipProvider(recipient)).toBeNull();
+  });
+
+  it("accepts only signed receipts from the current profile provider in counts and live previews", async () => {
+    const recipient = "9".repeat(64);
+    const noteId = "8".repeat(64);
+    const secret = generateSecretKey();
+    const provider = getPublicKey(secret);
+    const profile = { lud16: "receiver@example.com" };
+    clearFetchedLiveUsers();
+    parseKind0Profile(recipient, JSON.stringify(profile), 5);
+    const tip = await createTipInvoice({
+      recipientPubKey: recipient,
+      targetEvent: { id: noteId, pubkey: recipient, kind: 1 },
+      lightningInfo: profile,
+      amountSats: 21,
+      comment: "great post!",
+      relays: ["wss://relay.example.com"],
+      fetchImpl: async (input) => {
+        const description = new URL(String(input)).searchParams.get("nostr");
+        return Response.json(description
+          ? { pr: boundInvoice(description) }
+          : { tag: "payRequest", callback: "/cb", allowsNostr: true, nostrPubkey: provider });
+      },
+    });
+    const sender = tip.zapRequest!.pubkey;
+    const receipt = (key = secret, description = tip.description, invoice = tip.invoice, time = 10) =>
+      finalizeEvent({
+        kind: 9735,
+        content: "",
+        created_at: time,
+        tags: [
+          ["p", recipient], ["P", sender], ["e", noteId],
+          ["bolt11", invoice], ["description", description],
+        ],
+      }, key);
+    const valid = receipt();
+    const summarize = (events: typeof valid[], author = recipient) =>
+      summarizeNoteEngagements([noteId], events, sender, () => false, new Map([[noteId, author]])).get(noteId)!;
+    expect(knownTipProvider(recipient)).toBe(provider);
+    expect(extractEngagementActorPubkey(valid)).toBe(sender);
+    expect(extractEventActors(valid)).toEqual({ sender, mentions: [recipient] });
+    expect(extractEventPreview(valid)).toMatchObject({ icon: "zap", text: "21 sats · great post!", zapSats: 21 });
+    expect(summarize([valid, receipt(secret, tip.description, tip.invoice, 11)])).toMatchObject({
+      zapCount: 1, zapSats: 21, viewerZapped: true,
+    });
+    expect(summarize([valid], "7".repeat(64)).zapCount).toBe(0);
+    expect(summarizeNoteEngagements([noteId], [valid]).get(noteId)?.zapCount).toBe(0);
+    const badRequest = JSON.stringify({ ...tip.zapRequest, sig: "0".repeat(128) });
+    for (const bad of [
+      receipt(generateSecretKey()),
+      { ...valid, sig: "0".repeat(128) },
+      receipt(secret, badRequest, boundInvoice(badRequest)),
+      receipt(secret, tip.description, boundInvoice("wrong description")),
+      receipt(secret, tip.description, boundInvoice(tip.description, "lnbc211n")),
+    ]) {
+      expect(extractEngagementActorPubkey(bad)).toBeNull();
+      expect(extractEventActors(bad)).toEqual({ sender: "", mentions: [] });
+      expect(extractEventPreview(bad).zapSats).toBeUndefined();
+      expect(summarize([bad]).zapCount).toBe(0);
+    }
+    parseKind0Profile(recipient, "{}", 4);
+    expect(knownTipProvider(recipient)).toBe(provider);
+    parseKind0Profile(recipient, "{}", 6);
+    expect(getCachedLightningInfo(recipient)).toBeNull();
+    expect(knownTipProvider(recipient)).toBeNull();
+    expect(summarize([valid]).zapCount).toBe(0);
+    expect(extractEventActors(valid).sender).toBe("");
   });
 
   it("caches lud16/lud06 automatically when parsing kind-0 profile metadata", () => {

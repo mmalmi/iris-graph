@@ -200,10 +200,10 @@ describe("distance-modulated cluster coloring & brilliance", () => {
 });
 
 describe("live Nostr event preview extraction (iris-social kinds)", () => {
-  it("parses bolt11 sats amounts cleanly", () => {
-    expect(parseBolt11Sats("lnbc210n1p0example")).toBe(21);
-    expect(parseBolt11Sats("lnbc15u1p0example")).toBe(1500);
-    expect(parseBolt11Sats("lnbc1m1p0example")).toBe(100000);
+  it("rejects incomplete bolt11 amounts", () => {
+    expect(parseBolt11Sats("lnbc210n1p0example")).toBeNull();
+    expect(parseBolt11Sats("lnbc15u1p0example")).toBeNull();
+    expect(parseBolt11Sats("lnbc1m1p0example")).toBeNull();
     expect(parseBolt11Sats("not-an-invoice")).toBeNull();
   });
 
@@ -233,13 +233,7 @@ describe("live Nostr event preview extraction (iris-social kinds)", () => {
           ["description", JSON.stringify({ content: "great post!" })],
         ],
       })
-    ).toEqual({
-      kind: 9735,
-      icon: "zap",
-      text: "21 sats · great post!",
-      zapSats: 21,
-      zapComment: "great post!",
-    });
+    ).toEqual({ kind: 9735, icon: "other" });
 
     expect(
       extractEventPreview({ kind: 7, content: "+", tags: [] })

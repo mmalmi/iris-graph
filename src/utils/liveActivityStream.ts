@@ -16,8 +16,9 @@ import { warmupVerifier } from "nostr-pubsub/verify";
 import * as nip19 from "nostr-tools/nip19";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import type { NostrListEvent, ProfileEntry } from "../worker/protocol";
-import { ingestHashtreeIndexRootEvent } from "./liveNostr";
-import { extractReactionDisplay } from "./noteParser";
+import { ingestHashtreeIndexRootEvent, parseKind0Profile } from "./liveNostr";
+import { extractReactionDisplay, verifiedGraphTipReceipt } from "./noteParser";
+import type { TipReceipt } from "@iris/svelte-ui/tips";
 import {
   fetchActiveP2PBlock,
   registerActiveP2PBlockFetcher,
@@ -144,7 +145,6 @@ export async function fetchP2PBlock(
 function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
-const MAX_PROFILE_CONTENT_BYTES = 256_000;
 const MAX_SEEN_IDS = 2_048;
 const MAX_TARGETS_PER_EVENT = 3;
 const MAX_QUEUE_DEPTH = 48;
@@ -194,35 +194,7 @@ function findTagValue(tags: readonly string[][] | undefined, names: readonly str
   return "";
 }
 
-/** Lightweight bolt11 HRP amount parser (returns integer sats or null). */
-export function parseBolt11Sats(invoice: string): number | null {
-  const norm = invoice.trim().toLowerCase();
-  const sep = norm.lastIndexOf("1");
-  if (sep < 5) return null;
-  const match = norm.slice(0, sep).match(/^ln(?:bc|tb|bcrt|sb)(\d+)([munp]?)$/);
-  if (!match) return null;
-  const amount = Number(match[1]);
-  if (!Number.isSafeInteger(amount) || amount <= 0) return null;
-  let millisats: number;
-  switch (match[2]) {
-    case "m":
-      millisats = amount * 100_000_000;
-      break;
-    case "u":
-      millisats = amount * 100_000;
-      break;
-    case "n":
-      millisats = amount * 100;
-      break;
-    case "p":
-      millisats = amount % 10 === 0 ? amount / 10 : 0;
-      break;
-    default:
-      millisats = amount * 100_000_000_000;
-  }
-  const sats = Math.floor(millisats / 1000);
-  return sats > 0 ? sats : null;
-}
+export { decodeBolt11Sats as parseBolt11Sats } from "@iris/svelte-ui/tips";
 
 function formatCompactSats(sats: number): string {
   if (sats >= 1_000_000) return `${(sats / 1_000_000).toFixed(1)}M sats`;
@@ -340,40 +312,31 @@ export function buildIrisEventUrl(
   return undefined;
 }
 
+function tipPreview(receipt: TipReceipt): LiveEventPreview {
+  const comment = cleanSnippet(receipt.comment, 30);
+  const sats = formatCompactSats(receipt.amountSats);
+  return {
+    kind: 9735,
+    icon: "zap",
+    text: comment ? `${sats} · ${comment}` : sats,
+    zapSats: receipt.amountSats,
+    zapComment: comment || undefined,
+  };
+}
+
 /**
  * Extract a tiny, human-readable preview & semantic icon for known Nostr event kinds
  * (aligned with iris-social: kinds 1, 6, 7, 16, 20, 21, 22, 1111, 9735, 30023, 30024, 30402, 3).
  */
 export function extractEventPreview(
-  ev: Pick<NostrEvent, "kind" | "content" | "tags"> & { id?: string; pubkey?: string }
+  ev: Pick<NostrEvent, "kind" | "content" | "tags"> & Partial<NostrEvent>
 ): LiveEventPreview {
   const content = typeof ev.content === "string" ? ev.content : "";
   const tags = Array.isArray(ev.tags) ? ev.tags : [];
 
   if (ev.kind === 9735) {
-    const bolt11 = findTagValue(tags, ["bolt11"]);
-    const sats = bolt11 ? parseBolt11Sats(bolt11) : null;
-    let comment = "";
-    const desc = findTagValue(tags, ["description"]);
-    if (desc && desc.length < 16_000) {
-      try {
-        const parsed = JSON.parse(desc) as { content?: unknown };
-        if (typeof parsed.content === "string") {
-          comment = cleanSnippet(parsed.content, 30) ?? "";
-        }
-      } catch {
-        // ignore malformed zap request JSON
-      }
-    }
-    const satsStr = sats ? formatCompactSats(sats) : "";
-    const text = satsStr && comment ? `${satsStr} · ${comment}` : satsStr || comment || undefined;
-    return {
-      kind: ev.kind,
-      icon: "zap",
-      text,
-      zapSats: sats ?? undefined,
-      zapComment: comment || undefined,
-    };
+    const receipt = verifiedGraphTipReceipt(ev);
+    return receipt ? tipPreview(receipt) : { kind: ev.kind, icon: "other" };
   }
 
   if (ev.kind === 7) {
@@ -476,48 +439,22 @@ export function extractEventPreview(
   return { kind: ev.kind, icon: "other", text: `kind ${ev.kind}` };
 }
 
-/**
- * Extract normalized sender and distinct mentioned #p pubkeys from a Nostr event.
- * For NIP-57 zap receipts (kind 9735), extracts the actual zapper from uppercase P
- * or embedded zap-request description rather than the LNURL provider pubkey.
- */
-export function extractEventActors(ev: Pick<NostrEvent, "kind" | "pubkey" | "tags">): {
+function tipActors(receipt: TipReceipt | null): { sender: string; mentions: string[] } {
+  if (!receipt || receipt.anonymous) return { sender: "", mentions: [] };
+  const sender = receipt.senderPubkey;
+  return { sender, mentions: sender === receipt.recipientPubkey ? [] : [receipt.recipientPubkey] };
+}
+
+/** A zap's actor comes from the signed request authenticated by the recipient's provider. */
+export function extractEventActors(ev: Pick<NostrEvent, "kind" | "pubkey" | "tags"> & Partial<NostrEvent>): {
   sender: string;
   mentions: string[];
 } {
-  let sender = typeof ev.pubkey === "string" ? ev.pubkey.toLowerCase() : "";
+  if (ev.kind === 9735) return tipActors(verifiedGraphTipReceipt(ev));
+  const sender = typeof ev.pubkey === "string" ? ev.pubkey.toLowerCase() : "";
   const mentions: string[] = [];
   const seenMention = new Set<string>();
   const tags = Array.isArray(ev.tags) ? ev.tags : [];
-
-  if (ev.kind === 9735) {
-    let zapSender = "";
-    for (let i = 0; i < tags.length; i++) {
-      const t = tags[i];
-      if (!Array.isArray(t) || t.length < 2) continue;
-      if (t[0] === "P" && typeof t[1] === "string" && HEX_64.test(t[1])) {
-        zapSender = t[1].toLowerCase();
-        break;
-      }
-    }
-    if (!zapSender) {
-      for (let i = 0; i < tags.length; i++) {
-        const t = tags[i];
-        if (Array.isArray(t) && t[0] === "description" && typeof t[1] === "string" && t[1].length < 16_000) {
-          try {
-            const parsed = JSON.parse(t[1]) as { pubkey?: unknown };
-            if (typeof parsed.pubkey === "string" && HEX_64.test(parsed.pubkey)) {
-              zapSender = parsed.pubkey.toLowerCase();
-            }
-          } catch {
-            // ignore malformed zap description
-          }
-          break;
-        }
-      }
-    }
-    if (zapSender) sender = zapSender;
-  }
 
   // Contact lists (kind 3) and mute lists (kind 10000) hold full list memberships in #p tags,
   // not conversational mentions — never fan out mention arcs to arbitrary list entries.
@@ -1083,48 +1020,29 @@ export class LiveNostrActivityStream {
   }
 
   private handleVerifiedEvent(ev: NostrEvent, source: string): void {
-    if (!ev.id || this.seenIds.has(ev.id)) return;
+    if (!ev.id) return;
+    const receipt = ev.kind === 9735 ? verifiedGraphTipReceipt(ev) : null;
+    if (ev.kind === 9735 && (!receipt?.paymentHash || receipt.anonymous)) return;
+    const seenKey = receipt ? `zap:${receipt.paymentHash}` : ev.id;
+    if (this.seenIds.has(seenKey)) return;
     if (this.seenIds.size >= MAX_SEEN_IDS) {
       const oldest = this.seenIds.values().next().value;
       if (oldest !== undefined) this.seenIds.delete(oldest);
     }
-    this.seenIds.add(ev.id);
+    this.seenIds.add(seenKey);
 
     const map = this.pubKeyToIndex;
     if (map.size === 0) return;
 
-    const { sender, mentions } = extractEventActors(ev);
+    const { sender, mentions } = receipt ? tipActors(receipt) : extractEventActors(ev);
     if (sender && this.hiddenPubKeys.has(sender)) return;
     const senderIdx = sender ? (map.get(sender) ?? -1) : -1;
 
     // Live kind 0 profile metadata: update local cache & graph labels without cluttering twinkle bursts
     if (ev.kind === 0) {
-      if (
-        senderIdx >= 0 &&
-        typeof ev.content === "string" &&
-        ev.content.length <= MAX_PROFILE_CONTENT_BYTES
-      ) {
-        try {
-          const parsed = JSON.parse(ev.content) as unknown;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            const record = parsed as Record<string, unknown>;
-            const name =
-              (typeof record.display_name === "string" && record.display_name.trim()) ||
-              (typeof record.name === "string" && record.name.trim()) ||
-              (typeof record.username === "string" && record.username.trim()) ||
-              "";
-            this.callbacks.onProfile?.({
-              pubKey: sender,
-              name,
-              nip05: typeof record.nip05 === "string" ? record.nip05 : undefined,
-              picture: typeof record.picture === "string" ? record.picture : undefined,
-              about: typeof record.about === "string" ? record.about : undefined,
-              website: typeof record.website === "string" ? record.website : undefined,
-            });
-          }
-        } catch {
-          // ignore malformed kind 0 JSON
-        }
+      if (senderIdx >= 0) {
+        const profile = parseKind0Profile(sender, ev.content, ev.created_at);
+        if (profile) this.callbacks.onProfile?.(profile);
       }
       return;
     }
@@ -1143,7 +1061,7 @@ export class LiveNostrActivityStream {
 
     const category = classifyEventCategory(ev.kind);
     const irisUrl = buildIrisEventUrl(ev);
-    const basePreview = extractEventPreview(ev);
+    const basePreview = receipt ? tipPreview(receipt) : extractEventPreview(ev);
     const isRenderablePost =
       ev.kind === 1 ||
       ev.kind === 1068 ||

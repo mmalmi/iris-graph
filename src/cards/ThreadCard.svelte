@@ -579,6 +579,7 @@
     void _cu;
     void _gv;
     if (!ready || !id) return;
+    const noteAuthors = mainEvent ? new Map([[id, mainEvent.pubkey]]) : undefined;
     let cancelled = false;
 
     const applyRaw = async (rawEvents: NostrEvent[]) => {
@@ -590,7 +591,7 @@
       }
       const allowed = await graphClient.filterSocialGraphPubKeys(actors);
       if (cancelled) return;
-      const summaries = summarizeNoteEngagements([id], rawEvents, viewer, (pk) => allowed.has(pk));
+      const summaries = summarizeNoteEngagements([id], rawEvents, viewer, (pk) => allowed.has(pk), noteAuthors);
       const summary = summaries.get(id);
       if (!summary) return;
       if (summary.replyEvents.length > 0) {
@@ -651,9 +652,10 @@
     const ancList = ancestors;
     const replyList = mainEngagement.replyEvents;
     if (!ready) return;
-    const candidateIds: string[] = [];
-    for (const ev of ancList) candidateIds.push(ev.id.toLowerCase());
-    for (const ev of replyList) candidateIds.push(ev.id.toLowerCase());
+    const noteAuthors = new Map<string, string>();
+    for (const ev of ancList) noteAuthors.set(ev.id.toLowerCase(), ev.pubkey);
+    for (const ev of replyList) noteAuthors.set(ev.id.toLowerCase(), ev.pubkey);
+    const candidateIds = [...noteAuthors.keys()];
 
     const missing = candidateIds.filter((cid) => cid !== id && !queriedSubEngagementIds.has(cid));
     if (missing.length === 0) return;
@@ -670,7 +672,7 @@
       }
       const allowed = await graphClient.filterSocialGraphPubKeys(actors);
       if (cancelled) return;
-      const summaries = summarizeNoteEngagements(batch, rawEvents, viewer, (pk) => allowed.has(pk));
+      const summaries = summarizeNoteEngagements(batch, rawEvents, viewer, (pk) => allowed.has(pk), noteAuthors);
       const next = { ...untrack(() => engagements) };
       for (const [cid, summary] of summaries) {
         next[cid] = mergeNoteEngagement(next[cid], summary);

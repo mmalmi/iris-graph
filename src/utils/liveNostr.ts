@@ -1,3 +1,4 @@
+import { knownTipProvider } from "@iris/svelte-ui/tips";
 import type { NostrEvent, NostrRuntime, RuntimeSource, RuntimeSubscription } from "nostr-pubsub";
 import type { ManagedHashtreeIndexSource } from "./hashtreeIndexSource";
 import type { NostrListEvent, ProfileEntry } from "../worker/protocol";
@@ -83,18 +84,14 @@ function rememberLightningInfo(
 ): void {
   const pk = pubKey.toLowerCase();
   const prev = lightningInfoCache.get(pk);
-  if (prev && createdAt > 0 && prev.createdAt > createdAt) return;
+  if (prev && prev.createdAt > createdAt) return;
   if (!prev && lightningInfoCache.size >= MAX_LIGHTNING_CACHE) {
     const oldest = lightningInfoCache.keys().next().value;
     if (oldest !== undefined) lightningInfoCache.delete(oldest);
   }
-  lightningInfoCache.set(pk, {
-    info: {
-      lud16: info.lud16 || prev?.info.lud16,
-      lud06: info.lud06 || prev?.info.lud06,
-    },
-    createdAt: Math.max(createdAt, prev?.createdAt ?? 0),
-  });
+  // A new profile replaces the prior addresses, including an explicit removal.
+  lightningInfoCache.set(pk, { info, createdAt });
+  knownTipProvider(pk, info);
 }
 
 export function getCachedLightningInfo(pubKey: string): LightningProfileInfo | null {
@@ -226,7 +223,7 @@ settingsStore.subscribe(() => {
   void syncSharedHashtreeSource(sharedRuntime, isHashtreeIndexEnabled(), runtimeGeneration);
 });
 
-export function parseKind0Profile(pubKey: string, content: string): ProfileEntry | null {
+export function parseKind0Profile(pubKey: string, content: string, createdAt = 0): ProfileEntry | null {
   if (typeof content !== "string" || content.length === 0 || content.length > MAX_PROFILE_CONTENT_BYTES) {
     return null;
   }
@@ -249,9 +246,7 @@ export function parseKind0Profile(pubKey: string, content: string): ProfileEntry
       typeof record.lud16 === "string" && record.lud16.trim() ? record.lud16.trim() : undefined;
     const lud06 =
       typeof record.lud06 === "string" && record.lud06.trim() ? record.lud06.trim() : undefined;
-    if (lud16 || lud06) {
-      rememberLightningInfo(pubKey, { lud16, lud06 });
-    }
+    rememberLightningInfo(pubKey, { lud16, lud06 }, createdAt);
     if (!name && !nip05 && !picture && !about && !website) return null;
     return {
       pubKey: pubKey.toLowerCase(),
@@ -337,6 +332,7 @@ export async function closeLiveUserFetcher(): Promise<void> {
 export function clearFetchedLiveUsers(): void {
   fetchedUsers.clear();
   requestedProfileKeys.clear();
+  for (const pk of lightningInfoCache.keys()) knownTipProvider(pk, null);
   lightningInfoCache.clear();
   bestKind0TsByPk.clear();
   if (batchFlushTimer !== null) {
@@ -381,7 +377,6 @@ export function fetchUserLightningInfo(
   let timer: ReturnType<typeof setTimeout> | null = null;
   let releaseRuntime: (() => void) | null = null;
   let bestTs = -1;
-  let bestInfo: LightningProfileInfo | null = null;
   let resolvePromise: (info: LightningProfileInfo | null) => void = () => {};
 
   const finish = () => {
@@ -397,7 +392,7 @@ export function fetchUserLightningInfo(
     const release = releaseRuntime;
     releaseRuntime = null;
     release?.();
-    resolvePromise(bestInfo ?? getCachedLightningInfo(pk));
+    resolvePromise(getCachedLightningInfo(pk));
   };
 
   const promise = new Promise<LightningProfileInfo | null>((resolve) => {
@@ -431,12 +426,8 @@ export function fetchUserLightningInfo(
               if (settled || ev.kind !== 0 || ev.pubkey.toLowerCase() !== pk) return;
               const ts = typeof ev.created_at === "number" ? ev.created_at : 0;
               if (ts < bestTs) return;
-              const parsed = parseKind0Lightning(ev.content);
-              if (parsed) {
-                bestTs = ts;
-                bestInfo = parsed;
-                rememberLightningInfo(pk, parsed, ts);
-              }
+              bestTs = ts;
+              rememberLightningInfo(pk, parseKind0Lightning(ev.content) ?? {}, ts);
             },
             onEose: () => finish(),
             onError: () => {},
@@ -632,7 +623,7 @@ function runProfileBatchLookup(
             if (!cbs) return;
             const prevTs = bestTsByPk.get(pk) ?? -1;
             if (ev.created_at <= prevTs) return;
-            const parsed = parseKind0Profile(pk, ev.content);
+            const parsed = parseKind0Profile(pk, ev.content, ev.created_at);
             if (!parsed) return;
             if (!rememberBestKind0Ts(pk, ev.created_at)) return;
             bestTsByPk.set(pk, ev.created_at);
@@ -853,7 +844,7 @@ export function fetchUserLiveFromRelays(
             receivedOrCompleted = true;
 
             if (ev.kind === 0 && ev.created_at >= bestKind0Ts && ev.created_at > lastEmittedKind0Ts) {
-              const parsed = parseKind0Profile(pk, ev.content);
+              const parsed = parseKind0Profile(pk, ev.content, ev.created_at);
               if (!parsed) return;
               bestKind0Ts = ev.created_at;
               pendingProfile = { ts: ev.created_at, entry: parsed };

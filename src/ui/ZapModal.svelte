@@ -14,6 +14,7 @@
 
 <script lang="ts">
   import QRCode from "qrcode";
+  import { onDestroy } from "svelte";
   import { copyToClipboard } from "@iris/svelte-ui/clipboard";
   import {
     CURRENCY_LABELS,
@@ -100,6 +101,7 @@
   let lightningInfo = $state<LightningProfileInfo | null>(null);
   let loadingAddress = $state(false);
   let pending = $state(false);
+  let paymentAttempt: AbortController | null = null;
   let error = $state<string | null>(null);
   let activeInvoice = $state<ActiveInvoiceState | null>(null);
   let qrDataUrl = $state<string | null>(null);
@@ -123,12 +125,15 @@
     }
   });
 
+  onDestroy(() => paymentAttempt?.abort());
+
   // Reset form state whenever modal opens or recipient / target event changes
   $effect(() => {
     const isOpen = open;
     const pk = recipientPubKey;
     const _evId = target?.targetEvent?.id;
     void _evId;
+    paymentAttempt?.abort();
 
     if (!isOpen || !pk) {
       activeInvoice = null;
@@ -393,7 +398,7 @@
       const sats = convertFiatToSats(parsedInputNumber, currency, rates);
       return sats !== null && sats <= MAX_ZAP_SATS ? sats : null;
     }
-    const sats = Math.round(parsedInputNumber);
+    const sats = parsedInputNumber;
     return Number.isSafeInteger(sats) && sats > 0 && sats <= MAX_ZAP_SATS ? sats : null;
   });
 
@@ -483,22 +488,35 @@
         defaultZapComment: trimmedComment,
       });
     }
+    const attempt = new AbortController();
+    paymentAttempt = attempt;
+    const recipient = target.recipientPubKey;
+    const endpoint = getZapEndpointUrl(lightningInfo);
+    const assertCurrent = () => {
+      attempt.signal.throwIfAborted();
+      if (endpoint !== getZapEndpointUrl(getCachedLightningInfo(recipient))) {
+        throw new Error("The recipient’s Lightning address changed. Reopen this tip to try again.");
+      }
+    };
     pending = true;
     error = null;
     try {
       const result = await createTipInvoice({
-        recipientPubKey: target.recipientPubKey,
+        assertCurrent,
+        recipientPubKey: recipient,
         targetEvent: target.targetEvent,
         lightningInfo,
         amountSats: resolvedSats,
         comment: trimmedComment,
         account: $authState.activeAccount,
       });
-      const weblnOutcome = await tryPayWithWebLn(result.invoice, result.amountSats);
+      const weblnOutcome = await tryPayWithWebLn(result, assertCurrent);
+      if (attempt.signal.aborted) return;
       if (weblnOutcome.paid) {
         onPaid?.(result.amountSats, target);
         onClose();
       } else {
+        assertCurrent();
         activeInvoice = {
           invoice: result.invoice,
           amountSats: result.amountSats,
@@ -506,9 +524,10 @@
         };
       }
     } catch (err) {
+      if (attempt.signal.aborted) return;
       error = err instanceof Error ? err.message : "Could not create Lightning invoice.";
     } finally {
-      pending = false;
+      if (!attempt.signal.aborted) pending = false;
     }
   }
 </script>

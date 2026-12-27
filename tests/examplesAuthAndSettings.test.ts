@@ -740,9 +740,9 @@ describe("noteParser", () => {
       ])
     ).toBe(parentId);
 
-    expect(parseBolt11Sats("lnbc210n1pvjluezpp5qqq")).toBe(21);
-    expect(parseBolt11Sats("lnbc15u1pvjluezpp5qqq")).toBe(1500);
-    expect(parseBolt11Sats("lnbc2m1pvjluezpp5qqq")).toBe(200_000);
+    expect(parseBolt11Sats("lnbc210n1pvjluezpp5qqq")).toBe(0);
+    expect(parseBolt11Sats("lnbc15u1pvjluezpp5qqq")).toBe(0);
+    expect(parseBolt11Sats("lnbc2m1pvjluezpp5qqq")).toBe(0);
     expect(parseBolt11Sats("invalid")).toBe(0);
     expect(formatCompactStat(0)).toBe("0");
     expect(formatCompactStat(42)).toBe("42");
@@ -820,7 +820,7 @@ describe("noteParser", () => {
           tags: [["e", noteId]],
           sig: "",
         },
-        // Zap receipt for 21 sats from alice
+        // An unsigned receipt purporting to tip 21 sats from Alice must be ignored.
         {
           id: pk(208),
           pubkey: carol,
@@ -845,9 +845,9 @@ describe("noteParser", () => {
     expect(summary.viewerReactionContent).toBe("🔥");
     expect(summary.repostCount).toBe(1);
     expect(summary.viewerReposted).toBe(true);
-    expect(summary.zapCount).toBe(1);
-    expect(summary.zapSats).toBe(21);
-    expect(summary.viewerZapped).toBe(true);
+    expect(summary.zapCount).toBe(0);
+    expect(summary.zapSats).toBe(0);
+    expect(summary.viewerZapped).toBe(false);
 
     // Merging an optimistic reply increments replyCount and preserves existing stats
     const merged = mergeNoteEngagement(summary, {
@@ -1273,8 +1273,8 @@ describe("Social-graph engagement filtering & DistancePill", () => {
       },
     ];
 
-    expect(extractEngagementActorPubkey(rawEvents[6])).toBe(spammer);
-    expect(extractEngagementActorPubkey(rawEvents[7])).toBe(trusted);
+    expect(extractEngagementActorPubkey(rawEvents[6])).toBeNull();
+    expect(extractEngagementActorPubkey(rawEvents[7])).toBeNull();
 
     const summary = summarizeNoteEngagements(
       [noteId],
@@ -1290,7 +1290,7 @@ describe("Social-graph engagement filtering & DistancePill", () => {
     expect(summary.viewerReacted).toBe(true);
     expect(summary.viewerReactionContent).toBe("🤙");
     expect(summary.repostCount).toBe(0);
-    expect(summary.zapCount).toBe(1);
+    expect(summary.zapCount).toBe(0);
   });
 
   it("DistancePill uses blue/gold/gray checkmarks for 0–2°, numbers for 3°+, and hides unconnected users", () => {

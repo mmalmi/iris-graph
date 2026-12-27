@@ -1096,11 +1096,13 @@
     const scope = engagementScopeKey;
     resetEngagementCachesForScope(scope);
     const unqueried: string[] = [];
+    const noteAuthors = new Map<string, string>();
     for (const item of visibleItems) {
       const id = item.event.id.toLowerCase();
       if (!queriedEngagementIds.has(id)) {
         rememberBoundedId(queriedEngagementIds, id, MAX_QUERIED_ENGAGEMENTS);
         unqueried.push(id);
+        noteAuthors.set(id, item.event.pubkey);
       }
     }
     if (unqueried.length === 0) return;
@@ -1110,7 +1112,7 @@
     for (let i = 0; i < unqueried.length; i += ENGAGEMENT_BATCH_SIZE) {
       const chunk = unqueried.slice(i, i + ENGAGEMENT_BATCH_SIZE);
       const applyBatch = (rawEvents: NostrEvent[]) => {
-        void summarizeSocialGraphEngagements(chunk, rawEvents, viewer).then(
+        void summarizeSocialGraphEngagements(chunk, rawEvents, viewer, noteAuthors).then(
           (summaries) => {
             if (myGen !== profileGen || scope !== engagementScopeKey) return;
             for (const [noteId, summary] of summaries) {
